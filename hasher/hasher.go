@@ -267,6 +267,19 @@ func (h *Hasher) AppendUint64(i uint64) {
 	h.buf = sszutils.MarshalUint64(h.buf, i)
 }
 
+// appendChunk extends the buffer by one zeroed chunk and returns it. Zeroing
+// a fixed-size array is a few stores, where appending zero bytes is a copy.
+func (h *Hasher) appendChunk() []byte {
+	n := len(h.buf)
+	if cap(h.buf)-n < 32 {
+		h.buf = append(h.buf, zeroBytes[:32]...)
+	} else {
+		h.buf = h.buf[:n+32]
+		*(*[32]byte)(h.buf[n:]) = [32]byte{}
+	}
+	return h.buf[n : n+32]
+}
+
 // PutBool appends a boolean as a 32-byte zero-padded chunk, or as one packed
 // byte inside a packed scope.
 func (h *Hasher) PutBool(b bool) {
@@ -274,10 +287,9 @@ func (h *Hasher) PutBool(b bool) {
 		h.AppendBool(b)
 		return
 	}
-	n := len(h.buf)
-	h.buf = append(h.buf, zeroBytes[:32]...)
+	c := h.appendChunk()
 	if b {
-		h.buf[n] = 1
+		c[0] = 1
 	}
 }
 
@@ -288,9 +300,7 @@ func (h *Hasher) PutUint64(i uint64) {
 		h.AppendUint64(i)
 		return
 	}
-	n := len(h.buf)
-	h.buf = append(h.buf, zeroBytes[:32]...)
-	binary.LittleEndian.PutUint64(h.buf[n:], i)
+	binary.LittleEndian.PutUint64(h.appendChunk(), i)
 }
 
 // PutUint32 appends a little-endian uint32 as a 32-byte zero-padded chunk, or
@@ -300,9 +310,7 @@ func (h *Hasher) PutUint32(i uint32) {
 		h.AppendUint32(i)
 		return
 	}
-	n := len(h.buf)
-	h.buf = append(h.buf, zeroBytes[:32]...)
-	binary.LittleEndian.PutUint32(h.buf[n:], i)
+	binary.LittleEndian.PutUint32(h.appendChunk(), i)
 }
 
 // PutUint16 appends a little-endian uint16 as a 32-byte zero-padded chunk, or
@@ -312,9 +320,7 @@ func (h *Hasher) PutUint16(i uint16) {
 		h.AppendUint16(i)
 		return
 	}
-	n := len(h.buf)
-	h.buf = append(h.buf, zeroBytes[:32]...)
-	binary.LittleEndian.PutUint16(h.buf[n:], i)
+	binary.LittleEndian.PutUint16(h.appendChunk(), i)
 }
 
 // PutUint8 appends a uint8 as a 32-byte zero-padded chunk, or as one packed
@@ -324,9 +330,7 @@ func (h *Hasher) PutUint8(i uint8) {
 		h.AppendUint8(i)
 		return
 	}
-	n := len(h.buf)
-	h.buf = append(h.buf, zeroBytes[:32]...)
-	h.buf[n] = i
+	h.appendChunk()[0] = i
 }
 
 // PutBytes appends b as a 32-byte chunk, or as its raw bytes inside a packed
