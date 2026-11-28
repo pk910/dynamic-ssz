@@ -44,11 +44,6 @@ type hashTreeRootContext struct {
 	// where the body runs inside a depth-carrying method and can pass the depth
 	// on to a cyclic child.
 	depthAware bool
-	// legacyWalk names the type whose walk is being emitted because it has
-	// only an argument-less HashTreeRoot() and the walker hashes with
-	// another hash. A list without a limit below it is refused where the
-	// emitted code would reduce it, as the reflection engine refuses it.
-	legacyWalk string
 }
 
 // withHasherOf returns the hasher package call that runs the argument-less
@@ -157,7 +152,7 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 			dynsszAlias := typePrinter.AddImport("github.com/pk910/dynamic-ssz", "dynssz")
 			appendCode(codeBuilder, 0, "// HashTreeRootWith computes the SSZ hash tree root of the %s using the given hash walker.\n", typeName)
 			emitMethodHeader(codeBuilder, ctx.recursion, rootTypeDesc, typeName, "HashTreeRootWith", "hh sszutils.HashWalker", "hh", "error", depthFailErr(ctx.recursion), false)
-			appendCode(codeBuilder, 1, "return t.HashTreeRootWithDyn(%s.GetGlobalDynSsz(), hh)\n", dynsszAlias)
+			appendCode(codeBuilder, 1, "return t.%s(%s.GetGlobalDynSsz(), hh%s)\n", depthForwardName("HashTreeRootWithDyn", ctx.depthAware), dynsszAlias, depthForwardArg(ctx.depthAware))
 			appendCode(codeBuilder, 0, "}\n\n")
 		}
 	}
@@ -303,10 +298,11 @@ func (ctx *hashTreeRootContext) hashUsesFastSsz(desc *ssztypes.TypeDescriptor, i
 // An argument-less HashTreeRoot method computes its root with SHA256. A
 // custom type answers for its root whatever it does to produce it, and a
 // root that takes no hashing is the same under every algorithm, so both are
-// hashed through the method always. For any other type the call is emitted
-// for a SHA256 walker only: walk reports that the caller has to emit the walk
-// of the type for the other walkers, one level deeper, and close the block.
-func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, isRoot, isView, pack bool) (done, walk bool, err error) {
+// hashed through the method always. Any other type is hashed through it by a
+// SHA256 walker only: another walker gets the spec-aware method of the type
+// where it has one, which takes the walker, and is refused otherwise, as the
+// reflection engine refuses it.
+func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, isRoot, isView, pack bool) (done bool, err error) {
 	padDelegate := !pack && (packedElemSize(desc) > 0 || desc.SszType == ssztypes.SszCustomType)
 	appendPackedStart := func() {}
 	appendPackedCheck := func() {}
@@ -324,7 +320,7 @@ func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, var
 			}
 			appendPackedCheck()
 			ctx.usedDynSpecs = true
-			return true, false, nil
+			return true, nil
 		}
 	}
 
@@ -341,14 +337,14 @@ func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, var
 			appendPackedStart()
 			ctx.hashDynamic(desc, varName, typePath, indent, padDelegate)
 			appendPackedCheck()
-			return true, false, nil
+			return true, nil
 		}
 		// Static generation never calls HashTreeRootWithDyn: a type with a
 		// static HashTreeRootWith is delegated below, one with inlinable
 		// structure is inlined by the caller, one with neither cannot be
 		// generated.
 		if ctx.options.WithoutDynamicExpressions && !useFastSsz && (desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
-			return true, false, fmt.Errorf("cannot generate static hash tree root for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static HashTreeRootWith or inlinable structure; add it to the generation set or provide a static hasher", ctx.typePrinter.TypeString(desc))
+			return true, fmt.Errorf("cannot generate static hash tree root for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static HashTreeRootWith or inlinable structure; add it to the generation set or provide a static hasher", ctx.typePrinter.TypeString(desc))
 		}
 	}
 
@@ -370,25 +366,28 @@ func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, var
 		case desc.SszType == ssztypes.SszCustomType || desc.RootIsChunk():
 			ctx.appendCode(indent, "if root, err := %s.HashTreeRoot(); err != nil {\n\treturn %s\n} else {\n\thh.AppendBytes32(root[:])\n}\n", varName, typePath.getErrorWith("err"))
 		default:
-			ctx.appendCode(indent, "if %s {\n", ctx.sha256Walker())
-			ctx.appendCode(indent+1, "if root, err := %s.HashTreeRoot(); err != nil {\n\treturn %s\n} else {\n\thh.AppendBytes32(root[:])\n}\n", varName, typePath.getErrorWith("err"))
-			ctx.appendCode(indent, "} else {\n")
+			rootCall := fmt.Sprintf("if root, err := %s.HashTreeRoot(); err != nil {\n\treturn %s\n} else {\n\thh.AppendBytes32(root[:])\n}\n", varName, typePath.getErrorWith("err"))
 			if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicHashRoot != 0 && !ctx.options.WithoutDynamicExpressions {
-				// Another hash is what the spec-aware method of the type
-				// hashes with: it takes the walker.
+				// The specs are used under another hash alone, so the type
+				// keeps the static methods it has without them.
+				ctx.appendCode(indent, "if %s {\n", ctx.sha256Walker())
+				ctx.appendCode(indent+1, rootCall)
+				ctx.appendCode(indent, "} else {\n")
 				usedDynSpecs := ctx.usedDynSpecs
 				ctx.hashDynamic(desc, varName, typePath, indent+1, padDelegate)
 				ctx.usedDynSpecs = usedDynSpecs
 				ctx.otherHashDynSpecs = true
 				ctx.appendCode(indent, "}\n")
-				return true, false, nil
+			} else {
+				refusal := fmt.Sprintf("sszutils.NewSszError(sszutils.ErrHashAlgorithmMismatch, %q)", describeDescriptor(desc)+" has only an argument-less HashTreeRoot(), which hashes with SHA256")
+				ctx.appendCode(indent, "if !%s {\n\treturn %s\n}\n", ctx.sha256Walker(), typePath.getErrorWith(refusal))
+				ctx.appendCode(indent, rootCall)
 			}
-			return false, true, nil
 		}
-		return true, false, nil
+		return true, nil
 	}
 
-	return false, false, nil
+	return false, nil
 }
 
 // hashDynamic emits the call to the spec-aware hash method of a type.
@@ -420,29 +419,11 @@ func (ctx *hashTreeRootContext) hashType(desc *ssztypes.TypeDescriptor, varName 
 	}
 
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
-	done, walk, err := ctx.hashDelegated(desc, varName, typePath, indent, isRoot, isView, pack)
-	if done {
+	if done, err := ctx.hashDelegated(desc, varName, typePath, indent, isRoot, isView, pack); done {
 		return err
-	}
-	if walk {
-		outer := ctx.legacyWalk
-		if outer == "" {
-			ctx.legacyWalk = ctx.typePrinter.TypeString(desc)
-		}
-		walkErr := ctx.hashInline(desc, varName, typePath, indent+1, isRoot, isView, pack)
-		ctx.legacyWalk = outer
-		ctx.appendCode(indent, "}\n")
-		return walkErr
 	}
 
 	return ctx.hashInline(desc, varName, typePath, indent, isRoot, isView, pack)
-}
-
-// hashRootless emits the refusal of a list or bitlist without a limit that
-// the walk of ctx.legacyWalk reaches.
-func (ctx *hashTreeRootContext) hashRootless(desc *ssztypes.TypeDescriptor, typePath typePathList, indent int) {
-	message := fmt.Sprintf("%s has only an argument-less HashTreeRoot(), which hashes with SHA256, and cannot be walked under another hash: %v", ctx.legacyWalk, ssztypes.NoSszRootError(desc))
-	ctx.appendCode(indent, "if err := sszutils.NewSszError(sszutils.ErrExtendedTypeDisabled, %q); err != nil {\n\treturn %s\n}\n", message, typePath.getErrorWith("err"))
 }
 
 // hashInline generates the walk of a type that is not hashed through a method
@@ -1046,27 +1027,18 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 	}
 	packed := packedElemSize(desc.ElemDesc) > 0
 
-	// A list that is refused once its elements are walked is never reduced:
-	// it keeps neither the index of its tree nor its length.
-	refused := ctx.legacyWalk != "" && desc.SszTypeFlags&ssztypes.SszTypeFlagNoSszRoot != 0 &&
-		desc.SszType != ssztypes.SszProgressiveListType && maxVar == "0"
-	startTree := "idx := hh.StartTree(%s)\n"
-	if refused {
-		startTree = "hh.StartTree(%s)\n"
-	}
-
 	// Handle byte slices
 	switch {
 	case desc.GoTypeFlags&ssztypes.GoTypeFlagIsString != 0:
-		ctx.appendCode(indent, startTree, treeTypeExpr(treeType, true))
+		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, true))
 		ctx.appendCode(indent, "hh.AppendBytes32([]byte(%s))\n", getValueVar(true, ""))
 		itemSize = 1
 	case desc.GoTypeFlags&ssztypes.GoTypeFlagIsByteArray != 0:
-		ctx.appendCode(indent, startTree, treeTypeExpr(treeType, true))
+		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, true))
 		ctx.appendCode(indent, "hh.AppendBytes32(%s[:])\n", getValueVar(false, ""))
 		itemSize = 1
 	default:
-		ctx.appendCode(indent, startTree, treeTypeExpr(treeType, packed))
+		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, packed))
 
 		// Bulk uint64 list hashing; an element with a hash method of its own is
 		// walked one by one so the method is called.
@@ -1075,9 +1047,7 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 			ctx.appendCode(indent, "sszutils.HashUint64Slice(hh, %s)\n", getValueVar(true, ""))
 		} else {
 			// Hash all elements
-			if !refused {
-				addVlen()
-			}
+			addVlen()
 
 			indexVar, indexDefer := ctx.getIndexVar()
 			defer indexDefer()
@@ -1113,10 +1083,6 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 		// N to merkleize -- so hashing one is an extension, and the parser flags
 		// it when extended types are off.
 		if desc.SszTypeFlags&ssztypes.SszTypeFlagNoSszRoot != 0 {
-			if refused {
-				ctx.hashRootless(desc, typePath, indent)
-				return nil
-			}
 			return ssztypes.NoSszRootError(desc)
 		}
 
@@ -1157,13 +1123,6 @@ func (ctx *hashTreeRootContext) hashBitlist(desc *ssztypes.TypeDescriptor, varNa
 	ctx.appendCode(indent, "if l := len(%s); l > 0 && %s[l-1] == 0x00 {\n", valueVar, valueVar)
 	ctx.appendCode(indent, "\treturn %s\n", typePath.getErrorWith("sszutils.ErrBitlistNotTerminatedFn()"))
 	ctx.appendCode(indent, "}\n")
-
-	if ctx.legacyWalk != "" && maxVar == "" && desc.SszType != ssztypes.SszProgressiveBitlistType && desc.SszTypeFlags&ssztypes.SszTypeFlagNoSszRoot != 0 {
-		// The bitlist is refused before it is parsed, as the reflection
-		// engine refuses it.
-		ctx.hashRootless(desc, typePath, indent)
-		return nil
-	}
 
 	ctx.appendCode(indent, "idx := hh.StartTree(sszutils.TreeTypeNone)\n")
 	hasherAlias := ctx.typePrinter.AddImport("github.com/pk910/dynamic-ssz/hasher", "hasher")

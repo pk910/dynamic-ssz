@@ -200,9 +200,9 @@ type hashing struct {
 
 // hashingOf returns the hashing of the given Algorithm.
 func hashingOf(alg *hasher.Algorithm) hashing {
-	zero, err := zerohash.Table(alg)
+	fn, zero, err := zerohash.Hashing(alg)
 
-	return hashing{fn: alg.HashFn(), zero: zero, err: err}
+	return hashing{fn: fn, zero: zero, err: err}
 }
 
 // value returns the value of a node that holds one or needs none computed: a

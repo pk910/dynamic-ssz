@@ -206,8 +206,9 @@ func newHasherOfFn(fn HashFn) *Hasher {
 // newHasher creates a Hasher of alg. The function is read from the Algorithm
 // once: it is the only thing the hasher compresses with.
 func newHasher(alg *Algorithm) *Hasher {
+	alg = alg.identified()
 	h := &Hasher{
-		hash:       alg.HashFn(),
+		hash:       alg.hashFn(),
 		alg:        alg,
 		zero:       alg.zero(),
 		buf:        make([]byte, 0, 32*1024), // 32KB default buffer size
@@ -257,7 +258,7 @@ func (h *Hasher) Reset() {
 	h.hashErr = nil
 	if h.alg != nil && h.alg.family.failure != nil {
 		// The function failed while its hash was identified: ask it again.
-		h.alg = algorithmOfFn(h.alg.family.build)
+		h.alg = h.alg.identified()
 		h.hash = h.alg.fn
 		h.zero = h.alg.zero()
 	}

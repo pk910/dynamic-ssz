@@ -150,11 +150,18 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 			// The argument-less HashTreeRoot computes its root on its own,
 			// with SHA256. A custom type answers for its root whatever it
 			// does to produce it, and a root that takes no hashing is the
-			// same under every hash; any other type is walked instead
-			// under another hash.
+			// same under every hash. Any other type is hashed under another
+			// hash by its spec-aware method, which takes the walker, and has
+			// no root there without one. A type with a size or limit
+			// expression is not one generated code hashes by this method, so
+			// it is walked there as generated code walks it.
 			rootHasher, ok := sourceValuePtr.Interface().(sszutils.FastsszHashRoot)
 			if ok && sourceType.SszType != ssztypes.SszCustomType && !sourceType.RootIsChunk() &&
 				!hasher.AlgorithmOf(hh).Compatible(hasher.SHA256) {
+				hasExpr := sourceType.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0
+				if !useDynamicHashRoot && !hasExpr {
+					return sszutils.NewSszErrorf(sszutils.ErrHashAlgorithmMismatch, "%s has only an argument-less HashTreeRoot(), which hashes with SHA256", sourceType.Type)
+				}
 				ok = false
 			}
 			if ok {

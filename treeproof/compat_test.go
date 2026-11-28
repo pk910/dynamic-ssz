@@ -5,6 +5,7 @@ package treeproof
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -1628,5 +1629,70 @@ func TestPaddingUnderAnUnidentifiedHash(t *testing.T) {
 	w.AddNode(tree)
 	if _, err = w.HashRoot(); !errors.Is(err, backend) {
 		t.Errorf("HashRoot err = %v, want %v", err, backend)
+	}
+}
+
+// A Wrapper made without a function is the one NewWrapper returns: it follows
+// what is installed for SHA256.
+func TestNewWrapperWithHashFnWithoutFunction(t *testing.T) {
+	if alg := NewWrapperWithHashFn(nil).Algorithm(); alg != hasher.SHA256 {
+		t.Errorf("Algorithm is not hasher.SHA256")
+	}
+}
+
+// A Wrapper made with a function that failed while its hash was identified
+// hashes its tree once the function answers.
+func TestWrapperOfAFunctionThatFailedAtFirst(t *testing.T) {
+	backend := errors.New("hash backend unavailable")
+	failing := true
+	sha := hasher.NativeHashWrapperFactory(sha256.New)
+	fn := func(dst, input []byte) error {
+		if failing {
+			return backend
+		}
+		return sha(dst, input)
+	}
+
+	var pair [64]byte
+	pair[0], pair[32] = 1, 2
+	want := sha256.Sum256(pair[:])
+	build := func() *Node {
+		w := NewWrapperWithHashFn(fn)
+		idx := w.Index()
+		w.PutUint64(1)
+		w.PutUint64(2)
+		w.Merkleize(idx)
+		return w.Node()
+	}
+
+	withOption, plain := build(), build()
+	if err := withOption.Finalize(WithHashFn(fn)); !errors.Is(err, backend) {
+		t.Errorf("Finalize while the function fails: err = %v, want %v", err, backend)
+	}
+	if hash := plain.Hash(); hash != nil {
+		t.Errorf("Hash while the function fails = %x, want none", hash)
+	}
+
+	failing = false
+	if err := withOption.Finalize(WithHashFn(fn)); err != nil || [32]byte(withOption.Hash()) != want {
+		t.Errorf("Finalize once the function answers: root %x, %v; want %x", withOption.Hash(), err, want)
+	}
+	if hash := plain.Hash(); [32]byte(hash) != want {
+		t.Errorf("Hash once the function answers = %x, want %x", hash, want)
+	}
+	if proof, err := plain.Prove(2); err != nil || !bytes.Equal(proof.Leaf, pair[:32]) {
+		t.Errorf("Prove once the function answers: %v", err)
+	}
+}
+
+// A branch costs its node and its handle.
+func TestNewNodeWithLRAllocations(t *testing.T) {
+	left, right := NewNodeWithValue(make([]byte, 32)), NewNodeWithValue(make([]byte, 32))
+	var branch *Node
+	if allocs := testing.AllocsPerRun(100, func() { branch = NewNodeWithLR(left, right) }); allocs > 2 {
+		t.Errorf("NewNodeWithLR allocates %v times, want 2", allocs)
+	}
+	if branch.Left().node() != left.node() || branch.Right().node() != right.node() {
+		t.Error("the branch does not hold its children")
 	}
 }

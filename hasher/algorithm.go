@@ -55,6 +55,9 @@ type hashFamily struct {
 	// the family is then no hash another Algorithm computes, and it has no
 	// zero subtree roots.
 	failure error
+	// identified is the Algorithm of build from the first time the function
+	// answered after that failure.
+	identified atomic.Pointer[Algorithm]
 }
 
 // sha256Family is the hash of the consensus specification.
@@ -67,7 +70,11 @@ var sha256Family = &hashFamily{fingerprint: sha256Fingerprint, build: defaultHas
 // produced it.
 //
 // An Algorithm is safe for concurrent use. The zero subtree roots of a
-// built-in hash are computed when they are first needed.
+// built-in hash are computed when they are first needed. An Algorithm derived
+// from a function that failed while its hash was identified, as
+// NewHasherWithHashFn and a HasherPool derive it, has no hash yet: it asks the
+// function again whenever it is used, and answers with what the function
+// reports until then.
 type Algorithm struct {
 	// fn is the function the Algorithm compresses with. SHA256 and
 	// SHA256Native have none: they compress with the function installed in
@@ -92,16 +99,16 @@ var SHA256Native = &Algorithm{pool: &DefaultHasherPool, family: sha256Family}
 func init() {
 	registerBuiltIn("sha256", SHA256, SHA256Native)
 
-	zerohash.Table = func(algorithm any) (*[65][32]byte, error) {
+	zerohash.Hashing = func(algorithm any) (func(dst, input []byte) error, *[65][32]byte, error) {
 		alg, ok := algorithm.(*Algorithm)
 		if !ok || alg == nil {
-			return nil, errors.New("not a hash algorithm")
+			return nil, nil, errors.New("not a hash algorithm")
 		}
-		if alg.family.failure != nil {
-			return nil, alg.family.failure
+		if alg = alg.identified(); alg.family.failure != nil {
+			return alg.fn, nil, alg.family.failure
 		}
 
-		return &alg.zero().hashes, nil
+		return alg.hashFn(), &alg.zero().hashes, nil
 	}
 }
 
@@ -296,8 +303,8 @@ func WithNamedHasher(name string, fn func(hh sszutils.HashWalker) error) error {
 
 // AlgorithmFor returns the Algorithm that compresses with fn. fn hashes its
 // input as consecutive 64-byte pairs into dst; it must be deterministic, safe
-// for concurrent use and support in-place hashing, where dst aliases the
-// front of the input. A function around one hash.Hash instance, as
+// for concurrent use and support the overlapping buffers HashFn describes. A
+// function around one hash.Hash instance, as
 // NativeHashWrapper makes it, is not safe for concurrent use:
 // NativeHashWrapperFactory makes one that is.
 //
@@ -357,8 +364,9 @@ func newAlgorithm(fn HashFn, id fingerprint) (*Algorithm, error) {
 
 // algorithmOfFn makes an Algorithm of its own for fn. Without a function it
 // is one of SHA256. A function that fails while its hash is identified gives
-// an Algorithm of no known hash that answers every compression with that
-// failure; its family keeps the function, so it can be identified again.
+// an Algorithm of no known hash, whose own function answers with that
+// failure; its family keeps the function, which is asked again when the
+// Algorithm is used (see identified).
 func algorithmOfFn(fn HashFn) *Algorithm {
 	family := sha256Family
 	if fn != nil {
@@ -382,6 +390,27 @@ func algorithmOfFn(fn HashFn) *Algorithm {
 	return alg
 }
 
+// identified returns the Algorithm to hash with in place of a: a itself when
+// its hash is known. Otherwise the function is asked again: the Algorithm it
+// gives is kept from the first time it answers, and one that carries the new
+// failure is returned while it does not.
+func (a *Algorithm) identified() *Algorithm {
+	family := a.family
+	if family.failure == nil {
+		return a
+	}
+	if alg := family.identified.Load(); alg != nil {
+		return alg
+	}
+	alg := algorithmOfFn(family.build)
+	if alg.family.failure != nil {
+		return alg
+	}
+	family.identified.CompareAndSwap(nil, alg)
+
+	return family.identified.Load()
+}
+
 // Compatible reports whether both Algorithms compute the same hash, so a tree
 // has one root under either of them. Algorithms that differ only in their
 // backend, as SHA256 and SHA256Native do, are compatible. A hash is told
@@ -390,6 +419,10 @@ func (a *Algorithm) Compatible(other *Algorithm) bool {
 	if other == nil {
 		return false
 	}
+	if a.family == other.family {
+		return true
+	}
+	a, other = a.identified(), other.identified()
 
 	return a.family == other.family || (a.family.failure == nil && a.family.fingerprint == other.family.fingerprint)
 }
@@ -407,6 +440,13 @@ func (a *Algorithm) Pool() *HasherPool {
 
 // HashFn returns the function the Algorithm compresses with.
 func (a *Algorithm) HashFn() HashFn {
+	return a.identified().hashFn()
+}
+
+// hashFn returns the function of the Algorithm as it is, without asking a
+// function that failed while its hash was identified again: what reads the
+// function next to the zero subtree roots reads both from one Algorithm.
+func (a *Algorithm) hashFn() HashFn {
 	if a.fn != nil {
 		return a.fn
 	}
@@ -432,6 +472,9 @@ func (a *Algorithm) HashPair(dst *[32]byte, pair *[64]byte) error {
 			return nil
 		}
 		fn = a.pool.CurrentHashFn()
+	} else if a.family.failure != nil {
+		// The function failed while its hash was identified: ask it again.
+		fn = a.identified().fn
 	}
 	p, _ := pairPool.Get().(*[64]byte)
 	*p = *pair
@@ -450,7 +493,7 @@ var pairPool = sync.Pool{New: func() any { return new([64]byte) }}
 // nearest valid level. An Algorithm whose hash could not be identified has
 // no zero subtree roots: it returns nil.
 func (a *Algorithm) ZeroHash(depth int) []byte {
-	if a.family.failure != nil {
+	if a = a.identified(); a.family.failure != nil {
 		return nil
 	}
 	if depth < 0 {
@@ -465,7 +508,7 @@ func (a *Algorithm) ZeroHash(depth int) []byte {
 // ZeroHashes returns the zero subtree roots of all 65 depths. They are all
 // zero for an Algorithm whose hash could not be identified.
 func (a *Algorithm) ZeroHashes() [65][32]byte {
-	return a.zero().hashes
+	return a.identified().zero().hashes
 }
 
 // ZeroHashLevel returns the depth of the zero subtree with the given root.
@@ -474,7 +517,7 @@ func (a *Algorithm) ZeroHashLevel(hash []byte) (int, bool) {
 	if len(hash) != 32 {
 		return 0, false
 	}
-	level, ok := a.zero().levels[[32]byte(hash)]
+	level, ok := a.identified().zero().levels[[32]byte(hash)]
 
 	return level, ok
 }

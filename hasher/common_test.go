@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/sha512"
+	"errors"
 	"hash"
 	"sync/atomic"
 	"testing"
@@ -37,7 +38,6 @@ type isolationValue struct {
 	A uint64
 	L []uint64        `ssz-max:"1024"`
 	E []isolationElem `ssz-max:"16"`
-	R isolationRootOnly
 }
 
 // A run under one hash touches nothing of another: it builds none of the
@@ -127,8 +127,15 @@ func runEveryEntryPoint(t *testing.T, name string, alg *hasher.Algorithm) {
 			t.Fatalf("%s: %s: %v", name, step, err)
 		}
 	}
-	value := &isolationValue{A: 1, L: []uint64{1, 2, 3}, E: []isolationElem{{X: 1}, {X: 2}}, R: isolationRootOnly{A: 4, B: 5}}
+	value := &isolationValue{A: 1, L: []uint64{1, 2, 3}, E: []isolationElem{{X: 1}, {X: 2}}}
 	option := dynssz.WithHashAlgorithm(alg)
+
+	// The argument-less method is called under SHA256 alone: under another
+	// hash its type has no root.
+	rootOnly := &struct{ R isolationRootOnly }{R: isolationRootOnly{A: 4, B: 5}}
+	if _, err := dynssz.NewDynSsz(nil).HashTreeRoot(rootOnly, option); errors.Is(err, sszutils.ErrHashAlgorithmMismatch) == alg.Compatible(hasher.SHA256) {
+		t.Errorf("%s: root of a type with only an argument-less HashTreeRoot(): %v", name, err)
+	}
 	proofOption := treeproof.WithAlgorithm(alg)
 
 	for engine, ds := range map[string]*dynssz.DynSsz{
@@ -337,5 +344,75 @@ func TestReplacedBuiltInPoolsKeepTheirAlgorithm(t *testing.T) { //nolint:paralle
 		if got := poolRoot(t, pool); got != want {
 			t.Errorf("%s: root %x, want %x", name, got, want)
 		}
+	}
+}
+
+// A hash function is handed buffers that overlap, with the destination
+// beginning before the input, by a reduction that moves its hashes down as it
+// computes them. The built-in functions hash them as they hash two buffers.
+func TestHashFnOverlappingBuffers(t *testing.T) {
+	const pairs = 40
+	input := make([]byte, pairs*64)
+	for i := range input {
+		input[i] = byte(i*7 + i>>8)
+	}
+
+	for name, fn := range map[string]hasher.HashFn{
+		"SHA256":                   hasher.SHA256.HashFn(),
+		"SHA256Native":             hasher.SHA256Native.HashFn(),
+		"NativeHashWrapper":        hasher.NativeHashWrapper(sha256.New()),
+		"NativeHashWrapperFactory": hasher.NativeHashWrapperFactory(sha512.New512_256),
+	} {
+		want := make([]byte, pairs*32)
+		if err := fn(want, input); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// The destination ends inside the input, at its start, or before it.
+		for _, gap := range []int{0, 32, 64, 96, pairs*32 - 32, pairs * 32, pairs*32 + 32} {
+			buf := make([]byte, gap+len(input))
+			copy(buf[gap:], input)
+			if err := fn(buf[:pairs*32], buf[gap:]); err != nil || !bytes.Equal(buf[:pairs*32], want) {
+				t.Errorf("%s: destination %d bytes before the input: wrong hashes, err = %v", name, gap, err)
+			}
+		}
+	}
+}
+
+// A pool around a function that fails its first calls hands out a hasher
+// whose function and zero subtree roots belong to one Algorithm: it fails
+// while the function does, and hashes once the function answers.
+func TestPoolOfAFunctionThatFailedAtFirst(t *testing.T) {
+	sha := hasher.NativeHashWrapperFactory(sha256.New)
+	var calls atomic.Int32
+	pool := &hasher.HasherPool{HashFn: func(dst, input []byte) error {
+		if calls.Add(1) <= 2 {
+			return errors.New("refused")
+		}
+		return sha(dst, input)
+	}}
+
+	root := func(hh *hasher.Hasher) ([32]byte, error) {
+		idx := hh.Index()
+		hh.PutUint64(1)
+		hh.MerkleizeWithMixin(idx, 1, 8)
+		return hh.HashRoot()
+	}
+	want, err := root(hasher.NewHasher())
+	if err != nil {
+		t.Fatalf("reference root: %v", err)
+	}
+
+	hh := pool.Get()
+	if got, err := root(hh); err == nil && got != want {
+		t.Errorf("root while the function fails: %x, want %x or an error", got, want)
+	}
+	hh.Reset()
+	if got, err := root(hh); err != nil || got != want {
+		t.Errorf("root once the function answers: %x, %v; want %x", got, err, want)
+	}
+	pool.Put(hh)
+	hh = pool.Get()
+	if got, err := root(hh); err != nil || got != want || !hh.Algorithm().Compatible(hasher.SHA256) {
+		t.Errorf("root of the next checkout: %x, %v; want %x", got, err, want)
 	}
 }

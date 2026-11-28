@@ -1626,18 +1626,22 @@ func testCodegenPayloadByReflection(t *testing.T, payload any, specs map[string]
 		t.Fatalf("HashTreeRoot mismatch: ref=%x gen=%x", refHash, genHash)
 	}
 
-	// Under another hash the engines agree as well.
+	// Under another hash the engines agree as well. A child that is hashed
+	// by its argument-less HashTreeRoot() has no root there; the reference
+	// calls no such method.
 	second := dynssz.WithHashAlgorithm(SecondHash)
 	genSecond, err := genDs.HashTreeRoot(payload, second)
-	if err != nil {
-		t.Fatalf("generated HashTreeRoot under the second hash failed: %v", err)
-	}
-	refSecond, err := refDs.HashTreeRoot(payload, second)
-	if err != nil {
-		t.Fatalf("reflection HashTreeRoot under the second hash failed: %v", err)
-	}
-	if refSecond != genSecond {
-		t.Fatalf("second hash HashTreeRoot mismatch: ref=%x gen=%x", refSecond, genSecond)
+	if !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		if err != nil {
+			t.Fatalf("generated HashTreeRoot under the second hash failed: %v", err)
+		}
+		refSecond, refErr := refDs.HashTreeRoot(payload, second)
+		if refErr != nil {
+			t.Fatalf("reflection HashTreeRoot under the second hash failed: %v", refErr)
+		}
+		if refSecond != genSecond {
+			t.Fatalf("second hash HashTreeRoot mismatch: ref=%x gen=%x", refSecond, genSecond)
+		}
 	}
 
 	// Compare size
@@ -7185,9 +7189,9 @@ func TestCodegenHashAnnotation(t *testing.T) {
 	}
 }
 
-// A child that has only an argument-less HashTreeRoot() and a structure
-// without a hash tree root is hashed by its method under SHA256, and has no
-// root under another hash, with both engines.
+// A child that has only an argument-less HashTreeRoot() is hashed by its
+// method under SHA256, whatever its structure, and has no root under another
+// hash, with both engines.
 func TestCodegenRootOnlyChildWithoutStructureRoot(t *testing.T) {
 	holder := ForeignRootOnlyListHolder_Payload
 	words := ForeignRootOnlyWordsHolder_Payload
@@ -7207,45 +7211,29 @@ func TestCodegenRootOnlyChildWithoutStructureRoot(t *testing.T) {
 			if root, err := ds.HashTreeRoot(value); err != nil || root != want {
 				t.Errorf("%s %s: root %x, %v; want %x", name, kind, root, err, want)
 			}
-			if _, err := ds.HashTreeRoot(value, dynssz.WithHashAlgorithm(SecondHash)); !errors.Is(err, sszutils.ErrExtendedTypeDisabled) {
-				t.Errorf("%s %s under another hash: err = %v, want ErrExtendedTypeDisabled", name, kind, err)
+			if _, err := ds.HashTreeRoot(value, dynssz.WithHashAlgorithm(SecondHash)); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+				t.Errorf("%s %s under another hash: err = %v, want ErrHashAlgorithmMismatch", name, kind, err)
 			}
 		}
 	}
 }
 
-// A child with only an argument-less HashTreeRoot() is walked under another
-// hash, and a list without a limit below it is refused where it is reduced:
-// a value that never reaches one has a root in both engines.
-func TestCodegenRootOnlyChildReachingNoRoot(t *testing.T) {
+// A child with an argument-less HashTreeRoot() and a limit expression is
+// walked under another hash by both engines, whether the expression resolves
+// to the static limit or to another one.
+func TestCodegenRootOnlyChildWithExpression(t *testing.T) {
 	second := dynssz.WithHashAlgorithm(SecondHash)
-	empty := ForeignRootOnlyNestedHolder_Payload
-	filled := ForeignRootOnlyNestedHolder{X: 7, O: ForeignRootOnlyNested{Items: []ForeignRootOnlyElem{{L: []uint64{1}}}}}
+	generated := ForeignRootOnlySpecListHolder_Payload
+	reflected := ForeignRootOnlySpecListHolderPlain(generated)
 
-	// The empty list of at most four elements is the zero subtree root of
-	// depth two with the length mixed in.
-	var pair [64]byte
-	var list, want [32]byte
-	copy(pair[:32], SecondHash.ZeroHash(2))
-	if err := SecondHash.HashPair(&list, &pair); err != nil {
-		t.Fatalf("HashPair: %v", err)
-	}
-	pair = [64]byte{}
-	binary.LittleEndian.PutUint64(pair[:], empty.X)
-	copy(pair[32:], list[:])
-	if err := SecondHash.HashPair(&want, &pair); err != nil {
-		t.Fatalf("HashPair: %v", err)
-	}
-
-	for name, ds := range map[string]*dynssz.DynSsz{
-		"generated":  dynssz.NewDynSsz(nil),
-		"reflection": dynssz.NewDynSsz(nil, dynssz.WithNoDelegation()),
-	} {
-		if root, err := ds.HashTreeRoot(&empty, second); err != nil || root != want {
-			t.Errorf("%s empty: root %x, %v; want %x", name, root, err, want)
+	for _, limit := range []uint64{8, 9} {
+		ds := dynssz.NewDynSsz(map[string]any{"MAX_ITEMS": limit})
+		want, err := ds.HashTreeRoot(&reflected, second)
+		if err != nil {
+			t.Fatalf("limit %d: reflection: %v", limit, err)
 		}
-		if _, err := ds.HashTreeRoot(&filled, second); !errors.Is(err, sszutils.ErrExtendedTypeDisabled) {
-			t.Errorf("%s with an element: err = %v, want ErrExtendedTypeDisabled", name, err)
+		if got, err := ds.HashTreeRoot(&generated, second); err != nil || got != want {
+			t.Errorf("limit %d: generated root %x, %v; want %x", limit, got, err, want)
 		}
 	}
 }
@@ -7302,9 +7290,35 @@ func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 	}
 }
 
+// The static hash method of a recursive type that goes through the
+// spec-aware one passes its nesting depth on.
+func TestCodegenRecursionDepthThroughStaticHash(t *testing.T) {
+	if _, generated := any(&RecursiveDualHash{}).(sszutils.DynamicHashRoot); !generated {
+		t.Skip("no generated code present")
+	}
+
+	// Past the 1024 default, as in TestCodegenRecursionDepthBound.
+	node := &RecursiveDualHash{F: ForeignDualHash{A: 1}}
+	for range 1200 {
+		node = &RecursiveDualHash{F: ForeignDualHash{A: 1}, Children: []*RecursiveDualHash{node}}
+	}
+
+	if _, err := dynssz.NewDynSsz(nil).HashTreeRoot(node); !errors.Is(err, sszutils.ErrMaxDepthExceeded) {
+		t.Errorf("HashTreeRoot err = %v, want ErrMaxDepthExceeded", err)
+	}
+	static, ok := any(node).(sszutils.FastsszHashRoot)
+	if !ok {
+		t.Fatal("the generated type has no static HashTreeRoot")
+	}
+	if _, err := static.HashTreeRoot(); !errors.Is(err, sszutils.ErrMaxDepthExceeded) {
+		t.Errorf("static HashTreeRoot err = %v, want ErrMaxDepthExceeded", err)
+	}
+}
+
 // An argument-less HashTreeRoot method computes its root with sha256. Under
-// another hash both engines walk a child that has a structure, and still call
-// the method of a custom type, which answers for its root itself.
+// another hash both engines refuse a child that has a structure, which is
+// walked where the methods are not used, and still call the method of a
+// custom type, which answers for its root itself.
 func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 	second := dynssz.WithHashAlgorithm(SecondHash)
 	engines := map[string]*dynssz.DynSsz{
@@ -7312,7 +7326,7 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 		"reflection": dynssz.NewDynSsz(nil, dynssz.WithNoDelegation(), dynssz.WithNoFastSsz()),
 	}
 
-	// A structured child is walked.
+	// A structured child is refused by the engines that call its method.
 	holder := ForeignHashWithHolder_Payload
 	var chunks [64]byte
 	binary.LittleEndian.PutUint64(chunks[:], holder.F.A)
@@ -7322,11 +7336,16 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HashPair: %v", err)
 	}
-	for name, ds := range engines {
-		root, rootErr := ds.HashTreeRoot(&holder, second)
-		if rootErr != nil || root != want {
-			t.Errorf("%s structured child: root %x, %v; want %x", name, root, rootErr, want)
+	for name, ds := range map[string]*dynssz.DynSsz{
+		"generated":  engines["generated"],
+		"reflection": dynssz.NewDynSsz(nil, dynssz.WithNoDelegation()),
+	} {
+		if _, rootErr := ds.HashTreeRoot(&holder, second); !errors.Is(rootErr, sszutils.ErrHashAlgorithmMismatch) {
+			t.Errorf("%s structured child: err = %v, want ErrHashAlgorithmMismatch", name, rootErr)
 		}
+	}
+	if root, rootErr := engines["reflection"].HashTreeRoot(&holder, second); rootErr != nil || root != want {
+		t.Errorf("structured child without fastssz methods: root %x, %v; want %x", root, rootErr, want)
 	}
 
 	// A custom type is hashed through its method, declared size or not.

@@ -364,9 +364,11 @@ types:
     output: gen_edgecases.go
   - name: ForeignRootOnlyBitsHolder
     output: gen_edgecases.go
-  - name: ForeignRootOnlyNestedHolder
+  - name: ForeignRootOnlySpecListHolder
     output: gen_edgecases.go
   - name: ForeignDualHashHolder
+    output: gen_edgecases.go
+  - name: RecursiveDualHash
     output: gen_edgecases.go
   - name: FastsszTagged
     output: gen_edgecases.go

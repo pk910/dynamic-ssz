@@ -10825,6 +10825,47 @@ func (c *walkerRootCustom) HashTreeRootWith(hh sszutils.HashWalker) error {
 	return nil
 }
 
+// legacyRootSpecList is legacyRootStruct over a list whose limit is a spec
+// expression.
+type legacyRootSpecList struct {
+	L []uint64 `ssz-max:"8" dynssz-max:"MAX_ITEMS"`
+}
+
+func (l *legacyRootSpecList) HashTreeRoot() ([32]byte, error) {
+	return legacyRootMarker, nil
+}
+
+// A type with only an argument-less HashTreeRoot() and a limit expression is
+// walked under another hash whatever the expression resolves to: generated
+// code never hashes such a type by its method.
+func TestLegacyHashRootWithExpressionUnderAnotherHash(t *testing.T) {
+	second := WithHashAlgorithm(secondHash)
+	type plain struct {
+		L []uint64 `ssz-max:"8" dynssz-max:"MAX_ITEMS"`
+	}
+	type holder struct {
+		N uint64
+		L legacyRootSpecList
+	}
+	type plainHolder struct {
+		N uint64
+		L plain
+	}
+
+	// The limit equals the static one, and differs from it.
+	for _, limit := range []uint64{8, 9} {
+		ds := NewDynSsz(map[string]any{"MAX_ITEMS": limit})
+		want, err := ds.HashTreeRoot(&plainHolder{N: 1, L: plain{L: []uint64{2, 3}}}, second)
+		if err != nil {
+			t.Fatalf("limit %d: root of the plain structure: %v", limit, err)
+		}
+		got, err := ds.HashTreeRoot(&holder{N: 1, L: legacyRootSpecList{L: []uint64{2, 3}}}, second)
+		if err != nil || got != want {
+			t.Errorf("limit %d: root %x, %v; want %x", limit, got, err, want)
+		}
+	}
+}
+
 func TestLegacyHashRootUnderAnotherHash(t *testing.T) {
 	second := WithHashAlgorithm(secondHash)
 	ds := NewDynSsz(nil)
@@ -10844,17 +10885,21 @@ func TestLegacyHashRootUnderAnotherHash(t *testing.T) {
 		t.Errorf("sha256 root %x, want %x", got, want)
 	}
 
-	// Under the second hash the struct is walked instead.
-	got, err = ds.HashTreeRoot(holder, second)
-	if err != nil {
-		t.Fatalf("the second hash HashTreeRoot: %v", err)
+	// Under the second hash the method has no root to give, for a field and
+	// for the value itself. Without the fastssz methods the struct is walked.
+	if _, err = ds.HashTreeRoot(holder, second); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("the second hash root: err = %v, want ErrHashAlgorithmMismatch", err)
+	}
+	if _, err = ds.HashTreeRoot(&holder.L, second); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("the second hash root of the struct itself: err = %v, want ErrHashAlgorithmMismatch", err)
+	}
+	if _, err = ds.GetTree(holder, second); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("the second hash tree: err = %v, want ErrHashAlgorithmMismatch", err)
 	}
 	inner := secondHashPair([32]byte{2}, [32]byte{3})
-	if want := secondHashPair([32]byte{1}, inner); got != want {
-		t.Errorf("the second hash root %x, want %x", got, want)
-	}
-	if got, err = ds.HashTreeRoot(&holder.L, second); err != nil || got != inner {
-		t.Errorf("the second hash root of the struct itself %x, %v; want %x", got, err, inner)
+	got, err = NewDynSsz(nil, WithNoFastSsz()).HashTreeRoot(holder, second)
+	if want := secondHashPair([32]byte{1}, inner); err != nil || got != want {
+		t.Errorf("the second hash root without fastssz methods %x, %v; want %x", got, err, want)
 	}
 
 	// A custom type answers for its root whatever it does to produce it: its

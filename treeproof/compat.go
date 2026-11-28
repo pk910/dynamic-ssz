@@ -103,9 +103,15 @@ func NewEmptyNode(zeroOrderHash []byte, opts ...Option) *Node {
 // into a Wrapper.
 func NewNodeWithLR(left, right *Node, opts ...Option) *Node {
 	alg := algorithmOf(opts)
-	children, err := inner(alg, []*Node{left, right})
-	if err != nil {
-		panic("NewNodeWithLR: " + err.Error())
+	var children [2]*node
+	for i, child := range [2]*Node{left, right} {
+		if child == nil {
+			continue
+		}
+		if err := child.joins(alg); err != nil {
+			panic("NewNodeWithLR: " + err.Error())
+		}
+		children[i] = child.node()
 	}
 	return &Node{n: newBranch(children[0], children[1]), alg: alg}
 }
@@ -335,11 +341,15 @@ func WithHashFn(fn hasher.HashFn) FinalizeOption {
 //
 // The tree is built for the Algorithm derived from fn, as
 // hasher.NewHasherWithHashFn derives it: fn is called once to find the hash
-// it computes.
+// it computes, and again when the tree is hashed or read if it failed that
+// call. Without a function the Wrapper is the one NewWrapper returns.
 //
 // Deprecated: use NewWrapper with the Algorithm of the function
 // (WithAlgorithm, hasher.AlgorithmFor), which is derived once.
 func NewWrapperWithHashFn(fn hasher.HashFn) *Wrapper {
+	if fn == nil {
+		return NewWrapper()
+	}
 	return NewWrapper(WithAlgorithm((&hasher.HasherPool{HashFn: fn}).Algorithm()))
 }
 

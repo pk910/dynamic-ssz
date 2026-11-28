@@ -191,11 +191,11 @@ func TestAlgorithmZeroHashes(t *testing.T) {
 		if got := tt.alg.ZeroHash(1000); [32]byte(got) != hashes[64] {
 			t.Errorf("%s: ZeroHash(1000) is not clamped to depth 64", tt.name)
 		}
-		if table, err := zerohash.Table(tt.alg); err != nil || *table != hashes {
+		if _, table, err := zerohash.Hashing(tt.alg); err != nil || *table != hashes {
 			t.Errorf("%s: the shared zero subtree roots are not those of the Algorithm: %v", tt.name, err)
 		}
 		for _, none := range []any{nil, (*Algorithm)(nil)} {
-			if table, err := zerohash.Table(none); table != nil || err == nil {
+			if _, table, err := zerohash.Hashing(none); table != nil || err == nil {
 				t.Error("a value that is no Algorithm has zero subtree roots")
 			}
 		}
@@ -952,6 +952,97 @@ func TestUnidentifiedAlgorithmHasNoZeroHashes(t *testing.T) {
 	}
 	if _, ok := alg.ZeroHashLevel(make([]byte, 32)); ok {
 		t.Error("ZeroHashLevel knows a zero subtree root")
+	}
+}
+
+// The Algorithm of a function that failed while its hash was identified asks
+// the function again when it is used, and keeps the Algorithm it then gives.
+func TestUnidentifiedAlgorithmIsIdentifiedAgain(t *testing.T) {
+	refusal := errors.New("refused")
+	var failing atomic.Bool
+	failing.Store(true)
+	sha := NativeHashWrapperFactory(sha256.New)
+	alg := NewHasherWithHashFn(func(dst, input []byte) error {
+		if failing.Load() {
+			return refusal
+		}
+		return sha(dst, input)
+	}).Algorithm()
+
+	pair := [64]byte{1}
+	var got [32]byte
+	if err := alg.HashPair(&got, &pair); !errors.Is(err, refusal) {
+		t.Errorf("HashPair of a failing function: err = %v, want %v", err, refusal)
+	}
+	// What the function reports now is what is returned.
+	refusal = errors.New("refused again")
+	if err := alg.HashPair(&got, &pair); !errors.Is(err, refusal) {
+		t.Errorf("HashPair of a function failing again: err = %v, want %v", err, refusal)
+	}
+	if _, zero, err := zerohash.Hashing(alg); zero != nil || !errors.Is(err, refusal) {
+		t.Errorf("hashing of a failing function: roots %v, err = %v", zero != nil, err)
+	}
+	if again := alg.identified(); again.family.failure == nil {
+		t.Error("a failing function was identified")
+	}
+	root := func(hh sszutils.HashWalker) error {
+		idx := hh.Index()
+		hh.PutUint64(1)
+		hh.PutUint64(2)
+		hh.Merkleize(idx)
+		hashed, err := hh.HashRoot()
+		got = hashed
+
+		return err
+	}
+	if err := alg.WithHasher(root); !errors.Is(err, refusal) {
+		t.Errorf("pooled hasher of a failing function: err = %v, want %v", err, refusal)
+	}
+	if alg.Compatible(SHA256) || SHA256.Compatible(alg) || alg.ZeroHash(1) != nil {
+		t.Error("a failing function has a hash")
+	}
+
+	failing.Store(false)
+	if err := alg.HashPair(&got, &pair); err != nil || got != sha256.Sum256(pair[:]) {
+		t.Errorf("HashPair once the function answers: %x, %v", got, err)
+	}
+	// The destination may lie on the pair.
+	var overlap [80]byte
+	copy(overlap[16:], pair[:])
+	if err := alg.HashPair((*[32]byte)(overlap[:32]), (*[64]byte)(overlap[16:])); err != nil || [32]byte(overlap[:32]) != sha256.Sum256(pair[:]) {
+		t.Errorf("HashPair into its pair: %x, %v", overlap[:32], err)
+	}
+	fn, zero, err := zerohash.Hashing(alg)
+	if err != nil || *zero != SHA256.ZeroHashes() {
+		t.Fatalf("hashing once the function answers: err = %v", err)
+	}
+	if err = fn(got[:], pair[:]); err != nil || got != sha256.Sum256(pair[:]) {
+		t.Errorf("function once it answers: %x, %v", got, err)
+	}
+	if err = alg.HashFn()(got[:], pair[:]); err != nil || got != sha256.Sum256(pair[:]) {
+		t.Errorf("HashFn once the function answers: %x, %v", got, err)
+	}
+	// Twice: the second hasher comes back from the pool.
+	for range 2 {
+		var want [32]byte
+		if err = SHA256Native.WithHasher(root); err != nil {
+			t.Fatalf("reference root: %v", err)
+		}
+		want = got
+		if err = alg.WithHasher(root); err != nil || got != want {
+			t.Errorf("pooled hasher once the function answers: %x, %v; want %x", got, err, want)
+		}
+	}
+	if !alg.Compatible(SHA256) || !SHA256.Compatible(alg) {
+		t.Error("the Algorithm is not compatible with SHA256 once the function answers")
+	}
+	level, ok := alg.ZeroHashLevel(alg.ZeroHash(3))
+	if !ok || level != 3 || alg.ZeroHashes() != SHA256.ZeroHashes() {
+		t.Error("the Algorithm has no zero subtree roots once the function answers")
+	}
+	identified := alg.identified()
+	if identified == alg || identified != alg.identified() || !identified.Compatible(SHA256) || identified.identified() != identified {
+		t.Error("the function is not identified once, as a SHA256 function")
 	}
 }
 

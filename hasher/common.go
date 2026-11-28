@@ -66,6 +66,12 @@ func logfn(format string, a ...any) {
 // HashFn is a function that hashes pairs of 32-byte chunks from input into dst.
 // It processes the input as consecutive 64-byte pairs and writes each 32-byte
 // hash result into dst.
+//
+// dst and input are two buffers or overlap in one. Where they overlap, dst
+// begins at or before the input: the hash of a pair may then land on that pair
+// or on pairs before it, never on a pair after it. A function that works
+// through the pairs front to back, and has read a pair before it writes its
+// hash, supports this.
 type HashFn func(dst []byte, input []byte) error
 
 // nativeHashPairs hashes input as consecutive 64-byte pairs into dst using
@@ -191,10 +197,15 @@ func (hh *HasherPool) CurrentHashFn() HashFn {
 func (hh *HasherPool) Get() *Hasher {
 	hasher, _ := hh.pool.Get().(*Hasher)
 	alg := hh.Algorithm()
+	// A pool whose Algorithm has no hash yet hands out a hasher of what its
+	// function is identified as by now, asked once per checkout. Its hashers
+	// never keep that Algorithm, so they get here.
 	switch {
 	case hasher == nil:
 		hasher = newHasher(alg)
+		alg = hasher.alg
 	case hasher.alg != alg:
+		alg = alg.identified()
 		hasher.alg = alg
 		hasher.zero = alg.zero()
 	}

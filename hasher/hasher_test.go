@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -2474,5 +2475,37 @@ func TestDeferredRunFlushedOnShapeChange(t *testing.T) {
 				t.Fatalf("deferred root %x != in-place root %x", got[:8], want[:8])
 			}
 		})
+	}
+}
+
+// A hasher made for a function that fails its first call, and answers from
+// the second on, pads with the zero subtree roots of the hash that function
+// computes.
+func TestHasherOfAFunctionThatFailedAtFirst(t *testing.T) {
+	sha := NativeHashWrapperFactory(sha256.New)
+	var calls atomic.Int32
+	hh := NewHasherWithHashFn(func(dst, input []byte) error {
+		if calls.Add(1) == 1 {
+			return errors.New("refused")
+		}
+		return sha(dst, input)
+	})
+
+	root := func(hh *Hasher) [32]byte {
+		idx := hh.Index()
+		hh.PutUint64(1)
+		hh.MerkleizeWithMixin(idx, 1, 8)
+		hashed, err := hh.HashRoot()
+		if err != nil {
+			t.Fatalf("HashRoot: %v", err)
+		}
+
+		return hashed
+	}
+	if got, want := root(hh), root(NewHasher()); got != want {
+		t.Errorf("root %x, want %x", got, want)
+	}
+	if !hh.Algorithm().Compatible(SHA256) {
+		t.Error("the hasher is not one of a SHA256 function")
 	}
 }
