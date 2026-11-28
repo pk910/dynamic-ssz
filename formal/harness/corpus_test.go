@@ -155,7 +155,8 @@ func TestCorpusLink(t *testing.T) {
 			t.Run(a.name+"/"+e.Stage+"/"+e.Name, func(t *testing.T) {
 				o.t = t
 				c.t = t
-				defer func() { o.t = t; c.t = t }()
+				o.opaqueLeaves = e.Legacy
+				defer func() { o.t = t; c.t = t; o.opaqueLeaves = false }()
 				ctx := a.name + "/" + e.Stage + "/" + e.Name
 				// inHouse holds the engines to the in-house certified codec:
 				// verdict agreement, and the root on every path; for spec-defined
