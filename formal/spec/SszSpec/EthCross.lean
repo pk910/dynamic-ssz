@@ -485,16 +485,12 @@ theorem X_minimal_deneb_SyncCommitteeMessage : sameLayout D_minimal_AltairSyncCo
 theorem X_minimal_deneb_Validator : sameLayout D_minimal_Validator (SszType.desc (α := Validator)) = true := by decide
 theorem X_minimal_deneb_VoluntaryExit : sameLayout D_minimal_VoluntaryExit (SszType.desc (α := VoluntaryExit)) = true := by decide
 theorem X_minimal_deneb_Withdrawal : sameLayout D_minimal_CapellaWithdrawal (SszType.desc (α := Withdrawal)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_electra_AggregateAndProof : sameLayout D_minimal_ElectraAggregateAndProof (SszType.desc (α := AggregateAndProof Preset.minimal Fork.pectra)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_electra_Attestation : sameLayout D_minimal_ElectraAttestation (SszType.desc (α := Attestation Preset.minimal Fork.pectra)) = false := by decide
+theorem X_minimal_electra_AggregateAndProof : sameLayout D_minimal_ElectraAggregateAndProof (SszType.desc (α := AggregateAndProof Preset.minimal Fork.pectra)) = true := by decide
+theorem X_minimal_electra_Attestation : sameLayout D_minimal_ElectraAttestation (SszType.desc (α := Attestation Preset.minimal Fork.pectra)) = true := by decide
 theorem X_minimal_electra_AttestationData : sameLayout D_minimal_AttestationData (SszType.desc (α := AttestationData)) = true := by decide
 theorem X_minimal_electra_AttesterSlashing : sameLayout D_minimal_ElectraAttesterSlashing (SszType.desc (α := AttesterSlashing Preset.minimal Fork.pectra)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_electra_BeaconBlock : sameLayout D_minimal_ElectraBeaconBlock (SszType.desc (α := BeaconBlock Preset.minimal Fork.pectra)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_electra_BeaconBlockBody : sameLayout D_minimal_ElectraBeaconBlockBody (SszType.desc (α := BeaconBlockBody Preset.minimal Fork.pectra)) = false := by decide
+theorem X_minimal_electra_BeaconBlock : sameLayout D_minimal_ElectraBeaconBlock (SszType.desc (α := BeaconBlock Preset.minimal Fork.pectra)) = true := by decide
+theorem X_minimal_electra_BeaconBlockBody : sameLayout D_minimal_ElectraBeaconBlockBody (SszType.desc (α := BeaconBlockBody Preset.minimal Fork.pectra)) = true := by decide
 theorem X_minimal_electra_BeaconBlockHeader : sameLayout D_minimal_BeaconBlockHeader (SszType.desc (α := BeaconBlockHeader)) = true := by decide
 theorem X_minimal_electra_BeaconState : sameLayout D_minimal_ElectraBeaconState (SszType.desc (α := BeaconState Preset.minimal Fork.pectra)) = true := by decide
 theorem X_minimal_electra_BlobIdentifier : sameLayout D_minimal_DenebBlobIdentifier (SszType.desc (α := BlobIdentifier)) = true := by decide
@@ -518,10 +514,8 @@ theorem X_minimal_electra_PendingDeposit : sameLayout D_minimal_ElectraPendingDe
 theorem X_minimal_electra_PendingConsolidation : sameLayout D_minimal_ElectraPendingConsolidation (SszType.desc (α := PendingConsolidation)) = true := by decide
 theorem X_minimal_electra_PendingPartialWithdrawal : sameLayout D_minimal_ElectraPendingPartialWithdrawal (SszType.desc (α := PendingPartialWithdrawal)) = true := by decide
 theorem X_minimal_electra_ProposerSlashing : sameLayout D_minimal_ProposerSlashing (SszType.desc (α := ProposerSlashing)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_electra_SignedAggregateAndProof : sameLayout D_minimal_ElectraSignedAggregateAndProof (SszType.desc (α := SignedAggregateAndProof Preset.minimal Fork.pectra)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_electra_SignedBeaconBlock : sameLayout D_minimal_ElectraSignedBeaconBlock (SszType.desc (α := SignedBeaconBlock Preset.minimal Fork.pectra)) = false := by decide
+theorem X_minimal_electra_SignedAggregateAndProof : sameLayout D_minimal_ElectraSignedAggregateAndProof (SszType.desc (α := SignedAggregateAndProof Preset.minimal Fork.pectra)) = true := by decide
+theorem X_minimal_electra_SignedBeaconBlock : sameLayout D_minimal_ElectraSignedBeaconBlock (SszType.desc (α := SignedBeaconBlock Preset.minimal Fork.pectra)) = true := by decide
 theorem X_minimal_electra_SignedBeaconBlockHeader : sameLayout D_minimal_SignedBeaconBlockHeader (SszType.desc (α := SignedBeaconBlockHeader)) = true := by decide
 theorem X_minimal_electra_SignedBLSToExecutionChange : sameLayout D_minimal_CapellaSignedBLSToExecutionChange (SszType.desc (α := SignedBLSToExecutionChange)) = true := by decide
 theorem X_minimal_electra_SignedContributionAndProof : sameLayout D_minimal_AltairSignedContributionAndProof (SszType.desc (α := SignedContributionAndProof Preset.minimal)) = true := by decide
@@ -534,16 +528,12 @@ theorem X_minimal_electra_Validator : sameLayout D_minimal_Validator (SszType.de
 theorem X_minimal_electra_VoluntaryExit : sameLayout D_minimal_VoluntaryExit (SszType.desc (α := VoluntaryExit)) = true := by decide
 theorem X_minimal_electra_Withdrawal : sameLayout D_minimal_CapellaWithdrawal (SszType.desc (α := Withdrawal)) = true := by decide
 theorem X_minimal_electra_WithdrawalRequest : sameLayout D_minimal_ElectraWithdrawalRequest (SszType.desc (α := WithdrawalRequest)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_fulu_AggregateAndProof : sameLayout D_minimal_ElectraAggregateAndProof (SszType.desc (α := AggregateAndProof Preset.minimal Fork.fusaka)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_fulu_Attestation : sameLayout D_minimal_ElectraAttestation (SszType.desc (α := Attestation Preset.minimal Fork.fusaka)) = false := by decide
+theorem X_minimal_fulu_AggregateAndProof : sameLayout D_minimal_ElectraAggregateAndProof (SszType.desc (α := AggregateAndProof Preset.minimal Fork.fusaka)) = true := by decide
+theorem X_minimal_fulu_Attestation : sameLayout D_minimal_ElectraAttestation (SszType.desc (α := Attestation Preset.minimal Fork.fusaka)) = true := by decide
 theorem X_minimal_fulu_AttestationData : sameLayout D_minimal_AttestationData (SszType.desc (α := AttestationData)) = true := by decide
 theorem X_minimal_fulu_AttesterSlashing : sameLayout D_minimal_ElectraAttesterSlashing (SszType.desc (α := AttesterSlashing Preset.minimal Fork.fusaka)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_fulu_BeaconBlock : sameLayout D_minimal_ElectraBeaconBlock (SszType.desc (α := BeaconBlock Preset.minimal Fork.fusaka)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_fulu_BeaconBlockBody : sameLayout D_minimal_ElectraBeaconBlockBody (SszType.desc (α := BeaconBlockBody Preset.minimal Fork.fusaka)) = false := by decide
+theorem X_minimal_fulu_BeaconBlock : sameLayout D_minimal_ElectraBeaconBlock (SszType.desc (α := BeaconBlock Preset.minimal Fork.fusaka)) = true := by decide
+theorem X_minimal_fulu_BeaconBlockBody : sameLayout D_minimal_ElectraBeaconBlockBody (SszType.desc (α := BeaconBlockBody Preset.minimal Fork.fusaka)) = true := by decide
 theorem X_minimal_fulu_BeaconBlockHeader : sameLayout D_minimal_BeaconBlockHeader (SszType.desc (α := BeaconBlockHeader)) = true := by decide
 theorem X_minimal_fulu_BeaconState : sameLayout D_minimal_FuluBeaconState (SszType.desc (α := BeaconState Preset.minimal Fork.fusaka)) = true := by decide
 theorem X_minimal_fulu_BlobIdentifier : sameLayout D_minimal_DenebBlobIdentifier (SszType.desc (α := BlobIdentifier)) = true := by decide
@@ -567,10 +557,8 @@ theorem X_minimal_fulu_PendingDeposit : sameLayout D_minimal_ElectraPendingDepos
 theorem X_minimal_fulu_PendingConsolidation : sameLayout D_minimal_ElectraPendingConsolidation (SszType.desc (α := PendingConsolidation)) = true := by decide
 theorem X_minimal_fulu_PendingPartialWithdrawal : sameLayout D_minimal_ElectraPendingPartialWithdrawal (SszType.desc (α := PendingPartialWithdrawal)) = true := by decide
 theorem X_minimal_fulu_ProposerSlashing : sameLayout D_minimal_ProposerSlashing (SszType.desc (α := ProposerSlashing)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_fulu_SignedAggregateAndProof : sameLayout D_minimal_ElectraSignedAggregateAndProof (SszType.desc (α := SignedAggregateAndProof Preset.minimal Fork.fusaka)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_fulu_SignedBeaconBlock : sameLayout D_minimal_ElectraSignedBeaconBlock (SszType.desc (α := SignedBeaconBlock Preset.minimal Fork.fusaka)) = false := by decide
+theorem X_minimal_fulu_SignedAggregateAndProof : sameLayout D_minimal_ElectraSignedAggregateAndProof (SszType.desc (α := SignedAggregateAndProof Preset.minimal Fork.fusaka)) = true := by decide
+theorem X_minimal_fulu_SignedBeaconBlock : sameLayout D_minimal_ElectraSignedBeaconBlock (SszType.desc (α := SignedBeaconBlock Preset.minimal Fork.fusaka)) = true := by decide
 theorem X_minimal_fulu_SignedBeaconBlockHeader : sameLayout D_minimal_SignedBeaconBlockHeader (SszType.desc (α := SignedBeaconBlockHeader)) = true := by decide
 theorem X_minimal_fulu_SignedBLSToExecutionChange : sameLayout D_minimal_CapellaSignedBLSToExecutionChange (SszType.desc (α := SignedBLSToExecutionChange)) = true := by decide
 theorem X_minimal_fulu_SignedContributionAndProof : sameLayout D_minimal_AltairSignedContributionAndProof (SszType.desc (α := SignedContributionAndProof Preset.minimal)) = true := by decide
@@ -583,16 +571,12 @@ theorem X_minimal_fulu_Validator : sameLayout D_minimal_Validator (SszType.desc 
 theorem X_minimal_fulu_VoluntaryExit : sameLayout D_minimal_VoluntaryExit (SszType.desc (α := VoluntaryExit)) = true := by decide
 theorem X_minimal_fulu_Withdrawal : sameLayout D_minimal_CapellaWithdrawal (SszType.desc (α := Withdrawal)) = true := by decide
 theorem X_minimal_fulu_WithdrawalRequest : sameLayout D_minimal_ElectraWithdrawalRequest (SszType.desc (α := WithdrawalRequest)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_gloas_AggregateAndProof : sameLayout D_minimal_GloasAggregateAndProof (SszType.desc (α := AggregateAndProof Preset.minimal Fork.glamsterdam)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_gloas_Attestation : sameLayout D_minimal_GloasAttestation (SszType.desc (α := Attestation Preset.minimal Fork.glamsterdam)) = false := by decide
+theorem X_minimal_gloas_AggregateAndProof : sameLayout D_minimal_GloasAggregateAndProof (SszType.desc (α := AggregateAndProof Preset.minimal Fork.glamsterdam)) = true := by decide
+theorem X_minimal_gloas_Attestation : sameLayout D_minimal_GloasAttestation (SszType.desc (α := Attestation Preset.minimal Fork.glamsterdam)) = true := by decide
 theorem X_minimal_gloas_AttestationData : sameLayout D_minimal_AttestationData (SszType.desc (α := AttestationData)) = true := by decide
 theorem X_minimal_gloas_AttesterSlashing : sameLayout D_minimal_GloasAttesterSlashing (SszType.desc (α := AttesterSlashing Preset.minimal Fork.glamsterdam)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_gloas_BeaconBlock : sameLayout D_minimal_GloasBeaconBlock (SszType.desc (α := BeaconBlock Preset.minimal Fork.glamsterdam)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_gloas_BeaconBlockBody : sameLayout D_minimal_GloasBeaconBlockBody (SszType.desc (α := BeaconBlockBody Preset.minimal Fork.glamsterdam)) = false := by decide
+theorem X_minimal_gloas_BeaconBlock : sameLayout D_minimal_GloasBeaconBlock (SszType.desc (α := BeaconBlock Preset.minimal Fork.glamsterdam)) = true := by decide
+theorem X_minimal_gloas_BeaconBlockBody : sameLayout D_minimal_GloasBeaconBlockBody (SszType.desc (α := BeaconBlockBody Preset.minimal Fork.glamsterdam)) = true := by decide
 theorem X_minimal_gloas_BeaconBlockHeader : sameLayout D_minimal_BeaconBlockHeader (SszType.desc (α := BeaconBlockHeader)) = true := by decide
 theorem X_minimal_gloas_BeaconState : sameLayout D_minimal_GloasBeaconState (SszType.desc (α := BeaconState Preset.minimal Fork.glamsterdam)) = true := by decide
 theorem X_minimal_gloas_BLSToExecutionChange : sameLayout D_minimal_CapellaBLSToExecutionChange (SszType.desc (α := BLSToExecutionChange)) = true := by decide
@@ -626,10 +610,8 @@ theorem X_minimal_gloas_PendingDeposit : sameLayout D_minimal_ElectraPendingDepo
 theorem X_minimal_gloas_PendingPartialWithdrawal : sameLayout D_minimal_ElectraPendingPartialWithdrawal (SszType.desc (α := PendingPartialWithdrawal)) = true := by decide
 theorem X_minimal_gloas_ProposerPreferences : sameLayout D_minimal_GloasProposerPreferences (SszType.desc (α := ProposerPreferences)) = true := by decide
 theorem X_minimal_gloas_ProposerSlashing : sameLayout D_minimal_ProposerSlashing (SszType.desc (α := ProposerSlashing)) = true := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_gloas_SignedAggregateAndProof : sameLayout D_minimal_GloasSignedAggregateAndProof (SszType.desc (α := SignedAggregateAndProof Preset.minimal Fork.glamsterdam)) = false := by decide
-/-- Known divergence (committee_bits): see formal/README.md, Findings. -/
-theorem X_minimal_gloas_SignedBeaconBlock : sameLayout D_minimal_GloasSignedBeaconBlock (SszType.desc (α := SignedBeaconBlock Preset.minimal Fork.glamsterdam)) = false := by decide
+theorem X_minimal_gloas_SignedAggregateAndProof : sameLayout D_minimal_GloasSignedAggregateAndProof (SszType.desc (α := SignedAggregateAndProof Preset.minimal Fork.glamsterdam)) = true := by decide
+theorem X_minimal_gloas_SignedBeaconBlock : sameLayout D_minimal_GloasSignedBeaconBlock (SszType.desc (α := SignedBeaconBlock Preset.minimal Fork.glamsterdam)) = true := by decide
 theorem X_minimal_gloas_SignedBeaconBlockHeader : sameLayout D_minimal_SignedBeaconBlockHeader (SszType.desc (α := SignedBeaconBlockHeader)) = true := by decide
 theorem X_minimal_gloas_SignedBLSToExecutionChange : sameLayout D_minimal_CapellaSignedBLSToExecutionChange (SszType.desc (α := SignedBLSToExecutionChange)) = true := by decide
 theorem X_minimal_gloas_SignedContributionAndProof : sameLayout D_minimal_AltairSignedContributionAndProof (SszType.desc (α := SignedContributionAndProof Preset.minimal)) = true := by decide
