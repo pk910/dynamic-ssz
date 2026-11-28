@@ -23,7 +23,7 @@ answers per line:
   `OK`; its codec is built from the certified combinators, so it carries the
   theorems. A declared name shadows a compiled one.
 * `A <algorithm>` — hash every following request with the named algorithm:
-  `sha256` (the default), `sha256-swapped` (SHA-256 over the children in
+  `sha256` (the default; `sha256-generic` is the same here), `sha256-swapped` (SHA-256 over the children in
   swapped order, a synthetic second algorithm) or `keccak256`. Answered `OK`.
   The model is stated for an arbitrary compression function
   (`Merkle.HashAlg`), so every theorem holds under each of them.
@@ -56,7 +56,7 @@ def hexOf (bs : List UInt8) : String :=
 
 /-- The algorithms the oracle can hash with, by the name the request uses. -/
 def algorithmNamed : String → Option Merkle.HashAlg
-  | "sha256" => some Merkle.sha256Alg
+  | "sha256" | "sha256-generic" => some Merkle.sha256Alg
   | "sha256-swapped" => some ⟨fun l r => SHA256.sha256 (r ++ l)⟩
   | "keccak256" => some ⟨fun l r => Keccak.keccak256 (l ++ r)⟩
   | _ => none
