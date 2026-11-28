@@ -153,13 +153,38 @@ func TestCorpusMisuse(t *testing.T) {
 	t.Logf("misuse: %d values refused or agreed on across %d corpus types", tried, len(entries))
 }
 
-// padsOptionals reports a slice-backed vector of optional or optional-list
-// elements: the engines disagree on how its padding elements encode
-// (ISSUES L10: generated code pads with absent optionals, reflection with
-// present zero values).
+// padsOptionals reports a type that holds, at any depth, a slice-backed
+// vector of optional or optional-list elements: the engines disagree on how
+// its padding elements encode (ISSUES L10: generated code pads with absent
+// optionals, reflection with present zero values).
 func padsOptionals(desc *ssztypes.TypeDescriptor) bool {
-	if desc.SszType != ssztypes.SszVectorType || desc.Kind != reflect.Slice || desc.ElemDesc == nil {
+	seen := map[*ssztypes.TypeDescriptor]bool{}
+	var walk func(d *ssztypes.TypeDescriptor) bool
+	walk = func(d *ssztypes.TypeDescriptor) bool {
+		if d == nil || seen[d] {
+			return false
+		}
+		seen[d] = true
+		if d.SszType == ssztypes.SszVectorType && d.Kind == reflect.Slice && d.ElemDesc != nil &&
+			(d.ElemDesc.SszType == ssztypes.SszOptionalType || d.ElemDesc.SszType == ssztypes.SszOptionalListType) {
+			return true
+		}
+		if walk(d.ElemDesc) {
+			return true
+		}
+		if d.ContainerDesc != nil {
+			for i := range d.ContainerDesc.Fields {
+				if walk(d.ContainerDesc.Fields[i].Type) {
+					return true
+				}
+			}
+		}
+		for _, v := range d.UnionVariants {
+			if walk(v) {
+				return true
+			}
+		}
 		return false
 	}
-	return desc.ElemDesc.SszType == ssztypes.SszOptionalType || desc.ElemDesc.SszType == ssztypes.SszOptionalListType
+	return walk(desc)
 }

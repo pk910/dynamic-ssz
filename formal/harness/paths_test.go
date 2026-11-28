@@ -492,3 +492,12 @@ func failer(t testing.TB, ctx string) pathFailure {
 		t.Errorf("%s: %s", ctx, msg)
 	}
 }
+
+// goRefusal returns the reflection engine's decode error for raw, for
+// reporting why Go refused an encoding a model accepts.
+func (e *engineSet) goRefusal(newFn func() any, raw []byte) error {
+	if err := e.refl.UnmarshalSSZ(newFn(), raw); err != nil {
+		return err
+	}
+	return e.gen.UnmarshalSSZ(newFn(), raw)
+}

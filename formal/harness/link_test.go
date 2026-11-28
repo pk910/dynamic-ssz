@@ -205,8 +205,8 @@ func TestOracleLink(t *testing.T) {
 				goAccept, mutDecoded := eng.decodePaths(mfail, sub.newFn, mut)
 				oracleAccept, mutRoot := ask(name, mut)
 				if goAccept != oracleAccept {
-					t.Errorf("VERDICT DIVERGENCE gen/%s mutation: go=%v lean=%v (bytes 0x%s)",
-						name, goAccept, oracleAccept, shortHex(mut))
+					t.Errorf("VERDICT DIVERGENCE gen/%s mutation: go=%v lean=%v (go: %v; bytes 0x%s)",
+						name, goAccept, oracleAccept, eng.goRefusal(sub.newFn, mut), shortHex(mut))
 				}
 				if goAccept && oracleAccept {
 					eng.rootPaths(mfail, mutDecoded, mutRoot)

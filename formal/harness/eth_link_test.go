@@ -137,8 +137,8 @@ func TestEthLink(t *testing.T) {
 						macc, mroot := cert.verdict(name, mut)
 						msacc, msroot := spec.decode(name, mut)
 						if goAcc != macc || goAcc != msacc {
-							t.Errorf("VERDICT DIVERGENCE gen/%s mutation: go=%v cert=%v spec=%v (bytes 0x%s)",
-								name, goAcc, macc, msacc, shortHex(mut))
+							failer(t, "gen-mut/"+name)("VERDICT DIVERGENCE gen/%s mutation: go=%v cert=%v spec=%v (go: %v; bytes 0x%s)",
+								name, goAcc, macc, msacc, eng.goRefusal(sub.newFn, mut), shortHex(mut))
 						}
 						if goAcc && macc && msacc {
 							if mroot != msroot {
