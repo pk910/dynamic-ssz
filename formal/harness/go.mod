@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/golang/snappy v1.0.0
 	github.com/pk910/dynamic-ssz v1.4.0
+	github.com/pk910/keccaktree v0.0.1
 	golang.org/x/tools v0.30.0
 	gopkg.in/yaml.v2 v2.4.0
 	pgregory.net/rapid v1.3.0

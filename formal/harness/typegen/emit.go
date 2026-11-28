@@ -23,6 +23,11 @@ type Root struct {
 	// Views are schema views of a container root: structs with a subset or a
 	// reordering of its fields, matched by name.
 	Views []View
+	// Legacy: the root is a container whose first field is a legacy type
+	// (stage legacy); RootIsChunk and LegacySpec describe that field's shape.
+	Legacy      bool
+	RootIsChunk bool
+	LegacySpec  bool
 }
 
 // View is one schema view of a container root.
@@ -49,13 +54,14 @@ func (t *tagSet) String() string        { return strings.Join(t.pairs, " ") }
 
 // Emitter writes shapes as Go declarations.
 type Emitter struct {
-	decls   []string          // named type declarations, in dependency order
-	names   map[*Shape]string // shapes that got a named type
-	Names   []string          // every named type declared, roots and helpers
-	count   int
-	imports map[string]bool
-	self    string // the root being emitted (what a SelfRef points to)
-	customs map[uint64]bool
+	decls        []string          // named type declarations, in dependency order
+	names        map[*Shape]string // shapes that got a named type
+	Names        []string          // every named type declared, roots and helpers
+	count        int
+	imports      map[string]bool
+	self         string // the root being emitted (what a SelfRef points to)
+	customs      map[uint64]bool
+	legacyEngine bool
 }
 
 // NewEmitter returns an empty emitter.
@@ -90,10 +96,18 @@ func (e *Emitter) Root(r *Root) {
 	e.self = r.Name
 	switch s.Kind {
 	case Container, ProgContainer:
-		e.decls = append(e.decls, fmt.Sprintf("// %s: %s\ntype %s %s\n", r.Name, r.Desc, r.Name, e.structBody(s)))
+		d := fmt.Sprintf("// %s: %s\ntype %s %s\n", r.Name, r.Desc, r.Name, e.structBody(s))
+		if s.HashDecl != "" {
+			e.imports["github.com/pk910/dynamic-ssz/sszutils"] = true
+			d += fmt.Sprintf("\nvar _ = sszutils.Annotate[%s](`%s`)\n", r.Name, hashTag(s.HashDecl))
+		}
+		e.decls = append(e.decls, d)
 	default:
 		typ, tags := e.typeExpr(s)
 		d := fmt.Sprintf("// %s: %s\ntype %s %s\n", r.Name, r.Desc, r.Name, typ)
+		if s.HashDecl != "" {
+			tags = join(tags, hashTag(s.HashDecl))
+		}
 		if tags != "" {
 			e.imports["github.com/pk910/dynamic-ssz/sszutils"] = true
 			d += fmt.Sprintf("\nvar _ = sszutils.Annotate[%s](`%s`)\n", r.Name, tags)
@@ -101,6 +115,9 @@ func (e *Emitter) Root(r *Root) {
 		e.decls = append(e.decls, d)
 	}
 }
+
+// hashTag spells the ssz-hash annotation of an algorithm name.
+func hashTag(alg string) string { return fmt.Sprintf("ssz-hash:%q", alg) }
 
 // EmitViews declares the view types of a root: structs with the view's
 // fields, spelled exactly as the root spells them.
@@ -134,13 +151,21 @@ func (e *Emitter) named(s *Shape, prefix string) string {
 	}
 	switch s.Kind {
 	case Container, ProgContainer:
-		e.decls = append(e.decls, fmt.Sprintf("// %s\ntype %s %s\n", s.Describe(), name, e.structBody(s)))
+		d := fmt.Sprintf("// %s\ntype %s %s\n", s.Describe(), name, e.structBody(s))
+		if s.HashDecl != "" {
+			e.imports["github.com/pk910/dynamic-ssz/sszutils"] = true
+			d += fmt.Sprintf("\nvar _ = sszutils.Annotate[%s](`%s`)\n", name, hashTag(s.HashDecl))
+		}
+		e.decls = append(e.decls, d)
 	case CompatUnion, Union, Wrapper:
 		typ, _ := e.typeExpr(s)
 		e.decls = append(e.decls, fmt.Sprintf("// %s\ntype %s = %s\n", s.Describe(), name, typ))
 	default:
 		typ, tags := e.typeExpr(s)
 		d := fmt.Sprintf("// %s\ntype %s %s\n", s.Describe(), name, typ)
+		if s.HashDecl != "" {
+			tags = join(tags, hashTag(s.HashDecl))
+		}
 		if tags != "" {
 			e.imports["github.com/pk910/dynamic-ssz/sszutils"] = true
 			d += fmt.Sprintf("\nvar _ = sszutils.Annotate[%s](`%s`)\n", name, tags)
@@ -153,6 +178,9 @@ func (e *Emitter) named(s *Shape, prefix string) string {
 // elemExpr returns the Go type of a collection element or union option: a
 // basic type inline, anything that needs tags or a struct as a named type.
 func (e *Emitter) elemExpr(s *Shape) string {
+	if s.HashDecl != "" && s.Kind != Legacy {
+		return e.named(s, "E")
+	}
 	switch s.Kind {
 	case Bool, Uint8, Uint16, Uint32, Uint64, Int8, Int16, Int32, Int64, Float32, Float64:
 		typ, _ := e.typeExpr(s)
@@ -198,6 +226,14 @@ func (e *Emitter) structBody(s *Shape) string {
 
 // fieldExpr returns the Go type and tags of a container field.
 func (e *Emitter) fieldExpr(s *Shape) (string, string) {
+	if s.HashDecl != "" && s.Kind != Legacy {
+		switch s.Kind {
+		case CompatUnion, Union, Wrapper:
+			// generic aliases cannot carry an annotation
+		default:
+			return e.named(s, "Hd"), ""
+		}
+	}
 	switch s.Kind {
 	case Container, ProgContainer:
 		return e.named(s, "C"), ""
@@ -212,6 +248,9 @@ func (e *Emitter) fieldExpr(s *Shape) (string, string) {
 // typeExpr returns the Go type expression and the tags that give it s's
 // SSZ meaning (as struct tags or an Annotate string).
 func (e *Emitter) typeExpr(s *Shape) (string, string) {
+	if s.Kind == Legacy {
+		return e.legacyType(s), ""
+	}
 	if (s.Kind == Vector || s.Kind == List || s.Kind == ProgList) && dimmed(s.Elem) {
 		return e.dimmedCollection(s)
 	}
@@ -458,6 +497,51 @@ var _ = sszutils.Annotate[%s](`+"`"+`ssz-type:"custom" ssz-size:"%d"`+"`"+`)
 	return name
 }
 
+// legacyType declares the legacy type of s (once): the Go type of s.Elem
+// with methods that serialize it and hash it with SHA-256 by delegating to a
+// method-less shadow type of the same shape, and no hash walker method. Its
+// SSZ shape is s.Elem's. Neither the type nor its shadow gets generated
+// methods.
+func (e *Emitter) legacyType(s *Shape) string {
+	if n, ok := e.names[s]; ok {
+		return n
+	}
+	name := e.fresh("Lg")
+	e.names[s] = name
+	shadow := "lg" + strings.TrimPrefix(name, "Lg") + "Shadow"
+	inner := s.Elem
+	var typ, tags string
+	switch inner.Kind {
+	case Container, ProgContainer:
+		typ = e.structBody(inner)
+	default:
+		typ, tags = e.typeExpr(inner)
+	}
+	e.imports["github.com/pk910/dynamic-ssz"] = true
+	if !e.legacyEngine {
+		e.legacyEngine = true
+		e.decls = append(e.decls, "// legacyEngine serializes the legacy types' shadows: a plain instance, SHA-256.\nvar legacyEngine = dynssz.NewDynSsz(nil, dynssz.WithExtendedTypes())\n")
+	}
+	d := fmt.Sprintf("// %s: legacy type of %s: its own methods serialize it and hash it with SHA-256; no hash walker method.\ntype %s %s\n\n// %s is %s without methods, what its methods delegate to.\ntype %s %s\n", name, inner.Describe(), name, typ, shadow, name, shadow, typ)
+	if tags != "" {
+		e.imports["github.com/pk910/dynamic-ssz/sszutils"] = true
+		d += fmt.Sprintf("\nvar _ = sszutils.Annotate[%s](`%s`)\n\nvar _ = sszutils.Annotate[%s](`%s`)\n", name, tags, shadow, tags)
+	}
+	d += fmt.Sprintf(`
+func (l *%[1]s) MarshalSSZ() ([]byte, error) { return legacyEngine.MarshalSSZ((*%[2]s)(l)) }
+
+func (l *%[1]s) MarshalSSZTo(dst []byte) ([]byte, error) { return legacyEngine.MarshalSSZTo((*%[2]s)(l), dst) }
+
+func (l *%[1]s) SizeSSZ() int { n, _ := legacyEngine.SizeSSZ((*%[2]s)(l)); return n }
+
+func (l *%[1]s) UnmarshalSSZ(buf []byte) error { return legacyEngine.UnmarshalSSZ((*%[2]s)(l), buf) }
+
+func (l *%[1]s) HashTreeRoot() ([32]byte, error) { return legacyEngine.HashTreeRoot((*%[2]s)(l)) }
+`, name, shadow)
+	e.decls = append(e.decls, d)
+	return name
+}
+
 // optionalElem returns the pointee type of an optional and the tags that
 // describe the pointee (they stay on the field, as dynamic-ssz reads them).
 func (e *Emitter) optionalElem(s *Shape) (string, string) {
@@ -699,8 +783,8 @@ func Registry(pkg string, roots []*Root) (string, error) {
 			}
 			views = "[]ViewEntry{" + strings.Join(parts, ", ") + "}"
 		}
-		fmt.Fprintf(&b, "\t\tEntry{Name: %q, Stage: %q, Shape: %q, Decl: %q, DeclStatic: %q, CertDecl: %q, CertDeclStatic: %q, Extended: %v, IllFormed: %v, Recursive: %v, Unrolled: %s, CertUnrolled: %s, Opaque: %v, Views: %s, New: func() any { return new(%s) }},\n",
-			r.Name, r.Stage, r.Desc, r.Shape.Decl(), r.Shape.DeclStatic(), r.Shape.CertDecl(), r.Shape.CertDeclStatic(), r.Shape.Extended(), r.IllFormed, r.Shape.Recursive(), unrolled, certUnrolled, r.Shape.Opaque(), views, r.Name)
+		fmt.Fprintf(&b, "\t\tEntry{Name: %q, Stage: %q, Shape: %q, Decl: %q, DeclStatic: %q, CertDecl: %q, CertDeclStatic: %q, Extended: %v, IllFormed: %v, Recursive: %v, Unrolled: %s, CertUnrolled: %s, Opaque: %v, Views: %s, HashDecl: %q, Legacy: %v, RootIsChunk: %v, LegacySpec: %v, New: func() any { return new(%s) }},\n",
+			r.Name, r.Stage, r.Desc, r.Shape.Decl(), r.Shape.DeclStatic(), r.Shape.CertDecl(), r.Shape.CertDeclStatic(), r.Shape.Extended(), r.IllFormed, r.Shape.Recursive(), unrolled, certUnrolled, r.Shape.Opaque(), views, r.Shape.HashDecl, r.Legacy, r.RootIsChunk, r.LegacySpec, r.Name)
 	}
 	b.WriteString("\t)\n}\n")
 	out, err := format.Source([]byte(b.String()))

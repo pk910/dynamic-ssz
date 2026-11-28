@@ -15,6 +15,7 @@ import (
 	"github.com/pk910/dynamic-ssz/hasher"
 	"github.com/pk910/dynamic-ssz/ssztypes"
 	"github.com/pk910/dynamic-ssz/sszutils"
+	"github.com/pk910/dynamic-ssz/treeproof"
 )
 
 // engineSet is every dynamic-ssz configuration the link holds to the
@@ -29,6 +30,15 @@ type engineSet struct {
 	genVerbose, reflVerb  *dynssz.DynSsz // verbose logging into a discarding callback
 	reflDepth2            *dynssz.DynSsz // nesting bound of two levels (recursive values beyond it are refused)
 	genStreamCap, reflCap *dynssz.DynSsz // unknown-size streams capped at 4 KiB
+
+	// alg is the compression function the set hashes with, nil under the
+	// SSZ default; genDefault and reflDefault are instances whose default
+	// algorithm is alg (WithDefaultHashAlgorithm), so a plain call on them
+	// hashes with it without a call option.
+	alg                     *hasher.Algorithm
+	algName                 string
+	genDefault, reflDefault *dynssz.DynSsz
+	specs                   map[string]any
 
 	// specParametric caches, per Go type, whether a resolved spec value
 	// differs from its static default: the generated static methods
@@ -63,6 +73,7 @@ func newEngineSet(specs map[string]any) *engineSet {
 	tiny := []dynssz.DynSszOption{dynssz.WithStreamReaderBufferSize(8), dynssz.WithStreamWriterBufferSize(8)}
 	quiet := dynssz.WithLogCb(func(string, ...any) {})
 	return &engineSet{
+		specs:        specs,
 		gen:          dynssz.NewDynSsz(specs, ext),
 		refl:         dynssz.NewDynSsz(specs, ext, noDel),
 		genAsync:     dynssz.NewDynSsz(specs, ext, async),
@@ -76,6 +87,65 @@ func newEngineSet(specs map[string]any) *engineSet {
 		genStreamCap: dynssz.NewDynSsz(specs, ext, dynssz.WithMaxStreamSize(4096)),
 		reflCap:      dynssz.NewDynSsz(specs, ext, noDel, dynssz.WithMaxStreamSize(4096)),
 	}
+}
+
+// under returns the set hashing with a: the same engines, with the algorithm
+// passed as a call option, plus two instances whose default algorithm is a.
+// Under the SSZ default algorithm the set is returned unchanged.
+func (e *engineSet) under(a hashAlgorithm) *engineSet {
+	if a.isDefault() {
+		return e
+	}
+	ext := dynssz.WithExtendedTypes()
+	noDel := dynssz.WithNoDelegation()
+	c := *e
+	c.alg, c.algName = a.alg, a.name
+	c.genDefault = dynssz.NewDynSsz(e.specs, ext, dynssz.WithDefaultHashAlgorithm(a.alg))
+	c.reflDefault = dynssz.NewDynSsz(e.specs, ext, noDel, dynssz.WithDefaultHashAlgorithm(a.alg))
+	c.specParametric = nil
+	return &c
+}
+
+// callOpts names the set's algorithm to a call, or nothing under the default.
+func (e *engineSet) callOpts() []dynssz.CallOption {
+	if e.alg == nil {
+		return nil
+	}
+	return []dynssz.CallOption{dynssz.WithHashAlgorithm(e.alg)}
+}
+
+// treeOpts names the set's algorithm to treeproof, or nothing under the default.
+func (e *engineSet) treeOpts() []treeproof.Option {
+	if e.alg == nil {
+		return nil
+	}
+	return []treeproof.Option{treeproof.WithAlgorithm(e.alg)}
+}
+
+// algorithm is the set's algorithm, SHA-256 under the default.
+func (e *engineSet) algorithm() *hasher.Algorithm {
+	if e.alg == nil {
+		return hasher.SHA256
+	}
+	return e.alg
+}
+
+// walk runs fn with a hash walker of the set's algorithm and returns the
+// root the walker is left with.
+func (e *engineSet) walk(fn func(hh sszutils.HashWalker) error) (string, error) {
+	var root string
+	err := e.algorithm().WithHasher(func(hh sszutils.HashWalker) error {
+		if err := fn(hh); err != nil {
+			return err
+		}
+		r, err := hh.(interface{ HashRoot() ([32]byte, error) }).HashRoot()
+		if err != nil {
+			return err
+		}
+		root = hex.EncodeToString(r[:])
+		return nil
+	})
+	return root, err
 }
 
 // failingWriter accepts limit bytes and then fails every Write: the encoders
@@ -409,14 +479,51 @@ func (e *engineSet) rootPaths(fail pathFailure, v any, want string) string {
 	}{{"codegen", e.gen}, {"reflection", e.refl}, {"codegen-async", e.genAsync},
 		{"reflection-async", e.reflAsync}, {"reflection-native-sha256", e.reflNative},
 		{"codegen-verbose", e.genVerbose}, {"reflection-verbose", e.reflVerb}} {
-		r, err := eng.ds.HashTreeRoot(v)
+		r, err := eng.ds.HashTreeRoot(v, e.callOpts()...)
 		out = append(out, res{eng.name + "/HashTreeRoot", hex.EncodeToString(r[:]), err})
+	}
+	if e.alg != nil {
+		// The instance default names the algorithm; no call option.
+		for _, eng := range []struct {
+			name string
+			ds   *dynssz.DynSsz
+		}{{"codegen-default-alg", e.genDefault}, {"reflection-default-alg", e.reflDefault}} {
+			r, err := eng.ds.HashTreeRoot(v)
+			out = append(out, res{eng.name + "/HashTreeRoot", hex.EncodeToString(r[:]), err})
+		}
+		// A call option is honoured over another instance default: the
+		// SHA-256 root, as the plain instance answers it.
+		r, err := e.genDefault.HashTreeRoot(v, dynssz.WithHashAlgorithm(hasher.SHA256))
+		r0, err0 := e.gen.HashTreeRoot(v)
+		if (err == nil) != (err0 == nil) || r != r0 {
+			fail("codegen-default-alg/HashTreeRoot(WithHashAlgorithm(sha256)) = (%x, %v), plain sha256 = (%x, %v)", r, err, r0, err0)
+		}
+		// A walker of another algorithm than the call names is refused.
+		for _, eng := range []struct {
+			name string
+			ds   *dynssz.DynSsz
+		}{{"codegen", e.gen}, {"reflection", e.refl}} {
+			err := e.algorithm().WithHasher(func(hh sszutils.HashWalker) error {
+				return eng.ds.HashTreeRootWith(v, hh, dynssz.WithHashAlgorithm(hasher.SHA256))
+			})
+			if !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+				fail("%s/HashTreeRootWith with a %s walker and a call naming sha256: err=%v, want ErrHashAlgorithmMismatch", eng.name, e.algName, err)
+			}
+		}
+	}
+	// The facade with a caller-supplied walker of the algorithm.
+	for _, eng := range []struct {
+		name string
+		ds   *dynssz.DynSsz
+	}{{"codegen", e.gen}, {"reflection", e.refl}} {
+		root, err := e.walk(func(hh sszutils.HashWalker) error { return eng.ds.HashTreeRootWith(v, hh, e.callOpts()...) })
+		out = append(out, res{eng.name + "/HashTreeRootWith", root, err})
 	}
 	for _, eng := range []struct {
 		name string
 		ds   *dynssz.DynSsz
 	}{{"codegen", e.gen}, {"reflection", e.refl}} {
-		tree, err := eng.ds.GetTree(v)
+		tree, err := eng.ds.GetTree(v, e.callOpts()...)
 		root := ""
 		if err == nil {
 			root = hex.EncodeToString(tree.Hash())
@@ -424,31 +531,22 @@ func (e *engineSet) rootPaths(fail pathFailure, v any, want string) string {
 		out = append(out, res{eng.name + "/GetTree", root, err})
 	}
 	if e.directStatic(v) {
-		if m, ok := v.(sszutils.FastsszHashRoot); ok {
+		// The argument-less generated method hashes with SHA-256 (or the
+		// algorithm the type declares), so it answers the model only under
+		// the default algorithm.
+		if m, ok := v.(sszutils.FastsszHashRoot); ok && e.alg == nil {
 			r, err := m.HashTreeRoot()
 			out = append(out, res{"generated/HashTreeRoot", hex.EncodeToString(r[:]), err})
 		}
+		// The walker carries the algorithm, so the generated walk answers
+		// the model under every algorithm.
 		if m, ok := v.(sszutils.FastsszHashRootWith); ok {
-			hh := hasher.NewHasher()
-			err := m.HashTreeRootWith(hh)
-			root := ""
-			if err == nil {
-				var r [32]byte
-				r, err = hh.HashRoot()
-				root = hex.EncodeToString(r[:])
-			}
+			root, err := e.walk(m.HashTreeRootWith)
 			out = append(out, res{"generated/HashTreeRootWith", root, err})
 		}
 	}
 	if m, ok := v.(sszutils.DynamicHashRoot); ok {
-		hh := hasher.NewHasher()
-		err := m.HashTreeRootWithDyn(e.gen, hh)
-		root := ""
-		if err == nil {
-			var r [32]byte
-			r, err = hh.HashRoot()
-			root = hex.EncodeToString(r[:])
-		}
+		root, err := e.walk(func(hh sszutils.HashWalker) error { return m.HashTreeRootWithDyn(e.gen, hh) })
 		out = append(out, res{"generated/HashTreeRootWithDyn", root, err})
 	}
 	for _, r := range out {

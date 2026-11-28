@@ -58,97 +58,111 @@ func TestEthLink(t *testing.T) {
 		if !only("ETH_LINK_PRESETS", preset) {
 			continue
 		}
-		eng := newEngineSet(loadPreset(t, preset))
-		for _, fork := range ethForks {
-			if !only("ETH_LINK_FORKS", fork.Fork) {
-				continue
-			}
-			for _, et := range fork.Types {
-				name := ethCertName(preset, et.GoName)
-				// Phase 1: consensus-spec-tests replay.
-				if casesDir != "" {
-					dir := filepath.Join(casesDir, preset, fork.Fork, "ssz_static", et.SpecName, "ssz_random")
-					entries, _ := os.ReadDir(dir)
-					sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-					for _, e := range entries {
-						if !e.IsDir() {
-							continue
-						}
-						ctx := preset + "/" + fork.Fork + "/" + et.SpecName + "/" + e.Name()
-						raw, root := readSpecCase(t, filepath.Join(dir, e.Name()))
-						fail := failer(t, ctx)
-						ok, decoded := eng.decodePaths(fail, et.New, raw)
-						if !ok {
-							t.Errorf("%s: Go rejects a consensus-spec-tests encoding", ctx)
-							continue
-						}
-						if enc, _ := eng.encodePaths(fail, decoded); hex.EncodeToString(enc) != hex.EncodeToString(raw) {
-							t.Errorf("%s: re-encoding differs from the consensus-spec-tests encoding", ctx)
-						}
-						eng.rootPaths(fail, decoded, root)
-						replayed++
-						if len(raw) > maxOracle {
-							continue
-						}
-						start := time.Now()
-						if acc, r := cert.verdict(name, raw); !acc || r != root {
-							t.Errorf("%s: SszCert model: accept=%v root=%s, pyspec root %s", ctx, acc, r, root)
-						}
-						if acc, r := spec.decode(name, raw); !acc || r != root {
-							t.Errorf("%s: EthLib spec: accept=%v root=%s, pyspec root %s", ctx, acc, r, root)
-						}
-						if d := time.Since(start); d > 20*time.Second {
-							t.Logf("%s: oracles took %v for %d bytes", ctx, d, len(raw))
-						}
-						oracleChecked++
-					}
+		base := newEngineSet(loadPreset(t, preset))
+		for _, a := range linkAlgorithms(t) {
+			cert.algorithm(a.name)
+			spec.algorithm(a.name)
+			eng := base.under(a)
+			// The consensus-spec-tests roots are SHA-256 roots; under another
+			// algorithm the replay holds the models and the engines to each
+			// other only.
+			pyRoot := func(root string) string {
+				if a.isDefault() {
+					return root
 				}
-				// Phase 2: generated values and mutations. Types whose smallest
-				// encoding is huge (mainnet states: 65536-entry vectors) are
-				// covered by the replay; generating them would only time the
-				// oracles.
-				if desc := runtimeDescriptor(t, eng.refl, et.New); desc.MinSize > maxGenBytes {
-					t.Logf("%s: generation skipped (minimum encoding %d bytes)", name, desc.MinSize)
+				return ""
+			}
+			for _, fork := range ethForks {
+				if !only("ETH_LINK_FORKS", fork.Fork) {
 					continue
 				}
-				sub := subject{name: name, newFn: et.New, spec: true}
-				t.Run(ctx2(preset, fork.Fork, et.SpecName), func(t *testing.T) {
-					cert.t, spec.t = t, t
-					rapid.Check(t, func(rt *rapid.T) {
-						v, err := GenValue(rt, eng.refl, sub.newFn, ethGen)
-						if err != nil {
-							t.Fatalf("generate %s: %v", name, err)
-						}
-						enc, ok := eng.encodePaths(failer(t, "gen/"+name), v)
-						if !ok {
-							t.Fatalf("gen/%s: generated value is not encodable", name)
-						}
-						acc, root := cert.verdict(name, enc)
-						sacc, sroot := spec.decode(name, enc)
-						if !acc || !sacc || root != sroot {
-							t.Errorf("gen/%s: models disagree or reject (cert %v %s, spec %v %s) on 0x%s",
-								name, acc, root, sacc, sroot, shortHex(enc))
-							return
-						}
-						spec.checkValue("gen", name, v, enc, sroot, eng, rng, st)
-						generated++
-						mut := mutateBytes(rt, enc)
-						goAcc, dec := eng.decodePaths(failer(t, "gen-mut/"+name), sub.newFn, mut)
-						macc, mroot := cert.verdict(name, mut)
-						msacc, msroot := spec.decode(name, mut)
-						if goAcc != macc || goAcc != msacc {
-							failer(t, "gen-mut/"+name)("VERDICT DIVERGENCE gen/%s mutation: go=%v cert=%v spec=%v (go: %v; bytes 0x%s)",
-								name, goAcc, macc, msacc, eng.goRefusal(sub.newFn, mut), shortHex(mut))
-						}
-						if goAcc && macc && msacc {
-							if mroot != msroot {
-								t.Errorf("MODEL ROOT DIVERGENCE gen-mut/%s: cert=%s spec=%s", name, mroot, msroot)
+				for _, et := range fork.Types {
+					name := ethCertName(preset, et.GoName)
+					// Phase 1: consensus-spec-tests replay.
+					if casesDir != "" {
+						dir := filepath.Join(casesDir, preset, fork.Fork, "ssz_static", et.SpecName, "ssz_random")
+						entries, _ := os.ReadDir(dir)
+						sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+						for _, e := range entries {
+							if !e.IsDir() {
+								continue
 							}
-							eng.rootPaths(failer(t, "gen-mut/"+name), dec, msroot)
+							ctx := preset + "/" + fork.Fork + "/" + et.SpecName + "/" + e.Name()
+							raw, root := readSpecCase(t, filepath.Join(dir, e.Name()))
+							fail := failer(t, ctx)
+							ok, decoded := eng.decodePaths(fail, et.New, raw)
+							if !ok {
+								t.Errorf("%s: Go rejects a consensus-spec-tests encoding", ctx)
+								continue
+							}
+							if enc, _ := eng.encodePaths(fail, decoded); hex.EncodeToString(enc) != hex.EncodeToString(raw) {
+								t.Errorf("%s: re-encoding differs from the consensus-spec-tests encoding", ctx)
+							}
+							goRoot := eng.rootPaths(fail, decoded, pyRoot(root))
+							replayed++
+							if len(raw) > maxOracle {
+								continue
+							}
+							start := time.Now()
+							if acc, r := cert.verdict(name, raw); !acc || r != goRoot || (a.isDefault() && r != root) {
+								t.Errorf("%s: SszCert model: accept=%v root=%s, Go root %s, pyspec root %s", ctx, acc, r, goRoot, root)
+							}
+							if acc, r := spec.decode(name, raw); !acc || r != goRoot || (a.isDefault() && r != root) {
+								t.Errorf("%s: EthLib spec: accept=%v root=%s, Go root %s, pyspec root %s", ctx, acc, r, goRoot, root)
+							}
+							if d := time.Since(start); d > 20*time.Second {
+								t.Logf("%s: oracles took %v for %d bytes", ctx, d, len(raw))
+							}
+							oracleChecked++
 						}
+					}
+					// Phase 2: generated values and mutations. Types whose smallest
+					// encoding is huge (mainnet states: 65536-entry vectors) are
+					// covered by the replay; generating them would only time the
+					// oracles.
+					if desc := runtimeDescriptor(t, eng.refl, et.New); desc.MinSize > maxGenBytes {
+						t.Logf("%s: generation skipped (minimum encoding %d bytes)", name, desc.MinSize)
+						continue
+					}
+					sub := subject{name: name, newFn: et.New, spec: true}
+					t.Run(a.name+"/"+ctx2(preset, fork.Fork, et.SpecName), func(t *testing.T) {
+						cert.t, spec.t = t, t
+						rapid.Check(t, func(rt *rapid.T) {
+							v, err := GenValue(rt, eng.refl, sub.newFn, ethGen)
+							if err != nil {
+								t.Fatalf("generate %s: %v", name, err)
+							}
+							enc, ok := eng.encodePaths(failer(t, "gen/"+name), v)
+							if !ok {
+								t.Fatalf("gen/%s: generated value is not encodable", name)
+							}
+							acc, root := cert.verdict(name, enc)
+							sacc, sroot := spec.decode(name, enc)
+							if !acc || !sacc || root != sroot {
+								t.Errorf("gen/%s: models disagree or reject (cert %v %s, spec %v %s) on 0x%s",
+									name, acc, root, sacc, sroot, shortHex(enc))
+								return
+							}
+							spec.checkValue("gen", name, v, enc, sroot, eng, rng, st)
+							generated++
+							mut := mutateBytes(rt, enc)
+							goAcc, dec := eng.decodePaths(failer(t, "gen-mut/"+name), sub.newFn, mut)
+							macc, mroot := cert.verdict(name, mut)
+							msacc, msroot := spec.decode(name, mut)
+							if goAcc != macc || goAcc != msacc {
+								failer(t, "gen-mut/"+name)("VERDICT DIVERGENCE gen/%s mutation: go=%v cert=%v spec=%v (go: %v; bytes 0x%s)",
+									name, goAcc, macc, msacc, eng.goRefusal(sub.newFn, mut), shortHex(mut))
+							}
+							if goAcc && macc && msacc {
+								if mroot != msroot {
+									t.Errorf("MODEL ROOT DIVERGENCE gen-mut/%s: cert=%s spec=%s", name, mroot, msroot)
+								}
+								eng.rootPaths(failer(t, "gen-mut/"+name), dec, msroot)
+							}
+						})
 					})
-				})
-				cert.t, spec.t = t, t
+					cert.t, spec.t = t, t
+				}
 			}
 		}
 	}

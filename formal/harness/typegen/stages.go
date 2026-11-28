@@ -428,3 +428,48 @@ func randomShape(rng *rand.Rand, depth int) *Shape {
 		}
 	}
 }
+
+// HashStage is the ssz-hash declaration axis: every leaf as a root declaring
+// keccak256 (H_), the leaf declaring keccak256 as the only field of a plain
+// container (HN_: a nested declaration is not used, the tree has one hash),
+// and a few leaves declaring an algorithm no one registered (Hx_: hashing
+// must fail).
+func HashStage() []*Root {
+	var out []*Root
+	for _, l := range Leaves() {
+		if l.IllFormed || l.Recursive() {
+			continue
+		}
+		// A shape that cannot stand alone as a Go type declares the algorithm
+		// on the container that holds it.
+		declared := l.WithHash("keccak256")
+		if embedOnly(l) {
+			declared = ContainerOf(l).WithHash("keccak256")
+		}
+		out = append(out, NewRoot(name("H", l.Label), declared, "hash"))
+		out = append(out, NewRoot(name("HN", l.Label), ContainerOf(declared, Basic(Uint8)), "hash"))
+	}
+	for _, l := range []*Shape{Basic(Uint64), Bytes(32), ListOf(Basic(Uint64), 8), BitListOf(16), ContainerOf(Basic(Uint8), Bytes(4)), ProgContainerOf([]int{0, 2}, Basic(Uint16), ListOf(Basic(Uint8), 4))} {
+		out = append(out, NewRoot(name("Hx", l.Describe()), l.WithHash("nosuch"), "hash"))
+	}
+	return out
+}
+
+// LegacyStage is the rule for a child that offers only an argument-less
+// HashTreeRoot: every leaf behind a legacy type as the first field of a
+// container (Lc_). Under SHA-256 the method is called; under another
+// algorithm the engines refuse the value unless the field's root takes no
+// hashing (RootIsChunk) or its static methods are not used (spec-parametric).
+func LegacyStage() []*Root {
+	var out []*Root
+	for _, l := range Leaves() {
+		if l.IllFormed || l.Recursive() {
+			continue
+		}
+		lg := LegacyOf(l)
+		r := NewRoot(name("Lc", l.Label), ContainerOf(lg, Basic(Uint8)), "legacy")
+		r.Legacy, r.RootIsChunk, r.LegacySpec = true, lg.RootIsChunk(), lg.SpecParametric()
+		out = append(out, r)
+	}
+	return out
+}

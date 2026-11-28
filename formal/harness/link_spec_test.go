@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pk910/dynamic-ssz/hasher"
 	"github.com/pk910/dynamic-ssz/treeproof"
 	"pgregory.net/rapid"
 )
@@ -137,6 +139,14 @@ func parseHexListOrDash(s string) [][]byte {
 	return out
 }
 
+// algorithm selects the compression function the oracle hashes every
+// following request with (`A <name>`).
+func (o *specOracle) algorithm(name string) {
+	if ans := o.ask("A " + name); ans != "OK" {
+		o.t.Fatalf("spec oracle refused algorithm %s: %s", name, ans)
+	}
+}
+
 // decode answers the spec's verdict and root for raw bytes.
 func (o *specOracle) decode(name string, raw []byte) (bool, string) {
 	ans := o.ask("D " + name + " " + hexOrDash(raw))
@@ -197,7 +207,7 @@ func (o *specOracle) checkValue(ctx, name string, v any, raw []byte, specRoot st
 	if t.Failed() && !errsBefore {
 		return
 	}
-	treeGen, err := eng.gen.GetTree(v)
+	treeGen, err := eng.gen.GetTree(v, eng.callOpts()...)
 	if err != nil {
 		t.Errorf("%s %s: codegen GetTree: %v", ctx, name, err)
 		return
@@ -229,7 +239,7 @@ func (o *specOracle) checkValue(ctx, name string, v any, raw []byte, specRoot st
 				// Documented policy difference: the specification refuses a
 				// branch for the root itself; Go returns the empty branch,
 				// which must still verify trivially against the root.
-				if ok, err := treeproof.VerifyProof(rootGen, goProof); err != nil || !ok {
+				if ok, err := treeproof.VerifyProof(rootGen, goProof, eng.treeOpts()...); err != nil || !ok {
 					t.Errorf("ROOT PROOF %s %s: Go's empty root branch does not verify (ok=%v err=%v)", ctx, name, ok, err)
 				}
 				st.rootPolicy++
@@ -266,9 +276,18 @@ func (o *specOracle) checkValue(ctx, name string, v any, raw []byte, specRoot st
 			t.Errorf("PROOF CROSS-VERIFY %s %s gindex %d: spec rejects Go branch: %s", ctx, name, gi, vans)
 		}
 		leafBytes, _ := hex.DecodeString(specLeaf)
-		ok, err := treeproof.VerifyProof(rootGen, &treeproof.Proof{Index: gi, Leaf: leafBytes, Hashes: specBranch})
+		ok, err := treeproof.VerifyProof(rootGen, &treeproof.Proof{Index: gi, Leaf: leafBytes, Hashes: specBranch}, eng.treeOpts()...)
 		if err != nil || !ok {
 			t.Errorf("PROOF CROSS-VERIFY %s %s gindex %d: Go rejects spec branch (ok=%v err=%v)", ctx, name, gi, ok, err)
+		}
+		// Under another algorithm a branch must not verify under SHA-256 —
+		// unless every pair on it is symmetric (two equal children, as the
+		// zero subtrees of an empty value), where an order-swapping
+		// algorithm hashes as SHA-256 does.
+		if eng.alg != nil && asymmetricBranch(eng.algorithm(), goProof) {
+			if ok, _ := treeproof.VerifyProof(rootGen, goProof); ok {
+				t.Errorf("PROOF ALGORITHM %s %s gindex %d: a %s branch verifies under sha256", ctx, name, gi, eng.algName)
+			}
 		}
 		st.proofs++
 	}
@@ -305,17 +324,17 @@ func (o *specOracle) checkValue(ctx, name string, v any, raw []byte, specRoot st
 			if vans != "VERIFY true" {
 				t.Errorf("MULTIPROOF CROSS-VERIFY %s %s %v: spec rejects Go multiproof: %s", ctx, name, idx, vans)
 			}
-			ok, err := treeproof.VerifyMultiproof(rootGen, specProof, specLeaves, idx)
+			ok, err := treeproof.VerifyMultiproof(rootGen, specProof, specLeaves, idx, eng.treeOpts()...)
 			if err != nil || !ok {
 				t.Errorf("MULTIPROOF CROSS-VERIFY %s %s %v: Go rejects spec multiproof (ok=%v err=%v)", ctx, name, idx, ok, err)
 			}
 			// Compression round trip: a compressed multiproof decompresses to
 			// the same proof and still verifies.
-			back := goMulti.Compress().Decompress()
+			back := goMulti.Compress(eng.treeOpts()...).Decompress(eng.treeOpts()...)
 			if hexListOrDash(back.Hashes) != hexListOrDash(goMulti.Hashes) || hexListOrDash(back.Leaves) != hexListOrDash(goMulti.Leaves) ||
 				intsCSV(back.Indices) != intsCSV(goMulti.Indices) {
 				t.Errorf("MULTIPROOF COMPRESSION %s %s %v: decompressed proof differs", ctx, name, idx)
-			} else if ok, err := treeproof.VerifyMultiproof(rootGen, back.Hashes, back.Leaves, back.Indices); err != nil || !ok {
+			} else if ok, err := treeproof.VerifyMultiproof(rootGen, back.Hashes, back.Leaves, back.Indices, eng.treeOpts()...); err != nil || !ok {
 				t.Errorf("MULTIPROOF COMPRESSION %s %s %v: decompressed proof does not verify (ok=%v err=%v)", ctx, name, idx, ok, err)
 			}
 			st.multiproofs++
@@ -331,90 +350,129 @@ func (o *specOracle) checkValue(ctx, name string, v any, raw []byte, specRoot st
 func TestSpecLink(t *testing.T) {
 	o := startSpecOracle(t)
 	vectors := loadFixturesOrNone(t)
-	eng := newEngineSet(nil)
-	rng := rand.New(rand.NewSource(20261106))
-	st := &specStats{}
-	checked := 0
-	perType := map[string]int{}
-
-	for _, vec := range vectors {
-		reg, ok := Registries[vec.Dir]
-		if !ok {
-			continue
-		}
-		entry, ok := reg[vec.TypeName]
-		if !ok {
-			continue
-		}
-		goName := reflect.TypeOf(entry.New()).Elem().Name()
-		if strings.Contains(goName, "[") {
-			continue
-		}
-		var raw []byte
-		if vec.RejectionReason != "" {
-			raw = mustHex(t, vec.RawBytes)
-		} else {
-			raw = mustHex(t, vec.Serialized)
-		}
-		ctx := vec.Dir + "/" + vec.TestID
-		goAccept, decoded := eng.decodePaths(failer(t, ctx+" "+goName), entry.New, raw)
-		specAccept, specRoot := o.decode(goName, raw)
-		if goAccept != specAccept {
-			t.Errorf("VERDICT DIVERGENCE %s type %s: go=%v spec=%v (bytes 0x%s)", ctx, goName, goAccept, specAccept, shortHex(raw))
-		}
-		if goAccept && specAccept {
-			o.checkValue(ctx, goName, decoded, raw, specRoot, eng, rng, st)
-		}
-		checked++
-		perType[goName]++
-	}
-
-	var names []string
-	for _, sub := range certifiedSubjects(t) {
-		if !sub.spec {
-			continue // extended types: certified against the in-house model only
-		}
-		sub := sub
-		name := sub.name
-		names = append(names, name)
-		t.Run("gen/"+name, func(t *testing.T) {
+	base := newEngineSet(nil)
+	for _, a := range linkAlgorithms(t) {
+		o.algorithm(a.name)
+		eng := base.under(a)
+		t.Run(a.name, func(t *testing.T) {
 			o.t = t
 			defer func() { o.t = t }()
-			rapid.Check(t, func(rt *rapid.T) {
-				v := sub.genValue(t, rt, eng)
-				enc, ok := eng.encodePaths(failer(t, "gen/"+name), v)
-				if !ok {
-					t.Fatalf("gen/%s: generated value is not encodable", name)
-				}
-				accepted, specRoot := o.decode(name, enc)
-				if !accepted {
-					t.Errorf("VERDICT DIVERGENCE gen/%s: spec rejects generated encoding 0x%s", name, shortHex(enc))
-				} else {
-					o.checkValue("gen", name, v, enc, specRoot, eng, rng, st)
-				}
-				perType[name]++
-				checked++
+			rng := rand.New(rand.NewSource(20261106))
+			st := &specStats{}
+			checked := 0
+			perType := map[string]int{}
 
-				mut := mutateBytes(rt, enc)
-				goAccept, mutDecoded := eng.decodePaths(failer(t, "gen-mut/"+name), sub.newFn, mut)
-				specAccept, mutRoot := o.decode(name, mut)
+			for _, vec := range vectors {
+				reg, ok := Registries[vec.Dir]
+				if !ok {
+					continue
+				}
+				entry, ok := reg[vec.TypeName]
+				if !ok {
+					continue
+				}
+				goName := reflect.TypeOf(entry.New()).Elem().Name()
+				if strings.Contains(goName, "[") {
+					continue
+				}
+				var raw []byte
+				if vec.RejectionReason != "" {
+					raw = mustHex(t, vec.RawBytes)
+				} else {
+					raw = mustHex(t, vec.Serialized)
+				}
+				ctx := vec.Dir + "/" + vec.TestID
+				goAccept, decoded := eng.decodePaths(failer(t, ctx+" "+goName), entry.New, raw)
+				specAccept, specRoot := o.decode(goName, raw)
 				if goAccept != specAccept {
-					t.Errorf("VERDICT DIVERGENCE gen/%s mutation: go=%v spec=%v (bytes 0x%s)",
-						name, goAccept, specAccept, shortHex(mut))
+					t.Errorf("VERDICT DIVERGENCE %s type %s: go=%v spec=%v (bytes 0x%s)", ctx, goName, goAccept, specAccept, shortHex(raw))
 				}
 				if goAccept && specAccept {
-					o.checkValue("gen-mut", name, mutDecoded, mut, mutRoot, eng, rng, st)
+					o.checkValue(ctx, goName, decoded, raw, specRoot, eng, rng, st)
 				}
 				checked++
-			})
+				perType[goName]++
+			}
+
+			var names []string
+			for _, sub := range certifiedSubjects(t) {
+				if !sub.spec {
+					continue // extended types: certified against the in-house model only
+				}
+				sub := sub
+				name := sub.name
+				names = append(names, name)
+				t.Run("gen/"+name, func(t *testing.T) {
+					o.t = t
+					defer func() { o.t = t }()
+					rapid.Check(t, func(rt *rapid.T) {
+						v := sub.genValue(t, rt, eng)
+						enc, ok := eng.encodePaths(failer(t, "gen/"+name), v)
+						if !ok {
+							t.Fatalf("gen/%s: generated value is not encodable", name)
+						}
+						accepted, specRoot := o.decode(name, enc)
+						if !accepted {
+							t.Errorf("VERDICT DIVERGENCE gen/%s: spec rejects generated encoding 0x%s", name, shortHex(enc))
+						} else {
+							o.checkValue("gen", name, v, enc, specRoot, eng, rng, st)
+						}
+						perType[name]++
+						checked++
+
+						mut := mutateBytes(rt, enc)
+						goAccept, mutDecoded := eng.decodePaths(failer(t, "gen-mut/"+name), sub.newFn, mut)
+						specAccept, mutRoot := o.decode(name, mut)
+						if goAccept != specAccept {
+							t.Errorf("VERDICT DIVERGENCE gen/%s mutation: go=%v spec=%v (bytes 0x%s)",
+								name, goAccept, specAccept, shortHex(mut))
+						}
+						if goAccept && specAccept {
+							o.checkValue("gen-mut", name, mutDecoded, mut, mutRoot, eng, rng, st)
+						}
+						checked++
+					})
+				})
+			}
+
+			for _, name := range names {
+				if perType[name] == 0 {
+					t.Errorf("COVERAGE GAP: no spec-link vector exercised %s", name)
+				}
+			}
+			t.Logf("spec link: %d vectors checked across %d/%d types; %d values rooted, %d branches, %d multiproofs, %d refusals agreed, %d root-branch policy cases",
+				checked, len(perType), len(names), st.vectors, st.proofs, st.multiproofs, st.refusedBoth, st.rootPolicy)
 		})
 	}
+}
 
-	for _, name := range names {
-		if perType[name] == 0 {
-			t.Errorf("COVERAGE GAP: no spec-link vector exercised %s", name)
+// asymmetricBranch reports whether some pair hashed on the branch has two
+// different children.
+func asymmetricBranch(alg *hasher.Algorithm, proof *treeproof.Proof) bool {
+	if len(proof.Leaf) != 32 {
+		return false
+	}
+	var node [32]byte
+	copy(node[:], proof.Leaf)
+	asym := false
+	for i, h := range proof.Hashes {
+		if len(h) != 32 {
+			return false
+		}
+		if !bytes.Equal(node[:], h) {
+			asym = true
+		}
+		var pair [64]byte
+		if (proof.Index>>i)&1 == 1 {
+			copy(pair[:32], h)
+			copy(pair[32:], node[:])
+		} else {
+			copy(pair[:32], node[:])
+			copy(pair[32:], h)
+		}
+		if err := alg.HashPair(&node, &pair); err != nil {
+			return false
 		}
 	}
-	t.Logf("spec link: %d vectors checked across %d/%d types; %d values rooted, %d branches, %d multiproofs, %d refusals agreed, %d root-branch policy cases",
-		checked, len(perType), len(names), st.vectors, st.proofs, st.multiproofs, st.refusedBoth, st.rootPolicy)
+	return asym
 }

@@ -15,7 +15,7 @@ import (
 
 func main() {
 	out := flag.String("out", "corpus", "output directory (package corpus)")
-	stages := flag.String("stages", "1,2,3", "stages to generate: 1 (every leaf as a root), 2 (every child class under every parent), 3 (inherited properties through a middle type), deleg (stage 1 plus method-less wrappers that delegate), rec (recursive shapes), views (container roots with schema views), random")
+	stages := flag.String("stages", "1,2,3", "stages to generate: 1 (every leaf as a root), 2 (every child class under every parent), 3 (inherited properties through a middle type), deleg (stage 1 plus method-less wrappers that delegate), rec (recursive shapes), views (container roots with schema views), random, hash (ssz-hash declarations), legacy (children with only an argument-less HashTreeRoot)")
 	seed := flag.Int64("seed", 1, "seed of the random stage")
 	randomN := flag.Int("random", 50, "number of random shapes")
 	randomDepth := flag.Int("depth", 4, "nesting depth of the random shapes")
@@ -37,6 +37,10 @@ func main() {
 			roots = append(roots, typegen.WithViews(append(typegen.Stage1(), typegen.Stage2()...))...)
 		case "random":
 			roots = append(roots, typegen.Random(*seed, *randomN, *randomDepth)...)
+		case "hash":
+			roots = append(roots, typegen.HashStage()...)
+		case "legacy":
+			roots = append(roots, typegen.LegacyStage()...)
 		case "deleg":
 			// stage-1 roots with generated methods, each also held by a method-less wrapper
 			s1 := typegen.Stage1()

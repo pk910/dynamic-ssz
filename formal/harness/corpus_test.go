@@ -106,125 +106,130 @@ func TestCorpusLink(t *testing.T) {
 	entries := corpusEntries(t)
 	o := startSpecOracle(t)
 	c := startCertOracle(t)
-	eng := newEngineSet(typegen.Specs())
+	base := newEngineSet(typegen.Specs())
 	rng := rand.New(rand.NewSource(20261113))
 	st := &specStats{}
 	linked := map[string]int{}
 
-	for _, e := range entries {
-		e := e
-		if e.Recursive {
-			continue // TestCorpusRecursive declares these per value depth
-		}
-		desc, err := eng.refl.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(e.New()).Elem(), nil, nil, nil)
-		if err != nil {
-			t.Errorf("%s: descriptor: %v", e.Name, err)
-			continue
-		}
-		sub := subject{name: e.Name, newFn: e.New, spec: !e.Extended && !e.IllFormed}
-		// Every shape has an in-house codec, built from the proof-carrying
-		// combinators at run time.
-		if ans := c.declare(e.Name, e.CertDecl); ans != "OK" {
-			t.Errorf("%s (%s): in-house declaration refused: %s", e.Name, e.Shape, ans)
-			continue
-		}
-		if e.IllFormed {
-			// A shape the specification forbids: the oracle must say so; the
-			// engines are then only held to agree with each other.
-			if ans := o.declare(e.Name, e.Decl); !strings.HasPrefix(ans, "ILLFORMED") {
-				t.Errorf("%s (%s): the specification should refuse this declaration, oracle said %s", e.Name, e.Shape, ans)
+	for _, a := range linkAlgorithms(t) {
+		o.algorithm(a.name)
+		c.algorithm(a.name)
+		eng := base.under(a)
+		for _, e := range entries {
+			e := e
+			if e.Recursive {
+				continue // TestCorpusRecursive declares these per value depth
+			}
+			desc, err := eng.refl.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(e.New()).Elem(), nil, nil, nil)
+			if err != nil {
+				t.Errorf("%s: descriptor: %v", e.Name, err)
 				continue
 			}
-		} else if sub.spec {
-			if ans := o.declare(e.Name, e.Decl); ans != "OK" {
-				t.Errorf("%s (%s): declaration refused: %s", e.Name, e.Shape, ans)
+			sub := subject{name: e.Name, newFn: e.New, spec: !e.Extended && !e.IllFormed}
+			// Every shape has an in-house codec, built from the proof-carrying
+			// combinators at run time.
+			if ans := c.declare(e.Name, e.CertDecl); ans != "OK" {
+				t.Errorf("%s (%s): in-house declaration refused: %s", e.Name, e.Shape, ans)
 				continue
 			}
-		}
-		t.Run(e.Stage+"/"+e.Name, func(t *testing.T) {
-			o.t = t
-			c.t = t
-			defer func() { o.t = t; c.t = t }()
-			ctx := e.Stage + "/" + e.Name
-			// inHouse holds the engines to the in-house certified codec:
-			// verdict agreement, and the root on every path; for spec-defined
-			// shapes also agreement of the two formalizations' roots.
-			inHouse := func(what string, raw []byte, goAccept bool, decoded any, specRoot string) {
-				accepted, root := c.decode(e.Name, raw)
-				if accepted != goAccept {
-					t.Errorf("VERDICT DIVERGENCE %s %s (in-house): go=%v model=%v (go: %v; bytes 0x%s)", ctx, what, goAccept, accepted, eng.goRefusal(e.New, raw), shortHex(raw))
-					return
+			if e.IllFormed {
+				// A shape the specification forbids: the oracle must say so; the
+				// engines are then only held to agree with each other.
+				if ans := o.declare(e.Name, e.Decl); !strings.HasPrefix(ans, "ILLFORMED") {
+					t.Errorf("%s (%s): the specification should refuse this declaration, oracle said %s", e.Name, e.Shape, ans)
+					continue
 				}
-				if !accepted {
-					return
+			} else if sub.spec {
+				if ans := o.declare(e.Name, e.Decl); ans != "OK" {
+					t.Errorf("%s (%s): declaration refused: %s", e.Name, e.Shape, ans)
+					continue
 				}
-				if specRoot != "" && specRoot != root {
-					t.Errorf("MODEL DIVERGENCE %s %s: in-house root %s, specification root %s", ctx, what, root, specRoot)
-				}
-				eng.rootPaths(failer(t, ctx+" "+what), decoded, root)
 			}
-			rapid.Check(t, func(rt *rapid.T) {
-				v := sub.genValue(t, rt, eng)
-				enc, ok := eng.encodePaths(failer(t, ctx), v)
-				if !ok {
-					t.Fatalf("%s: generated value is not encodable", ctx)
-				}
-				mut := mutateBytes(rt, enc)
-				goAccept, mutDecoded := eng.decodePaths(failer(t, ctx+" mutation"), e.New, mut)
-				specRoot, mutRoot := "", ""
-				if sub.spec {
-					accepted, root := o.decode(e.Name, enc)
+			t.Run(a.name+"/"+e.Stage+"/"+e.Name, func(t *testing.T) {
+				o.t = t
+				c.t = t
+				defer func() { o.t = t; c.t = t }()
+				ctx := a.name + "/" + e.Stage + "/" + e.Name
+				// inHouse holds the engines to the in-house certified codec:
+				// verdict agreement, and the root on every path; for spec-defined
+				// shapes also agreement of the two formalizations' roots.
+				inHouse := func(what string, raw []byte, goAccept bool, decoded any, specRoot string) {
+					accepted, root := c.decode(e.Name, raw)
+					if accepted != goAccept {
+						t.Errorf("VERDICT DIVERGENCE %s %s (in-house): go=%v model=%v (go: %v; bytes 0x%s)", ctx, what, goAccept, accepted, eng.goRefusal(e.New, raw), shortHex(raw))
+						return
+					}
 					if !accepted {
-						t.Errorf("VERDICT DIVERGENCE %s: spec rejects generated encoding 0x%s", ctx, shortHex(enc))
+						return
+					}
+					if specRoot != "" && specRoot != root {
+						t.Errorf("MODEL DIVERGENCE %s %s: in-house root %s, specification root %s", ctx, what, root, specRoot)
+					}
+					eng.rootPaths(failer(t, ctx+" "+what), decoded, root)
+				}
+				rapid.Check(t, func(rt *rapid.T) {
+					v := sub.genValue(t, rt, eng)
+					enc, ok := eng.encodePaths(failer(t, ctx), v)
+					if !ok {
+						t.Fatalf("%s: generated value is not encodable", ctx)
+					}
+					mut := mutateBytes(rt, enc)
+					goAccept, mutDecoded := eng.decodePaths(failer(t, ctx+" mutation"), e.New, mut)
+					specRoot, mutRoot := "", ""
+					if sub.spec {
+						accepted, root := o.decode(e.Name, enc)
+						if !accepted {
+							t.Errorf("VERDICT DIVERGENCE %s: spec rejects generated encoding 0x%s", ctx, shortHex(enc))
+						} else {
+							specRoot = root
+							o.checkValue(e.Stage, e.Name, v, enc, specRoot, eng, rng, st)
+						}
+						specAccept, root := o.decode(e.Name, mut)
+						if goAccept != specAccept {
+							t.Errorf("VERDICT DIVERGENCE %s mutation: go=%v spec=%v (bytes 0x%s)", ctx, goAccept, specAccept, shortHex(mut))
+						}
+						if goAccept && specAccept {
+							mutRoot = root
+							o.checkValue(e.Stage+"-mut", e.Name, mutDecoded, mut, mutRoot, eng, rng, st)
+						}
 					} else {
-						specRoot = root
-						o.checkValue(e.Stage, e.Name, v, enc, specRoot, eng, rng, st)
-					}
-					specAccept, root := o.decode(e.Name, mut)
-					if goAccept != specAccept {
-						t.Errorf("VERDICT DIVERGENCE %s mutation: go=%v spec=%v (bytes 0x%s)", ctx, goAccept, specAccept, shortHex(mut))
-					}
-					if goAccept && specAccept {
-						mutRoot = root
-						o.checkValue(e.Stage+"-mut", e.Name, mutDecoded, mut, mutRoot, eng, rng, st)
-					}
-				} else {
-					// No specification: the engines must round-trip the value
-					// and accept only canonical bytes (the in-house codec then
-					// answers for verdicts and roots).
-					okDec, back := eng.decodePaths(failer(t, ctx), e.New, enc)
-					if !okDec {
-						t.Errorf("ROUNDTRIP %s: engines reject their own encoding 0x%s", ctx, shortHex(enc))
-					} else if diff := EqualNormalized(v, back); diff != "" {
-						t.Errorf("ROUNDTRIP %s: decoded value differs: %s", ctx, diff)
-					}
-					if goAccept {
-						again, ok := eng.encodePaths(failer(t, ctx+" mutation re-encode"), mutDecoded)
-						if ok && !bytes.Equal(again, mut) {
-							t.Errorf("CANONICITY %s: accepted 0x%s but re-encodes as 0x%s", ctx, shortHex(mut), shortHex(again))
+						// No specification: the engines must round-trip the value
+						// and accept only canonical bytes (the in-house codec then
+						// answers for verdicts and roots).
+						okDec, back := eng.decodePaths(failer(t, ctx), e.New, enc)
+						if !okDec {
+							t.Errorf("ROUNDTRIP %s: engines reject their own encoding 0x%s", ctx, shortHex(enc))
+						} else if diff := EqualNormalized(v, back); diff != "" {
+							t.Errorf("ROUNDTRIP %s: decoded value differs: %s", ctx, diff)
+						}
+						if goAccept {
+							again, ok := eng.encodePaths(failer(t, ctx+" mutation re-encode"), mutDecoded)
+							if ok && !bytes.Equal(again, mut) {
+								t.Errorf("CANONICITY %s: accepted 0x%s but re-encodes as 0x%s", ctx, shortHex(mut), shortHex(again))
+							}
 						}
 					}
+					inHouse("value", enc, true, v, specRoot)
+					inHouse("mutation", mut, goAccept, mutDecoded, mutRoot)
+					linked[e.Name]++
+				})
+				for i, probe := range limitProbes(desc) {
+					goAccept, decoded := eng.decodePaths(failer(t, ctx+" limit probe"), e.New, probe)
+					root := ""
+					if sub.spec {
+						specAccept, specRoot := o.decode(e.Name, probe)
+						if goAccept != specAccept {
+							t.Errorf("VERDICT DIVERGENCE %s limit probe %d: go=%v spec=%v (%d bytes)", ctx, i, goAccept, specAccept, len(probe))
+						}
+						if goAccept && specAccept {
+							root = specRoot
+							o.checkValue(e.Stage+"-limit", e.Name, decoded, probe, root, eng, rng, st)
+						}
+					}
+					inHouse(fmt.Sprintf("limit probe %d", i), probe, goAccept, decoded, root)
 				}
-				inHouse("value", enc, true, v, specRoot)
-				inHouse("mutation", mut, goAccept, mutDecoded, mutRoot)
-				linked[e.Name]++
 			})
-			for i, probe := range limitProbes(desc) {
-				goAccept, decoded := eng.decodePaths(failer(t, ctx+" limit probe"), e.New, probe)
-				root := ""
-				if sub.spec {
-					specAccept, specRoot := o.decode(e.Name, probe)
-					if goAccept != specAccept {
-						t.Errorf("VERDICT DIVERGENCE %s limit probe %d: go=%v spec=%v (%d bytes)", ctx, i, goAccept, specAccept, len(probe))
-					}
-					if goAccept && specAccept {
-						root = specRoot
-						o.checkValue(e.Stage+"-limit", e.Name, decoded, probe, root, eng, rng, st)
-					}
-				}
-				inHouse(fmt.Sprintf("limit probe %d", i), probe, goAccept, decoded, root)
-			}
-		})
+		}
 	}
 	t.Logf("corpus link: %d/%d types linked; %d values rooted, %d branches, %d multiproofs, %d refusals agreed",
 		len(linked), len(entries), st.vectors, st.proofs, st.multiproofs, st.refusedBoth)
