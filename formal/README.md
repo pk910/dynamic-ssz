@@ -292,7 +292,9 @@ copy of the tree and requires the links to kill it.
   50/50 — 9,375 values; Ethereum link mainnet 5,820 cases + 29,300 generated
   values (210,586 branches), minimal 34,920 cases + 30,100 values (216,318
   branches); stage 2 761/761 under each of sha256-generic, sha256-swapped and
-  keccak256 (10,7xx values, ~60,000 branches each); stage hash 385 types
+  keccak256 (10,7xx values, ~60,000 branches each); stage 3 988/988 under
+  each of the four algorithms (9,4xx values, ~65,000 branches each); stage
+  hash 385 types
   and stage legacy 179 types at 20 values each (every precedence rule and
   every intended refusal). The certified types at full check counts under
   all four algorithms: inline 31,954 values rooted, 142,341 branches,
