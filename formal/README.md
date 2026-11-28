@@ -285,6 +285,15 @@ copy of the tree and requires the links to kill it.
   branches), minimal 8,730 cases + 7,525 values (54,021 branches). Zero
   divergences beyond the gated findings L7, L9, L10, L11. The same matrix
   against the head of #288 merged with this branch gives the same result.
+* Under every algorithm (sha256, sha256-generic, sha256-swapped, keccak256;
+  2026-11-28, #288 merged): stage 1 180/180 — 83,445 values rooted, 299,173
+  branches, 58,775 multiproofs, 9,500 tree-builder trees; deleg 360/360 —
+  64,608 values, 230,893 branches; views 95 roots — 15,355 values; random
+  50/50 — 9,375 values; Ethereum link mainnet 5,820 cases + 29,300 generated
+  values (210,586 branches), minimal 34,920 cases + 30,100 values (216,318
+  branches); stage hash 385 types and stage legacy 179 types at 20 values
+  each (every precedence rule and every intended refusal). Zero divergences;
+  no defect of #288 found.
 
 ## Findings
 
