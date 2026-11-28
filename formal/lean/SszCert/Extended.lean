@@ -33,6 +33,8 @@ decode-canonicity with no side conditions, roundtrip, and tree/root agreement.
 
 namespace Ssz
 
+variable [alg : Merkle.HashAlg]
+
 /-! ## None variant -/
 
 /-- The `None` variant of a classic union: the empty payload, decoding only

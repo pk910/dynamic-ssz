@@ -5,6 +5,8 @@ import SszCert.Extended
 
 namespace Ssz
 
+variable [alg : Merkle.HashAlg]
+
 /-- Certificate for `harness.BasicBitList16`. -/
 def C_BasicBitList16 : Codec :=
   (bitlistCodec 16)

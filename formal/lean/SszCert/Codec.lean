@@ -31,6 +31,8 @@ theorems for that concrete type.
 
 namespace Ssz
 
+variable [alg : Merkle.HashAlg]
+
 /-- Universal SSZ value: the decoding target for every certified type. -/
 inductive Val where
   | uint (n : Nat)

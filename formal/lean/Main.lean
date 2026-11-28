@@ -2,6 +2,7 @@ import SszCert
 import SszCert.Certified
 import SszCert.Eth
 import SszCert.Declare
+import SszCert.Keccak
 
 /-!
 # ssz-oracle
@@ -21,6 +22,11 @@ answers per line:
   the ssz-specs JSON spelling plus dynamic-ssz's extended kinds), answered
   `OK`; its codec is built from the certified combinators, so it carries the
   theorems. A declared name shadows a compiled one.
+* `A <algorithm>` — hash every following request with the named algorithm:
+  `sha256` (the default), `sha256-swapped` (SHA-256 over the children in
+  swapped order, a synthetic second algorithm) or `keccak256`. Answered `OK`.
+  The model is stated for an arbitrary compression function
+  (`Merkle.HashAlg`), so every theorem holds under each of them.
 * `ERR ...` — malformed input line or unknown type name.
 -/
 
@@ -48,12 +54,25 @@ def hexOf (bs : List UInt8) : String :=
     let d := "0123456789abcdef".toList
     (s.push d[b.toNat / 16]!).push d[b.toNat % 16]!) ""
 
-def handle (declaredHere : List (String × Codec)) (name : String) (hex : String) : String :=
+/-- The algorithms the oracle can hash with, by the name the request uses. -/
+def algorithmNamed : String → Option Merkle.HashAlg
+  | "sha256" => some Merkle.sha256Alg
+  | "sha256-swapped" => some ⟨fun l r => SHA256.sha256 (r ++ l)⟩
+  | "keccak256" => some ⟨fun l r => Keccak.keccak256 (l ++ r)⟩
+  | _ => none
+
+/-- A declared shape's codec under an algorithm, or a compiled certificate's. -/
+def codecNamed (alg : Merkle.HashAlg) (declaredHere : List (String × Shape)) (name : String) : Option Codec :=
+  match declaredHere.lookup name with
+  | some shape => some (shape.codec (alg := alg))
+  | none => (certified (alg := alg) ++ certifiedEth (alg := alg)).lookup name
+
+def handle (alg : Merkle.HashAlg) (declaredHere : List (String × Shape)) (name : String) (hex : String) : String :=
   let bytes? := if hex == "-" then some [] else parseHex hex
   match bytes? with
   | none => "ERR badhex"
   | some bytes =>
-    match (declaredHere.lookup name).orElse fun _ => (certified ++ certifiedEth).lookup name with
+    match codecNamed alg declaredHere name with
     | none => s!"ERR unknown {name}"
     | some c =>
       match c.dec bytes with
@@ -69,33 +88,43 @@ def handle (declaredHere : List (String × Codec)) (name : String) (hex : String
       | none => "REJECT"
 
 partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream)
-    (declaredHere : List (String × Codec)) : IO Unit := do
+    (alg : Merkle.HashAlg) (declaredHere : List (String × Shape)) : IO Unit := do
   let line ← stdin.getLine
   if line == "" then
     return
-  let line := line.trim
+  let line := line.trimAscii.toString
   if line == "" then
-    loop stdin stdout declaredHere
+    loop stdin stdout alg declaredHere
   else
     match line.splitOn " " with
+    | ["A", algName] =>
+      match algorithmNamed algName with
+      | none =>
+        stdout.putStrLn s!"ERR unknown-algorithm {algName}"
+        stdout.flush
+        loop stdin stdout alg declaredHere
+      | some next =>
+        stdout.putStrLn "OK"
+        stdout.flush
+        loop stdin stdout next declaredHere
     | ["T", name, text] =>
       match parseShape text with
       | .error fault =>
         stdout.putStrLn s!"ERR baddesc {fault}"
         stdout.flush
-        loop stdin stdout declaredHere
+        loop stdin stdout alg declaredHere
       | .ok shape =>
         stdout.putStrLn "OK"
         stdout.flush
-        loop stdin stdout ((name, shape.codec) :: declaredHere)
+        loop stdin stdout alg ((name, shape) :: declaredHere)
     | [name, hex] =>
-      stdout.putStrLn (handle declaredHere name hex)
+      stdout.putStrLn (handle alg declaredHere name hex)
       stdout.flush
-      loop stdin stdout declaredHere
+      loop stdin stdout alg declaredHere
     | _ =>
       stdout.putStrLn "ERR badline"
       stdout.flush
-      loop stdin stdout declaredHere
+      loop stdin stdout alg declaredHere
 
 def main : IO Unit := do
-  loop (← IO.getStdin) (← IO.getStdout) []
+  loop (← IO.getStdin) (← IO.getStdout) Merkle.sha256Alg []

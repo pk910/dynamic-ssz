@@ -15,6 +15,8 @@ namespace Ssz
 
 open Lean
 
+variable [alg : Merkle.HashAlg]
+
 /-- A shape, as declared. -/
 inductive Shape where
   | bool

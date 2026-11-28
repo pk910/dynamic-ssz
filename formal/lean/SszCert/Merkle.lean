@@ -32,8 +32,20 @@ namespace Merkle
 /-- A 32-byte hash/chunk. -/
 abbrev Hash := List UInt8
 
+/-- The compression function merkleization hashes with: two child hashes in,
+    the parent hash out. SSZ fixes the tree shape and leaves the hash a
+    parameter; every definition and theorem below is stated for an arbitrary
+    algorithm and never unfolds it. -/
+class HashAlg where
+  pair : Hash → Hash → Hash
+
+/-- SHA-256 over the concatenated children: the algorithm SSZ specifies. -/
+def sha256Alg : HashAlg := ⟨fun l r => SHA256.sha256 (l ++ r)⟩
+
+variable [alg : HashAlg]
+
 /-- Parent hash of two child hashes. -/
-def hashPair (l r : Hash) : Hash := SHA256.sha256 (l ++ r)
+def hashPair (l r : Hash) : Hash := HashAlg.pair l r
 
 /-- Root of the all-zero perfect subtree of depth `d`. -/
 def zeroHash : Nat → Hash

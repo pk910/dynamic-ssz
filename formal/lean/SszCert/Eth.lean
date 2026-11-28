@@ -5,6 +5,8 @@ import SszCert.Extended
 
 namespace Ssz
 
+variable [alg : Merkle.HashAlg]
+
 /-- Certificate for `codegen.mainnet_AggregateAndProof`. -/
 def C_mainnet_AggregateAndProof : Codec :=
   (containerCodec [(uintCodec 8), (containerCodec [(bitlistCodec 2048), (containerCodec [(uintCodec 8), (uintCodec 8), (byteVectorCodec 32), (containerCodec [(uintCodec 8), (byteVectorCodec 32)]), (containerCodec [(uintCodec 8), (byteVectorCodec 32)])]), (byteVectorCodec 96)]), (byteVectorCodec 96)])
