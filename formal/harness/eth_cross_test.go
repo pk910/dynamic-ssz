@@ -20,18 +20,10 @@ var ethlibFork = map[string]string{
 // `... = false`), so the divergence is machine-checked and cannot vanish or
 // spread unnoticed. See formal/README.md, "Findings".
 var knownDivergence = map[string]string{
-	// Electra+ committee_bits: Bitvector[MAX_COMMITTEES_PER_SLOT] in the spec,
-	// tagged as a byte vector of MAX_COMMITTEES_PER_SLOT/8 bytes; under the
-	// minimal preset (4 committees) the padding bits go unchecked.
-	"minimal/electra/Attestation": "committee_bits", "minimal/electra/AggregateAndProof": "committee_bits",
-	"minimal/electra/SignedAggregateAndProof": "committee_bits", "minimal/electra/BeaconBlock": "committee_bits",
-	"minimal/electra/BeaconBlockBody": "committee_bits", "minimal/electra/SignedBeaconBlock": "committee_bits",
-	"minimal/fulu/Attestation": "committee_bits", "minimal/fulu/AggregateAndProof": "committee_bits",
-	"minimal/fulu/SignedAggregateAndProof": "committee_bits", "minimal/fulu/BeaconBlock": "committee_bits",
-	"minimal/fulu/BeaconBlockBody": "committee_bits", "minimal/fulu/SignedBeaconBlock": "committee_bits",
-	"minimal/gloas/Attestation": "committee_bits", "minimal/gloas/AggregateAndProof": "committee_bits",
-	"minimal/gloas/SignedAggregateAndProof": "committee_bits", "minimal/gloas/BeaconBlock": "committee_bits",
-	"minimal/gloas/BeaconBlockBody": "committee_bits", "minimal/gloas/SignedBeaconBlock": "committee_bits",
+	// None at present. The Electra+ committee_bits divergence (tagged as a
+	// byte vector of MAX_COMMITTEES_PER_SLOT/8 bytes, so that under the
+	// minimal preset the padding bits went unchecked) was closed by #273,
+	// which declares it as the bitvector the specification has.
 }
 
 // ethlibName maps consensus-spec type names EthLib spells differently.

@@ -278,18 +278,29 @@ copy of the tree and requires the links to kill it.
 
 ## Findings
 
-* **Minimal-preset `committee_bits` (consumer type annotations).** The
-  Electra+ `CommitteeBits` of `tests/spectests` and of
-  `ethpandaops/go-eth2-client` is tagged `bitfield.Bitvector64
+* **Minimal-preset `committee_bits` (consumer type annotations; closed by
+  #273).** The Electra+ `CommitteeBits` of `tests/spectests` and of
+  `ethpandaops/go-eth2-client` was tagged `bitfield.Bitvector64
   dynssz-size:"MAX_COMMITTEES_PER_SLOT/8"` without a bitvector type or bit
-  size. dynamic-ssz therefore reads it as a byte vector; under the minimal
-  preset (`MAX_COMMITTEES_PER_SLOT = 4`) that is one byte whose four padding
-  bits go unchecked, where the specification has `Bitvector[4]`. An
-  attestation with those bits set decodes (and re-encodes identically) in
-  dynamic-ssz and is rejected by every spec client. Mainnet (64 bits) is
-  unaffected. Fix in the type: `ssz-type:"bitvector"
-  dynssz-bitsize:"MAX_COMMITTEES_PER_SLOT"`. `EthCross.lean` proves the 18
-  affected declarations differ.
+  size, so dynamic-ssz read it as a byte vector; under the minimal preset
+  (`MAX_COMMITTEES_PER_SLOT = 4`) that is one byte whose four padding bits
+  went unchecked, where the specification has `Bitvector[4]`. `EthCross.lean`
+  proved the 18 affected declarations to differ from EthLib's; since #273
+  declares the field `ssz-type:"bitvector" dynssz-bitsize:"MAX_COMMITTEES_PER_SLOT"`
+  it proves them equal, and the Ethereum link found the next layer (L11
+  below).
+* **Generated decoders do not check the padding bits of a spec-sized
+  bitvector (L11).** For a bitvector whose bit size is a spec value
+  (`dynssz-bitsize`), the generated `UnmarshalSSZDyn` copies the bytes
+  without checking the bits above the resolved size; under minimal the
+  reflection engine and both models refuse `0x15` for the 4-bit
+  `CommitteeBits`, the generated code accepts it. Found by `TestEthLink`
+  minimal; gated as a known issue.
+* **Generated and reflection code pad a short slice-vector of optionals
+  differently (L10).** A slice-backed vector shorter than declared is
+  zero-padded; for optional (and optional-list) elements the generated code
+  pads with absent optionals, reflection with present zero values, so one
+  value has two encodings. Found by the corpus misuse stage; gated.
 * **dynssz-gen is not idempotent in one run.** It analyses the package
   including its own previous output, and the methods found there change the
   analysis of other types: from scratch the harness output takes four runs
