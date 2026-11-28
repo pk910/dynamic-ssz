@@ -25,6 +25,7 @@ var knownIssues = map[string][]string{
 	// unpadded 16-byte chunk in the hasher.
 	"S1_Uint128Words":   {"generated/HashTreeRootWith"},
 	"W_S1_Uint128Words": {"generated/HashTreeRootWith"},
+	"H_Uint128Words":    {"generated/HashTreeRootWith"},
 	// L11: generated decoders copy a bitvector whose bit size is a spec value
 	// without checking its padding bits (minimal: CommitteeBits is 4 bits).
 	"minimal_ElectraAttestation":             {"bitvector padding bits are not zero"},
@@ -119,6 +120,12 @@ func TestCorpusLink(t *testing.T) {
 			e := e
 			if e.Recursive {
 				continue // TestCorpusRecursive declares these per value depth
+			}
+			// A type declaring its own algorithm is rooted under that one
+			// (TestCorpusHash); a legacy child is refused under another algorithm
+			// by design (TestCorpusLegacy), so it is linked under the default only.
+			if e.HashDecl != "" || (e.Legacy && !a.isDefault()) {
+				continue
 			}
 			desc, err := eng.refl.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(e.New()).Elem(), nil, nil, nil)
 			if err != nil {

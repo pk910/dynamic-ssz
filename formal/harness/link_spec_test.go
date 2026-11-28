@@ -28,6 +28,11 @@ type specOracle struct {
 	t  *testing.T
 	wr *bufio.Writer
 	rd *bufio.Reader
+	// opaqueLeaves: the value holds a child whose root Go takes from the
+	// child's own argument-less HashTreeRoot (a leaf of Go's tree with no
+	// nodes below it), so indices below the explicit tree are not probed:
+	// the specification, which has the child's structure, would prove them.
+	opaqueLeaves bool
 }
 
 func startSpecOracle(t *testing.T) *specOracle {
@@ -222,7 +227,7 @@ func (o *specOracle) checkValue(ctx, name string, v any, raw []byte, specRoot st
 	pick = append(pick, inner[:min(2, len(inner))]...)
 	// Also probe below the explicit tree (padding / packed interiors) and the
 	// root: both sides must agree on refusing or on the answer.
-	if len(leaves) > 0 {
+	if len(leaves) > 0 && !o.opaqueLeaves {
 		pick = append(pick, 2*leaves[0], 2*leaves[0]+1)
 	}
 	pick = append(pick, 1)
