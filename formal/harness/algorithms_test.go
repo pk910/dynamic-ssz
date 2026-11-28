@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/sszutils"
 	"github.com/pk910/keccaktree"
 )
 
@@ -117,3 +120,106 @@ func linkAlgorithms(t testing.TB) []hashAlgorithm {
 // isDefault reports the SSZ default algorithm, under which the argument-less
 // generated methods and the plain calls answer the model's root.
 func (a hashAlgorithm) isDefault() bool { return a.alg.Compatible(hasher.SHA256) }
+
+// TestAlgorithmProperties checks the hasher.Algorithm handle itself: the zero
+// subtree roots of every algorithm are its own hash chain and are found by
+// level, two algorithms are compatible exactly when they compute the same
+// hash (sha256-generic is SHA-256 through a caller-made function; the swapped
+// and the keccak256 ones are not), the same function value gives the same
+// handle, a name is registered once, an unregistered name is refused by
+// WithNamedHasher, and the pair hashes of keccak256 and sha256-swapped are
+// what both Lean oracles (an in-house Keccak-f[1600] and EthLib's) and an
+// independent implementation compute.
+func TestAlgorithmProperties(t *testing.T) {
+	algs := map[string]*hasher.Algorithm{}
+	for _, n := range []string{"sha256", "sha256-generic", "sha256-swapped", "keccak256"} {
+		algs[n] = algorithmByName(t, n)
+	}
+	for name, alg := range algs {
+		zero := alg.ZeroHashes()
+		if zero[0] != [32]byte{} {
+			t.Errorf("%s: ZeroHash(0) is %x, want the zero chunk", name, zero[0])
+		}
+		for d := 0; d < 64; d++ {
+			var pair [64]byte
+			copy(pair[:32], zero[d][:])
+			copy(pair[32:], zero[d][:])
+			var parent [32]byte
+			if err := alg.HashPair(&parent, &pair); err != nil {
+				t.Fatalf("%s: HashPair: %v", name, err)
+			}
+			if parent != zero[d+1] {
+				t.Errorf("%s: ZeroHash(%d) is not the pair hash of ZeroHash(%d)", name, d+1, d)
+			}
+			if !bytes.Equal(alg.ZeroHash(d), zero[d][:]) {
+				t.Errorf("%s: ZeroHash(%d) differs from ZeroHashes()[%d]", name, d, d)
+			}
+			if level, ok := alg.ZeroHashLevel(zero[d][:]); !ok || level != d {
+				t.Errorf("%s: ZeroHashLevel(ZeroHash(%d)) = %d, %v", name, d, level, ok)
+			}
+		}
+		if _, ok := alg.ZeroHashLevel(bytes.Repeat([]byte{1}, 32)); ok {
+			t.Errorf("%s: ZeroHashLevel finds a level for a non-zero node", name)
+		}
+	}
+	if !algs["sha256"].Compatible(hasher.SHA256Native) || !algs["sha256-generic"].Compatible(hasher.SHA256) || !hasher.SHA256.Compatible(algs["sha256-generic"]) {
+		t.Error("SHA-256 through another function is not compatible with the built-in SHA-256")
+	}
+	for _, n := range []string{"sha256-swapped", "keccak256"} {
+		if algs[n].Compatible(hasher.SHA256) || hasher.SHA256.Compatible(algs[n]) || algs[n].Compatible(algs["sha256-generic"]) {
+			t.Errorf("%s is compatible with SHA-256", n)
+		}
+	}
+	if algs["sha256-swapped"].Compatible(algs["keccak256"]) {
+		t.Error("sha256-swapped and keccak256 are compatible")
+	}
+	if algs["sha256"].Native() != hasher.SHA256Native || algs["keccak256"].Native() != algs["keccak256"] {
+		t.Error("Native: the built-in SHA-256 maps to SHA256Native, a caller-made algorithm to itself")
+	}
+	if again, err := hasher.AlgorithmFor(swappedSha256); err != nil || again != algs["sha256-swapped"] {
+		t.Errorf("AlgorithmFor of the same function gives another handle (%v)", err)
+	}
+	if again, err := hasher.AlgorithmFor(keccaktree.HashByteSlice); err != nil || again != algs["keccak256"] {
+		t.Errorf("AlgorithmFor(keccaktree.HashByteSlice) gives another handle (%v)", err)
+	}
+	if _, err := hasher.AlgorithmFor(nil); err == nil {
+		t.Error("AlgorithmFor(nil) succeeded")
+	}
+	if alg, ok := hasher.AlgorithmByName("sha256"); !ok || alg != hasher.SHA256 {
+		t.Error("sha256 is not the name of the built-in SHA-256")
+	}
+	if alg, ok := hasher.AlgorithmByName("keccak256"); !ok || alg != algs["keccak256"] {
+		t.Error("keccak256 is not registered under its name")
+	}
+	if err := hasher.RegisterAlgorithm("keccak256", algs["sha256-swapped"]); err == nil {
+		t.Error("a second algorithm registered under keccak256")
+	}
+	if _, ok := hasher.AlgorithmByName("nosuch"); ok {
+		t.Error("nosuch is a registered name")
+	}
+	if err := hasher.WithNamedHasher("nosuch", func(sszutils.HashWalker) error { return nil }); err == nil {
+		t.Error("WithNamedHasher ran under an unregistered name")
+	}
+	ran := false
+	if err := hasher.WithNamedHasher("keccak256", func(hh sszutils.HashWalker) error {
+		ran = hasher.AlgorithmOf(hh) == algs["keccak256"]
+		return nil
+	}); err != nil || !ran {
+		t.Errorf("WithNamedHasher(keccak256) did not run with a keccak256 walker (%v)", err)
+	}
+	var pair [64]byte
+	pair[0], pair[32] = 1, 2
+	var out [32]byte
+	if err := algs["keccak256"].HashPair(&out, &pair); err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(out[:]); got != "4d4453a7d68209f18749bd417e8ede31a7869bee89327e0fb663b0e9129e4a23" {
+		t.Errorf("keccak256 pair hash = %s", got)
+	}
+	if err := algs["sha256-swapped"].HashPair(&out, &pair); err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(out[:]); got != "95e73e8616bb927bb074ee055b1223f3a085f7100c97468d92e63a1c87af1c1a" {
+		t.Errorf("sha256-swapped pair hash = %s", got)
+	}
+}

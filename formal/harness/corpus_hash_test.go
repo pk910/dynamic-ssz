@@ -74,6 +74,10 @@ func TestCorpusHash(t *testing.T) {
 		} else if desc.HashAlgorithm != e.HashDecl {
 			t.Errorf("%s: descriptor declares %q, type declares %q", e.Name, desc.HashAlgorithm, e.HashDecl)
 		}
+		if len(e.Views) > 0 {
+			checkHashViews(t, o, c, eng, keccak, e)
+			continue
+		}
 		t.Run(e.Name, func(t *testing.T) {
 			o.t, c.t = t, t
 			defer func() { o.t, c.t = t, t }()
@@ -192,4 +196,86 @@ func TestCorpusHash(t *testing.T) {
 		})
 	}
 	t.Logf("hash declarations: %d values across %d types", checked, len(entries))
+}
+
+// checkHashViews checks the ssz-hash declaration under a view: the view
+// type's declaration is read before the data type's, so a view declaring
+// keccak256 over a plain root hashes with keccak256, a plain view over a
+// root declaring keccak256 hashes with keccak256 too, and a view declaring
+// an unregistered name fails with ErrInvalidTag. The roots are the model's
+// roots of the view's declaration under the algorithm.
+func checkHashViews(t *testing.T, o *specOracle, c *certOracle, eng *engineSet, keccak *hasher.Algorithm, e corpus.Entry) {
+	t.Helper()
+	sub := subject{name: e.Name, newFn: e.New, spec: !e.Extended && !e.IllFormed}
+	for _, view := range e.Views {
+		view := view
+		if ans := c.declare(view.Name, view.CertDecl); ans != "OK" {
+			t.Errorf("%s: in-house declaration refused: %s", view.Name, ans)
+			continue
+		}
+		if !view.Extended {
+			if ans := o.declare(view.Name, view.Decl); ans != "OK" {
+				t.Errorf("%s: declaration refused: %s", view.Name, ans)
+				continue
+			}
+		}
+		t.Run(view.Name, func(t *testing.T) {
+			o.t, c.t = t, t
+			defer func() { o.t, c.t = t, t }()
+			opt := dynssz.WithViewDescriptor(view.New())
+			rapid.Check(t, func(rt *rapid.T) {
+				v := sub.genValue(t, rt, eng)
+				enc, err := eng.refl.MarshalSSZ(v, opt)
+				if err != nil {
+					t.Fatalf("%s: encode under the view: %v", view.Name, err)
+				}
+				modelRoot := func(alg string) string {
+					c.algorithm(alg)
+					acc, root := c.decode(view.Name, enc)
+					if !acc {
+						t.Fatalf("%s: in-house model rejects the view encoding", view.Name)
+					}
+					if !view.Extended {
+						o.algorithm(alg)
+						sacc, sroot := o.decode(view.Name, enc)
+						if !sacc || sroot != root {
+							t.Errorf("MODEL DIVERGENCE %s under %s: in-house %s, spec (%v) %s", view.Name, alg, root, sacc, sroot)
+						}
+					}
+					return root
+				}
+				fail := failer(t, view.Name)
+				for _, en := range []struct {
+					name string
+					ds   *dynssz.DynSsz
+				}{{"codegen", eng.gen}, {"reflection", eng.refl}} {
+					r, err := en.ds.HashTreeRoot(v, opt)
+					tree, terr := en.ds.GetTree(v, opt)
+					switch {
+					case view.HashDecl == "nosuch":
+						if !errors.Is(err, sszutils.ErrInvalidTag) || !errors.Is(terr, sszutils.ErrInvalidTag) {
+							fail("%s under a view declaring an unregistered algorithm: HashTreeRoot err=%v, GetTree err=%v, want ErrInvalidTag", en.name, err, terr)
+						}
+						r, err = en.ds.HashTreeRoot(v, opt, dynssz.WithHashAlgorithm(hasher.SHA256))
+						if sha := modelRoot("sha256"); err != nil || hex.EncodeToString(r[:]) != sha {
+							fail("%s/HashTreeRoot(view, WithHashAlgorithm(sha256)) = %x, %v; want %s", en.name, r, err, sha)
+						}
+					default:
+						// the view declares keccak256, or the root does under a plain view
+						kec := modelRoot("keccak256")
+						if err != nil || hex.EncodeToString(r[:]) != kec {
+							fail("%s/HashTreeRoot under the view = %x, %v; want keccak256 root %s", en.name, r, err, kec)
+						}
+						if terr != nil || hex.EncodeToString(tree.Hash()) != kec {
+							fail("%s/GetTree under the view: err=%v; want keccak256 root %s", en.name, terr, kec)
+						}
+						sha := modelRoot("sha256")
+						if r, err := en.ds.HashTreeRoot(v, opt, dynssz.WithHashAlgorithm(hasher.SHA256)); err != nil || hex.EncodeToString(r[:]) != sha {
+							fail("%s/HashTreeRoot(view, WithHashAlgorithm(sha256)) = %x, %v; want %s", en.name, r, err, sha)
+						}
+					}
+				}
+			})
+		})
+	}
 }

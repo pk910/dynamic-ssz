@@ -34,6 +34,10 @@ type Root struct {
 type View struct {
 	Name  string
 	Shape *Shape // the view's own container shape (its declaration)
+	// HashDecl is the algorithm the view type declares with ssz-hash ("" for
+	// none): under a view, the view type's declaration is read before the
+	// data type's.
+	HashDecl string
 }
 
 // NewRoot returns a root for the shape, wrapping shapes that cannot stand
@@ -124,7 +128,12 @@ func hashTag(alg string) string { return fmt.Sprintf("ssz-hash:%q", alg) }
 func (e *Emitter) EmitViews(r *Root) {
 	for _, v := range r.Views {
 		e.self = r.Name
-		e.decls = append(e.decls, fmt.Sprintf("// %s: view of %s: %s\ntype %s %s\n", v.Name, r.Name, v.Shape.Describe(), v.Name, e.structBody(v.Shape)))
+		d := fmt.Sprintf("// %s: view of %s: %s\ntype %s %s\n", v.Name, r.Name, v.Shape.Describe(), v.Name, e.structBody(v.Shape))
+		if v.HashDecl != "" {
+			e.imports["github.com/pk910/dynamic-ssz/sszutils"] = true
+			d += fmt.Sprintf("\nvar _ = sszutils.Annotate[%s](`%s`)\n", v.Name, hashTag(v.HashDecl))
+		}
+		e.decls = append(e.decls, d)
 	}
 }
 
@@ -778,8 +787,8 @@ func Registry(pkg string, roots []*Root) (string, error) {
 		if len(r.Views) > 0 {
 			parts := make([]string, len(r.Views))
 			for i, v := range r.Views {
-				parts[i] = fmt.Sprintf("{Name: %q, Shape: %q, Decl: %q, CertDecl: %q, Extended: %v, New: func() any { return (*%s)(nil) }}",
-					v.Name, v.Shape.Describe(), v.Shape.Decl(), v.Shape.CertDecl(), v.Shape.Extended(), v.Name)
+				parts[i] = fmt.Sprintf("{Name: %q, Shape: %q, Decl: %q, CertDecl: %q, Extended: %v, HashDecl: %q, New: func() any { return (*%s)(nil) }}",
+					v.Name, v.Shape.Describe(), v.Shape.Decl(), v.Shape.CertDecl(), v.Shape.Extended(), v.HashDecl, v.Name)
 			}
 			views = "[]ViewEntry{" + strings.Join(parts, ", ") + "}"
 		}

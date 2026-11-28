@@ -452,6 +452,25 @@ func HashStage() []*Root {
 	for _, l := range []*Shape{Basic(Uint64), Bytes(32), ListOf(Basic(Uint64), 8), BitListOf(16), ContainerOf(Basic(Uint8), Bytes(4)), ProgContainerOf([]int{0, 2}, Basic(Uint16), ListOf(Basic(Uint8), 4))} {
 		out = append(out, NewRoot(name("Hx", l.Describe()), l.WithHash("nosuch"), "hash"))
 	}
+	// Under a view the view type's declaration is read before the data
+	// type's: a plain root with a view declaring keccak256 (HV_), a root
+	// declaring keccak256 with a plain view (HVd_: the root's declaration
+	// applies), and a view declaring an unregistered name (HVx_).
+	for _, l := range Leaves() {
+		if l.Kind != Container || len(l.Fields) < 2 || l.Opaque() || l.Recursive() || l.SpecParametric() || l.IllFormed {
+			continue
+		}
+		prefix := &Shape{Kind: Container, Fields: append([]Field{}, l.Fields[:len(l.Fields)-1]...)}
+		r := NewRoot(name("HV", l.Label), l, "hash")
+		r.Views = []View{{Name: "V_" + r.Name, Shape: prefix, HashDecl: "keccak256"}}
+		out = append(out, r)
+		rd := NewRoot(name("HVd", l.Label), l.WithHash("keccak256"), "hash")
+		rd.Views = []View{{Name: "V_" + rd.Name, Shape: prefix}}
+		out = append(out, rd)
+		rx := NewRoot(name("HVx", l.Label), l, "hash")
+		rx.Views = []View{{Name: "V_" + rx.Name, Shape: prefix, HashDecl: "nosuch"}}
+		out = append(out, rx)
+	}
 	return out
 }
 

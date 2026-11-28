@@ -170,11 +170,13 @@ jobs:
       working-directory: formal/harness
       run: |
         chmod +x ../../oracles/ssz-oracle/ssz-oracle ../../oracles/ssz-spec-oracle/ssz-spec-oracle
-        go test -count=1 -v -run 'TestProp|TestOracleLink|TestSpecLink|TestSpecLinkInline|TestExtendedEdgeCases|TestHasherAPILink|TestTagRefusals|TestCodegenAPI' ./... | grep -v -e '^=== ' -e '^    --- PASS'
+        go test -count=1 -v -run 'TestProp|TestOracleLink|TestSpecLink|TestSpecLinkInline|TestExtendedEdgeCases|TestHasherAPILink|TestTagRefusals|TestCodegenAPI|TestAlgorithmProperties' ./... | grep -v -e '^=== ' -e '^    --- PASS'
       shell: bash -o pipefail {0}
       env:
         SSZ_ORACLE: ${{ github.workspace }}/oracles/ssz-oracle/ssz-oracle
         SSZ_SPEC_ORACLE: ${{ github.workspace }}/oracles/ssz-spec-oracle/ssz-spec-oracle
+        # every certified type under every algorithm the oracles hash with
+        SSZ_ALGORITHMS: sha256,sha256-generic,sha256-swapped,keccak256
 
   # The generic link: a generated corpus of types — every kind as a root type,
   # every child class under every parent, the inherited properties through a
@@ -201,6 +203,14 @@ jobs:
         - { stage: 'rec', checks: 100 }
         - { stage: 'views', checks: 40 }
         - { stage: 'random', checks: 60 }
+        # the ssz-hash declarations and the legacy-child rule (stages hash,
+        # legacy), and stage 1, the delegating wrappers and random shapes
+        # under the algorithms besides the default
+        - { stage: 'hash', checks: 20 }
+        - { stage: 'legacy', checks: 20 }
+        - { stage: '1', checks: 30, algorithms: 'sha256-generic,sha256-swapped,keccak256' }
+        - { stage: 'deleg', checks: 15, algorithms: 'sha256-generic,sha256-swapped,keccak256' }
+        - { stage: 'random', checks: 20, algorithms: 'keccak256' }
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -227,6 +237,7 @@ jobs:
         SSZ_SPEC_ORACLE: ${{ github.workspace }}/oracles/ssz-spec-oracle/ssz-spec-oracle
         SSZ_ORACLE: ${{ github.workspace }}/oracles/ssz-oracle/ssz-oracle
         CORPUS_TEST_FLAGS: -v -rapid.checks=${{ matrix.checks }}
+        SSZ_ALGORITHMS: ${{ matrix.algorithms }}
 
   # The hasher against its executable model, call by call: random walks with
   # the small thresholds (every batching and async path), then a pass at the
@@ -310,6 +321,7 @@ jobs:
       shell: bash -o pipefail {0}
       env:
         ETH_LINK_PRESETS: ${{ matrix.preset }}
+        SSZ_ALGORITHMS: sha256,keccak256
         SSZ_ORACLE: ${{ github.workspace }}/oracles/ssz-oracle/ssz-oracle
         SSZ_SPEC_ORACLE: ${{ github.workspace }}/oracles/ssz-spec-oracle/ssz-spec-oracle
 

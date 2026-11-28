@@ -56,6 +56,8 @@ type ViewEntry struct {
 	Decl     string // "" if extended
 	CertDecl string
 	Extended bool
+	// HashDecl is the algorithm the view type declares with ssz-hash ("" for none).
+	HashDecl string
 	New      func() any // a nil pointer of the view type
 }
 
