@@ -275,6 +275,16 @@ copy of the tree and requires the links to kill it.
   with mutations; 106,575 Merkle branches and 14,850 multiproofs
   cross-verified with EthLib — zero divergences.
 * Mutation testing: all 16 catalogued mutants killed.
+* Generic corpus (2026-11-28, master merged, 16-core run): stage 1 180/180
+  types — 20,828 values rooted, 74,603 branches, 14,639 multiproofs, 25,092
+  refusals agreed, 9,500 tree-builder trees; stage 2 761/761 — 21,410 values,
+  120,316 branches; stage 3 988/988 — 14,142 values, 97,416 branches; deleg
+  360/360 — 16,290 values, 58,196 branches; views 95 roots / 190 views —
+  3,872 values; random 50/50 — 2,355 values; rec 8 roots by unrolling.
+  Ethereum link: mainnet 1,455 cases + 7,325 generated values (52,566
+  branches), minimal 8,730 cases + 7,525 values (54,021 branches). Zero
+  divergences beyond the gated findings L7, L9, L10, L11. The same matrix
+  against the head of #288 merged with this branch gives the same result.
 
 ## Findings
 
