@@ -177,8 +177,9 @@ and hashed and the outer type's other fields do not appear.
   which computes its root on its own, with SHA-256. It is still called for a
   custom type, which answers for its root whatever it does to produce it, and
   for a child whose root takes no hashing: a basic value, or a vector of basic
-  values or a bitvector of up to 32 bytes. Any other child is walked instead,
-  by both engines.
+  values or a bitvector of up to 32 bytes. Any other child has no root there:
+  both engines return `ErrHashAlgorithmMismatch`, unless it also implements
+  `HashTreeRootWithDyn(ds, hh)`, which is called instead.
   `HashTreeRootWith(hh)` and `HashTreeRootWithDyn(ds, hh)` hash into the
   walker and are delegated to under every algorithm. Generated code applies
   this rule from the generator version that knows hash algorithms on:

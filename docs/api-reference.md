@@ -277,8 +277,10 @@ computes it: `alg.Compatible(other)`. `hasher.SHA256` and
 `hasher.SHA256Native` are compatible, and so is the algorithm of any other
 SHA-256 function. A hash is identified by what its function gives for two
 fixed pairs of chunks, which `AlgorithmFor` hashes in its one call. A hash
-function is handed a destination of half its input, which may be the front
-of that input.
+function is handed a destination of half its input. The two are separate
+buffers or overlap in one, where the destination begins at or before the
+input: a function that works through the pairs front to back, and reads a
+pair before it writes its hash, handles both.
 
 The algorithm is a property of the value, not of the process: a chain that
 changes its hash at a fork keeps hashing older values with the previous one.
@@ -360,7 +362,13 @@ that offers only this method as follows:
 |-------|-------------------------|
 | A custom type | the method is called: a custom type answers for its 32-byte root, whatever it does to produce it |
 | Its root takes no hashing: a basic value, or a vector of basic values or a bitvector of up to 32 bytes | the method is called |
-| Any other type | its structure is walked instead |
+| It also implements `HashTreeRootWithDyn(ds, hh)` | that method is called: it hashes into the walker |
+| Any other type | hashing fails with `ErrHashAlgorithmMismatch` |
+
+A type in the last row gets a root under another algorithm in one of three
+ways: it implements `HashTreeRootWith(hh)`, it is declared a custom type, or
+the fastssz methods are not used (`WithNoFastSsz`, `-without-fastssz`), so
+its structure is walked under every algorithm.
 
 A custom type that should follow the algorithm implements
 `HashTreeRootWith(hh)` and hashes into the walker.
