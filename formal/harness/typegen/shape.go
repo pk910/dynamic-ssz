@@ -155,10 +155,9 @@ func (s *Shape) DeclStatic() string {
 // Extended reports whether the shape, or anything in it, is outside the SSZ
 // specification (so it has no EthLib declaration).
 func (s *Shape) Extended() bool {
-	if s.Kind == Legacy {
-		return s.Elem.Extended()
-	}
 	switch s.Kind {
+	case Legacy:
+		return s.Elem.Extended()
 	case Int8, Int16, Int32, Int64, Float32, Float64, BigInt, Union, Optional:
 		return true
 	case Bool, Uint8, Uint16, Uint32, Uint64, Uint128, Uint256, Time, ByteVector, ByteList, BitVector, BitList, ProgBitList, SelfRef, Custom:

@@ -257,9 +257,6 @@ func (e *Emitter) fieldExpr(s *Shape) (string, string) {
 // typeExpr returns the Go type expression and the tags that give it s's
 // SSZ meaning (as struct tags or an Annotate string).
 func (e *Emitter) typeExpr(s *Shape) (string, string) {
-	if s.Kind == Legacy {
-		return e.legacyType(s), ""
-	}
 	if (s.Kind == Vector || s.Kind == List || s.Kind == ProgList) && dimmed(s.Elem) {
 		return e.dimmedCollection(s)
 	}
@@ -270,6 +267,8 @@ func (e *Emitter) typeExpr(s *Shape) (string, string) {
 		}
 	}
 	switch s.Kind {
+	case Legacy:
+		return e.legacyType(s), ""
 	case Bool:
 		return "bool", ""
 	case Uint8:

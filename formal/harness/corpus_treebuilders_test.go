@@ -25,7 +25,7 @@ func chunksOf(b []byte) [][]byte {
 func leavesOf(chunks [][]byte) []*treeproof.Node {
 	out := make([]*treeproof.Node, len(chunks))
 	for i, c := range chunks {
-		out[i] = treeproof.NewNodeWithValue(c)
+		out[i] = treeproof.NewNodeWithValue(c) //nolint:staticcheck // the deprecated builders are what this test checks
 	}
 	return out
 }
@@ -103,21 +103,21 @@ func TestCorpusTreeBuilders(t *testing.T) {
 						for len(padded)&(len(padded)-1) != 0 || len(padded) == 0 {
 							padded = append(padded, make([]byte, 32))
 						}
-						n, err := treeproof.TreeFromChunks(padded, opts...)
+						n, err := treeproof.TreeFromChunks(padded, opts...) //nolint:staticcheck // the deprecated builders are what this test checks
 						check("TreeFromChunks", n, err)
-						n, err = treeproof.TreeFromNodes(leavesOf(chunks), len(padded), opts...)
+						n, err = treeproof.TreeFromNodes(leavesOf(chunks), len(padded), opts...) //nolint:staticcheck // the deprecated builders are what this test checks
 						check("TreeFromNodes", n, err)
-						n, err = treeproof.TreeFromNodes64(leavesOf(chunks), uint64(len(padded)), opts...)
+						n, err = treeproof.TreeFromNodes64(leavesOf(chunks), uint64(len(padded)), opts...) //nolint:staticcheck // the deprecated builders are what this test checks
 						check("TreeFromNodes64", n, err)
 					case "list":
 						elemSize := uint64(desc.ElemDesc.Size)
 						limitChunks := (desc.Limit*elemSize + 31) / 32
 						num := uint64(len(enc)) / elemSize
 						if limitChunks <= uint64(1<<31) {
-							n, err := treeproof.TreeFromNodesWithMixin(leavesOf(chunks), int(num), int(limitChunks), opts...)
+							n, err := treeproof.TreeFromNodesWithMixin(leavesOf(chunks), int(num), int(limitChunks), opts...) //nolint:staticcheck // the deprecated builders are what this test checks
 							check("TreeFromNodesWithMixin", n, err)
 						}
-						n, err := treeproof.TreeFromNodesWithMixin64(leavesOf(chunks), num, limitChunks, opts...)
+						n, err := treeproof.TreeFromNodesWithMixin64(leavesOf(chunks), num, limitChunks, opts...) //nolint:staticcheck // the deprecated builders are what this test checks
 						check("TreeFromNodesWithMixin64", n, err)
 					}
 				}

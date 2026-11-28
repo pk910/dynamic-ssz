@@ -65,11 +65,12 @@ var (
 )
 
 // algorithmByName returns the Go algorithm of a link algorithm name.
-func algorithmByName(t testing.TB, name string) *hasher.Algorithm {
+func algorithmByName(tb testing.TB, name string) *hasher.Algorithm {
+	tb.Helper()
 	algorithmsOnce.Do(func() {
 		must := func(alg *hasher.Algorithm, err error) *hasher.Algorithm {
 			if err != nil {
-				t.Fatalf("algorithm: %v", err)
+				tb.Fatalf("algorithm: %v", err)
 			}
 			return alg
 		}
@@ -79,7 +80,7 @@ func algorithmByName(t testing.TB, name string) *hasher.Algorithm {
 		for name, alg := range map[string]*hasher.Algorithm{"sha256-swapped": swapped, "keccak256": keccak} {
 			if _, ok := hasher.AlgorithmByName(name); !ok {
 				if err := hasher.RegisterAlgorithm(name, alg); err != nil {
-					t.Fatalf("register %s: %v", name, err)
+					tb.Fatalf("register %s: %v", name, err)
 				}
 			}
 		}
@@ -92,7 +93,7 @@ func algorithmByName(t testing.TB, name string) *hasher.Algorithm {
 	})
 	alg, ok := algorithmTable[name]
 	if !ok {
-		t.Fatalf("unknown link algorithm %q", name)
+		tb.Fatalf("unknown link algorithm %q", name)
 	}
 	return alg
 }
@@ -101,7 +102,8 @@ func algorithmByName(t testing.TB, name string) *hasher.Algorithm {
 // (comma-separated), by default sha256 alone. The oracles answer every
 // request under the algorithm last selected, so a run is sequential per
 // algorithm.
-func linkAlgorithms(t testing.TB) []hashAlgorithm {
+func linkAlgorithms(tb testing.TB) []hashAlgorithm {
+	tb.Helper()
 	names := strings.Split(os.Getenv("SSZ_ALGORITHMS"), ",")
 	if os.Getenv("SSZ_ALGORITHMS") == "" {
 		names = []string{"sha256"}
@@ -112,7 +114,7 @@ func linkAlgorithms(t testing.TB) []hashAlgorithm {
 		if n == "" {
 			continue
 		}
-		out = append(out, hashAlgorithm{name: n, alg: algorithmByName(t, n), registered: n == "sha256" || n == "sha256-swapped" || n == "keccak256"})
+		out = append(out, hashAlgorithm{name: n, alg: algorithmByName(tb, n), registered: n == "sha256" || n == "sha256-swapped" || n == "keccak256"})
 	}
 	return out
 }

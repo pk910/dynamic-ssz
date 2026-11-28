@@ -75,7 +75,7 @@ func TestCorpusHash(t *testing.T) {
 			t.Errorf("%s: descriptor declares %q, type declares %q", e.Name, desc.HashAlgorithm, e.HashDecl)
 		}
 		if len(e.Views) > 0 {
-			checkHashViews(t, o, c, eng, keccak, e)
+			checkHashViews(t, o, c, eng, &e)
 			continue
 		}
 		t.Run(e.Name, func(t *testing.T) {
@@ -156,10 +156,10 @@ func TestCorpusHash(t *testing.T) {
 							if hex.EncodeToString(tree.Hash()) != kec {
 								fail("%s/GetTree = %x, want %s", en.name, tree.Hash(), kec)
 							}
-							if proof, err := tree.Prove(1); err != nil {
-								fail("%s/GetTree.Prove(1): %v", en.name, err)
-							} else if ok, err := treeproof.VerifyProof(tree.Hash(), proof, treeproof.WithAlgorithm(keccak)); err != nil || !ok {
-								fail("%s/GetTree.Prove(1) does not verify under keccak256 (ok=%v err=%v)", en.name, ok, err)
+							if proof, perr := tree.Prove(1); perr != nil {
+								fail("%s/GetTree.Prove(1): %v", en.name, perr)
+							} else if ok, verr := treeproof.VerifyProof(tree.Hash(), proof, treeproof.WithAlgorithm(keccak)); verr != nil || !ok {
+								fail("%s/GetTree.Prove(1) does not verify under keccak256 (ok=%v err=%v)", en.name, ok, verr)
 							}
 						}
 						// A caller-supplied walker carries the algorithm.
@@ -204,7 +204,7 @@ func TestCorpusHash(t *testing.T) {
 // root declaring keccak256 hashes with keccak256 too, and a view declaring
 // an unregistered name fails with ErrInvalidTag. The roots are the model's
 // roots of the view's declaration under the algorithm.
-func checkHashViews(t *testing.T, o *specOracle, c *certOracle, eng *engineSet, keccak *hasher.Algorithm, e corpus.Entry) {
+func checkHashViews(t *testing.T, o *specOracle, c *certOracle, eng *engineSet, e *corpus.Entry) {
 	t.Helper()
 	sub := subject{name: e.Name, newFn: e.New, spec: !e.Extended && !e.IllFormed}
 	for _, view := range e.Views {
@@ -251,8 +251,8 @@ func checkHashViews(t *testing.T, o *specOracle, c *certOracle, eng *engineSet, 
 				}{{"codegen", eng.gen}, {"reflection", eng.refl}} {
 					r, err := en.ds.HashTreeRoot(v, opt)
 					tree, terr := en.ds.GetTree(v, opt)
-					switch {
-					case view.HashDecl == "nosuch":
+					switch view.HashDecl {
+					case "nosuch":
 						if !errors.Is(err, sszutils.ErrInvalidTag) || !errors.Is(terr, sszutils.ErrInvalidTag) {
 							fail("%s under a view declaring an unregistered algorithm: HashTreeRoot err=%v, GetTree err=%v, want ErrInvalidTag", en.name, err, terr)
 						}
