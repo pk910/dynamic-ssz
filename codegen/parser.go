@@ -165,10 +165,11 @@ func (e *parserBuildEntry) matchesHints(typeHints []ssztypes.SszTypeHint, sizeHi
 }
 
 // parserPendingKey records a cache insertion of the current top-level build so
-// a failed build can purge it.
+// a failed build can purge it and a recursive one can fix up its flags.
 type parserPendingKey struct {
 	key    string
 	hinted bool
+	desc   *ssztypes.TypeDescriptor
 }
 
 // Parser provides compile-time type analysis for SSZ code generation.
@@ -568,10 +569,15 @@ func (p *Parser) GetTypeDescriptorWithSchema(dataType, schemaType types.Type, ty
 	}
 
 	// A build that involved a recursive cycle has descriptors that read
-	// in-progress children; re-derive the child-propagated flags now that the
-	// graph is complete. Non-recursive builds are already exact.
+	// in-progress children; re-derive the child-propagated flags of every
+	// descriptor it cached now that the graph is complete. Non-recursive
+	// builds are already exact.
 	if p.recursion {
-		ssztypes.FixupRecursiveFlags(desc)
+		built := make([]*ssztypes.TypeDescriptor, 0, len(p.pendingKeys))
+		for _, pending := range p.pendingKeys {
+			built = append(built, pending.desc)
+		}
+		ssztypes.FixupRecursiveFlags(built...)
 	}
 
 	return desc, nil
@@ -948,7 +954,7 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 
 	if cacheable {
 		p.cache[typeKey] = desc
-		p.pendingKeys = append(p.pendingKeys, parserPendingKey{key: typeKey})
+		p.pendingKeys = append(p.pendingKeys, parserPendingKey{key: typeKey, desc: desc})
 	}
 
 	// Every build is tracked, cacheable or not, so a reference returning to any
@@ -1085,13 +1091,17 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	// as it does in the reflection type cache: it overrides the type's own
 	// annotation and requires inline processing.
 	beingGenerated := p.getCompatFlag(innerDataType, innerSchemaType) != 0 || p.getCompatFlag(innerDataType, innerDataType) != 0
-	// A reference that declares an SSZ type other than the type's own overrides
-	// the type, as a size or limit the reference supplies does: the type is
-	// described inline and its own methods are not used, as in the reflection
-	// type cache. The type's own SSZ type is what its annotation declares, or
-	// what it resolves to on its own when the annotation declares none. The
-	// field tag is joined in front of the annotation, so an annotation-declared
-	// type arrives here unchanged.
+
+	// ssz-hash is declared by the type for its own tree, on the schema type,
+	// as in the reflection type cache.
+	if p.AnnotationResolver != nil {
+		annotationType := types.Unalias(originalSchemaType)
+		if ptr, ok := annotationType.(*types.Pointer); ok {
+			annotationType = types.Unalias(ptr.Elem())
+		}
+		desc.HashAlgorithm, _ = ssztypes.ParseHashTag(p.AnnotationResolver(annotationType))
+	}
+
 	typeHintOverride := false
 	if len(sizeHints) == 0 && len(maxSizeHints) == 0 && len(typeHints) > 0 {
 		annotation := ""
@@ -1682,7 +1692,7 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 			maxSizeHints: slices.Clone(callerMaxSizeHints),
 		}
 		p.hintedCache[typeKey] = append(p.hintedCache[typeKey], variant)
-		p.pendingKeys = append(p.pendingKeys, parserPendingKey{key: typeKey, hinted: true})
+		p.pendingKeys = append(p.pendingKeys, parserPendingKey{key: typeKey, hinted: true, desc: desc})
 	}
 
 	// Completed post-order like the reflection type cache, so both front-ends
