@@ -424,17 +424,28 @@ func (e *engineSet) decodePaths(fail pathFailure, newFn func() any, raw []byte) 
 	if ref.err == nil {
 		if probe := newFn(); true {
 			if _, ok := probe.(sszutils.DynamicDecoder); ok {
+				// The unknown-length decoder is given a 16 MiB bound: an
+				// encoding beyond it must be refused, not decoded.
+				const unknownBound = 1 << 24
 				decoders := []struct {
-					name string
-					mk   func() sszutils.Decoder
+					name    string
+					mk      func() sszutils.Decoder
+					overCap bool
 				}{
-					{"buffer", func() sszutils.Decoder { return sszutils.NewBufferDecoder(raw) }},
-					{"stream", func() sszutils.Decoder { return sszutils.NewStreamDecoder(bytes.NewReader(raw), len(raw), 64) }},
-					{"stream-unknown", func() sszutils.Decoder { return sszutils.NewUnknownStreamDecoder(bytes.NewReader(raw), 64, 1<<24) }},
+					{"buffer", func() sszutils.Decoder { return sszutils.NewBufferDecoder(raw) }, false},
+					{"stream", func() sszutils.Decoder { return sszutils.NewStreamDecoder(bytes.NewReader(raw), len(raw), 64) }, false},
+					{"stream-unknown", func() sszutils.Decoder { return sszutils.NewUnknownStreamDecoder(bytes.NewReader(raw), 64, unknownBound) }, len(raw) > unknownBound},
 				}
 				for _, d := range decoders {
 					v := newFn()
-					if err := v.(sszutils.DynamicDecoder).UnmarshalSSZDecoder(e.gen, d.mk()); err != nil {
+					err := v.(sszutils.DynamicDecoder).UnmarshalSSZDecoder(e.gen, d.mk())
+					if d.overCap {
+						if err == nil {
+							fail("generated/UnmarshalSSZDecoder(%s) decoded %d bytes over its %d-byte bound", d.name, len(raw), unknownBound)
+						}
+						continue
+					}
+					if err != nil {
 						fail("generated/UnmarshalSSZDecoder(%s) refused an accepted encoding 0x%s: %v", d.name, shortHex(raw), err)
 						continue
 					}

@@ -113,10 +113,11 @@ func TestCorpusLink(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261113))
 	st := &specStats{}
 	linked := map[string]int{}
-	// The oracles walk lists of bytes; a value beyond corpusMaxOracle bytes
-	// (random shapes at depth 4 reach tens of megabytes) is held to the
+	// The oracles walk lists of bytes, element by element; a value beyond
+	// corpusMaxOracle bytes (random shapes at depth 4 reach tens of
+	// megabytes, or hundreds of thousands of tiny elements) is held to the
 	// engines alone: round trip on every path and canonical re-encoding.
-	corpusMaxOracle := 1 << 20
+	corpusMaxOracle := 256 << 10
 	if v, err := strconv.Atoi(os.Getenv("CORPUS_MAX_ORACLE")); err == nil && v > 0 {
 		corpusMaxOracle = v
 	}
