@@ -283,7 +283,7 @@ copy of the tree and requires the links to kill it.
   3,872 values; random 50/50 — 2,355 values; rec 8 roots by unrolling.
   Ethereum link: mainnet 1,455 cases + 7,325 generated values (52,566
   branches), minimal 8,730 cases + 7,525 values (54,021 branches). Zero
-  divergences beyond the gated findings L7, L9, L10. The same matrix
+  divergences beyond the gated findings L7, L9. The same matrix
   against the head of #288 merged with this branch gives the same result.
 * Under every algorithm (sha256, sha256-generic, sha256-swapped, keccak256;
   2026-11-28, #288 merged): stage 1 180/180 — 83,445 values rooted, 299,173
