@@ -1149,8 +1149,10 @@ func (h *Hasher) collapseAllDepths(layer *treeLayer, indx, bufEnd int, limit uin
 		}
 		// Expand using 64-byte workspace at bufEnd (safe — caller ensures space)
 		pos := bufEnd - 32
+		zero := &h.zero.hashes
+
 		for currentDepth < targetDepth {
-			copy(h.buf[pos+32:pos+64], h.zero.hashes[currentDepth][:])
+			copy(h.buf[pos+32:pos+64], zero[currentDepth][:])
 			h.setHashErr(h.hash(h.buf[pos:pos+32], h.buf[pos:pos+64]))
 			currentDepth++
 		}
@@ -1622,13 +1624,17 @@ func (h *Hasher) merkleizeImpl(dst, input []byte, limit uint64) []byte {
 		return append(dst, h.zero.hashes[depth][:]...)
 	}
 
+	// The table is read through a local: the hash call in the loop would
+	// otherwise have the hasher's field loaded again on every level.
+	zero := &h.zero.hashes
+
 	for i := uint8(0); i < depth; i++ {
 		layerLen := len(input) / 32
 		oddNodeLength := layerLen%2 == 1
 
 		if oddNodeLength {
 			// is odd length
-			input = append(input, h.zero.hashes[i][:]...)
+			input = append(input, zero[i][:]...)
 			layerLen++
 		}
 
