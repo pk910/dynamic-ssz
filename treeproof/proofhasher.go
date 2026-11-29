@@ -5,8 +5,6 @@
 package treeproof
 
 import (
-	"crypto/sha256"
-
 	"github.com/pk910/dynamic-ssz/hasher"
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
@@ -25,6 +23,9 @@ var _ sszutils.HashWalker = (*ProofHasher)(nil)
 // schedule) are captured whole through a tree wrapper fed in parallel.
 // Async hashing is supported: the buffer reads drain any background
 // reduction overlapping the region.
+//
+// The capture hashes with the Algorithm of the embedded hasher, so the pruned
+// tree is one of that Algorithm, whatever hash the value is walked with.
 //
 // Scopes are matched to their reductions by buffer index, as the hasher
 // matches its layers, so a legacy walker that reduces a closed region again
@@ -50,7 +51,11 @@ type ProofHasher struct {
 	retainLast    retainScope
 	retainOrdinal uint64
 
-	hashFn  hasher.HashFn
+	// alg is the Algorithm of the embedded hasher, and h its function and
+	// zero subtree roots: what the capture's own nodes are compressed and
+	// padded with.
+	alg     *hasher.Algorithm
+	h       hashing
 	scratch []byte
 
 	// captureErr records the first failure of the capture itself: a shape
@@ -68,7 +73,7 @@ type proofHasherScope struct {
 	start      int
 	ordinal    uint64
 	treeType   sszutils.TreeType
-	childNodes map[uint64]*Node
+	childNodes map[uint64]*node
 	slots      []uint64
 }
 
@@ -81,19 +86,30 @@ type retainScope struct {
 
 // NewProofHasher creates a HashWalker that computes the hash tree root on
 // the given hasher while capturing a pruned proof tree for the given
-// retention schedule. The hasher must be freshly reset. hashFn compresses
-// the capture's own nodes — sibling-range reductions, pruned branches and
-// retained subtrees — and must be safe for concurrent use; nil selects the
-// function hasher.FastHasherPool currently hands out.
-func NewProofHasher(sched *ProofSchedule, hh *hasher.Hasher, hashFn hasher.HashFn) *ProofHasher {
-	// The base scope hands the root schedule to the value's own top-level
-	// scope, which opens as its first child.
-	base := &ProofSchedule{children: map[uint64]*ProofSchedule{0: sched}}
-	return &ProofHasher{
+// retention schedule. The hasher must be freshly reset. The capture's own
+// nodes — sibling-range reductions, pruned branches and retained subtrees —
+// are compressed with the Algorithm of the hasher, so the proof tree is a
+// tree of that Algorithm.
+func NewProofHasher(sched *ProofSchedule, hh *hasher.Hasher) *ProofHasher {
+	ph := &ProofHasher{
 		Hasher: hh,
-		hashFn: hashFn,
-		scopes: []proofHasherScope{{sched: base}},
+		alg:    hh.Algorithm(),
 	}
+	ph.h = hashingOf(ph.alg)
+
+	// The base scope hands the root schedule to the value's own top-level
+	// scope, which opens as its first child. An Algorithm without zero
+	// subtree roots captures nothing: the walk runs on the hasher alone and
+	// the root is refused with what the Algorithm reported.
+	base := &ProofSchedule{}
+	if ph.h.err != nil {
+		ph.captureErr = ph.h.err
+	} else {
+		base.children = map[uint64]*ProofSchedule{0: sched}
+	}
+	ph.scopes = []proofHasherScope{{sched: base}}
+
+	return ph
 }
 
 // ProofTree returns the pruned proof tree after the walk completed. A
@@ -112,11 +128,11 @@ func (ph *ProofHasher) ProofTree() (*Node, error) {
 		tree = newLeaf(root[:])
 	}
 
-	if !tree.hasValue || tree.value != root {
+	if *ph.h.value(tree) != root {
 		return nil, sszutils.NewSszError(sszutils.ErrInvalidValueRange, "proof tree root diverges from hash tree root")
 	}
 
-	return tree, nil
+	return &Node{n: tree, alg: ph.alg}, nil
 }
 
 // HashErr reports the first failure of the walk: the hasher's, or failing
@@ -165,39 +181,24 @@ func (ph *ProofHasher) childOrdinal(scope *proofHasherScope) uint64 {
 	return uint64(ph.CurrentIndex()-scope.start) / 32
 }
 
-// hashFunc returns the function the capture compresses with: the one the
-// caller gave, else the one hasher.FastHasherPool currently hands out, so
-// the capture compresses as the root does.
-func (ph *ProofHasher) hashFunc() hasher.HashFn {
-	if ph.hashFn != nil {
-		return ph.hashFn
-	}
-	return hasher.FastHasherPool.CurrentHashFn()
-}
-
-// pairRoot compresses one sibling pair through the capture's hash function.
-// The backend rejects only malformed buffer sizes, which a pair is not; a
-// refusal falls back to the built-in compression so the node still holds a
-// root.
+// pairRoot compresses one sibling pair with the capture's Algorithm. A
+// refusal of the hash function is recorded and refuses the root.
 func (ph *ProofHasher) pairRoot(left, right []byte) [32]byte {
 	var pair [64]byte
 	copy(pair[:32], left)
 	copy(pair[32:], right)
-	if err := ph.hashFunc()(pair[:32], pair[:]); err != nil {
-		copy(pair[:32], left)
-		return sha256.Sum256(pair[:])
-	}
+	ph.setCaptureErr(ph.h.fn(pair[:32], pair[:]))
+
 	return [32]byte(pair[:32])
 }
 
 // newBranch builds a finalized branch over two finalized children.
-func (ph *ProofHasher) newBranch(left, right *Node) *Node {
-	return &Node{
-		left:     left,
-		right:    right,
-		value:    ph.pairRoot(left.value[:], right.value[:]),
-		hasValue: true,
-	}
+func (ph *ProofHasher) newBranch(left, right *node) *node {
+	n := newBranch(left, right)
+	n.value = ph.pairRoot(ph.h.value(left)[:], ph.h.value(right)[:])
+	n.hasValue = true
+
+	return n
 }
 
 // --- retained-subtree stream mirroring ---
@@ -322,7 +323,7 @@ func (ph *ProofHasher) putSubtree(ordinal uint64, sched *ProofSchedule, replay f
 	if sched == nil {
 		return
 	}
-	w := NewWrapperWithHashFn(ph.hashFn)
+	w := NewWrapper(WithAlgorithm(ph.alg))
 	replay(w)
 	if w.CurrentIndex() == 0 {
 		return
@@ -330,19 +331,19 @@ func (ph *ProofHasher) putSubtree(ordinal uint64, sched *ProofSchedule, replay f
 	ph.registerChild(ordinal, ph.wrapperNode(w))
 }
 
-// wrapperNode takes the finished tree of a capture wrapper, finalized
-// through the capture's hash function. A refusal is recorded and leaves the
-// child unregistered; the root is then refused with that error.
-func (ph *ProofHasher) wrapperNode(w *Wrapper) *Node {
-	node, err := w.Root()
+// wrapperNode takes the finished tree of a capture wrapper, finalized with
+// the capture's Algorithm. A refusal is recorded and leaves the child
+// unregistered; the root is then refused with that error.
+func (ph *ProofHasher) wrapperNode(w *Wrapper) *node {
+	n, err := w.rootNode()
 	if err == nil {
-		err = node.Finalize(WithHashFn(ph.hashFn))
+		err = n.finalize(&ph.h)
 	}
 	if err != nil {
 		ph.setCaptureErr(err)
 		return nil
 	}
-	return node
+	return n
 }
 
 func (ph *ProofHasher) PutBytes(b []byte) {
@@ -468,7 +469,7 @@ func (ph *ProofHasher) startScope(treeType sszutils.TreeType, legacy bool) int {
 		ph.muted = append(ph.muted, idx)
 		return idx
 	case child.retainAll:
-		ph.retain = NewWrapperWithHashFn(ph.hashFn)
+		ph.retain = NewWrapper(WithAlgorithm(ph.alg))
 		ph.retainOrdinal = ordinal
 		wIdx := ph.openRetainScope(treeType, legacy)
 		hIdx := ph.openHasherScope(treeType, legacy)
@@ -640,16 +641,16 @@ func (ph *ProofHasher) checkShape(scope *proofHasherScope, pc proofClose) {
 
 // foldChildren removes the captured children at ordinal first and beyond
 // from the scope and returns them keyed by their slot in the folded region.
-func (ph *ProofHasher) foldChildren(scope *proofHasherScope, first uint64) map[uint64]*Node {
-	var folded map[uint64]*Node
-	for ordinal, node := range scope.childNodes {
+func (ph *ProofHasher) foldChildren(scope *proofHasherScope, first uint64) map[uint64]*node {
+	var folded map[uint64]*node
+	for ordinal, child := range scope.childNodes {
 		if ordinal < first {
 			continue
 		}
 		if folded == nil {
-			folded = make(map[uint64]*Node, len(scope.childNodes))
+			folded = make(map[uint64]*node, len(scope.childNodes))
 		}
-		folded[ordinal-first] = node
+		folded[ordinal-first] = child
 		delete(scope.childNodes, ordinal)
 	}
 	return folded
@@ -659,15 +660,15 @@ func (ph *ProofHasher) foldChildren(scope *proofHasherScope, first uint64) map[u
 // innermost scheduled scope. Its root chunk lands in the hasher's buffer
 // through the forwarded stream itself. A nil node (a refused capture) is
 // not recorded; the slot then reads from the buffer.
-func (ph *ProofHasher) registerChild(ordinal uint64, node *Node) {
-	if node == nil {
+func (ph *ProofHasher) registerChild(ordinal uint64, child *node) {
+	if child == nil {
 		return
 	}
 	scope := &ph.scopes[len(ph.scopes)-1]
 	if scope.childNodes == nil {
-		scope.childNodes = make(map[uint64]*Node, 1)
+		scope.childNodes = make(map[uint64]*node, 1)
 	}
-	scope.childNodes[ordinal] = node
+	scope.childNodes[ordinal] = child
 }
 
 // alignRegion returns the region as full 32-byte chunks, zero-padding a
@@ -692,7 +693,7 @@ func (ph *ProofHasher) alignRegion(region []byte) []byte {
 // assemble builds the pruned node tree of a closed scheduled scope from its
 // buffer region, its scheduled children's nodes, and the merkleization
 // variant that closed it.
-func (ph *ProofHasher) assemble(scope *proofHasherScope, region []byte, pc proofClose) *Node {
+func (ph *ProofHasher) assemble(scope *proofHasherScope, region []byte, pc proofClose) *node {
 	if pc.progressive() {
 		// A schedule never descends into progressive shapes, so a scheduled
 		// scope closing progressively means the stream and the descriptor
@@ -725,15 +726,15 @@ func (ph *ProofHasher) assemble(scope *proofHasherScope, region []byte, pc proof
 // slot a leaf or the captured node of the child that produced it, and
 // closes it with the given variant. It serves the closes that have no static
 // shape and the reductions that match no open scope.
-func (ph *ProofHasher) assembleViaWrapper(childNodes map[uint64]*Node, region []byte, pc proofClose) *Node {
+func (ph *ProofHasher) assembleViaWrapper(childNodes map[uint64]*node, region []byte, pc proofClose) *node {
 	region = ph.alignRegion(region)
-	w := NewWrapperWithHashFn(ph.hashFn)
+	w := NewWrapper(WithAlgorithm(ph.alg))
 	idx := w.StartTree(sszutils.TreeTypeNone)
 	for slot := uint64(0); slot < uint64(len(region))/32; slot++ {
-		if node := childNodes[slot]; node != nil {
-			w.AddNode(node)
+		if child := childNodes[slot]; child != nil {
+			w.addNode(child)
 		} else {
-			w.AddNode(newLeaf(region[slot*32 : slot*32+32]))
+			w.addNode(newLeaf(region[slot*32 : slot*32+32]))
 		}
 	}
 	closeWrapperScope(w, idx, pc)
@@ -744,7 +745,7 @@ func (ph *ProofHasher) assembleViaWrapper(childNodes map[uint64]*Node, region []
 // slot base: ranges containing scheduled slots keep their branch structure,
 // everything else reduces to a single value node, and slots beyond the
 // region's chunks become shared zero-padding nodes.
-func (ph *ProofHasher) buildPruned(scope *proofHasherScope, region []byte, level int, base uint64) *Node {
+func (ph *ProofHasher) buildPruned(scope *proofHasherScope, region []byte, level int, base uint64) *node {
 	chunkCount := uint64(len(region)) / 32
 
 	scheduled := false
@@ -757,7 +758,7 @@ func (ph *ProofHasher) buildPruned(scope *proofHasherScope, region []byte, level
 
 	if !scheduled {
 		if base >= chunkCount {
-			return getEmptyNode(level)
+			return emptyNode(level)
 		}
 		root := ph.rangeRoot(region, base, level, chunkCount)
 		return newLeaf(root[:])
@@ -767,7 +768,7 @@ func (ph *ProofHasher) buildPruned(scope *proofHasherScope, region []byte, level
 			return node
 		}
 		if base >= chunkCount {
-			return getEmptyNode(0)
+			return emptyNode(0)
 		}
 		return newLeaf(region[base*32 : base*32+32])
 	}
@@ -778,10 +779,12 @@ func (ph *ProofHasher) buildPruned(scope *proofHasherScope, region []byte, level
 }
 
 // rangeRoot reduces a fully off-path chunk range to its root in batched
-// level order, padding odd tails and missing levels with zero hashes.
+// level order, padding odd tails and missing levels with the zero subtree
+// roots of the capture's Algorithm. A refusal of the hash function is
+// recorded and refuses the root.
 func (ph *ProofHasher) rangeRoot(region []byte, base uint64, level int, chunkCount uint64) [32]byte {
 	if base >= chunkCount {
-		return [32]byte(hasher.GetZeroHash(level))
+		return ph.h.zero[level]
 	}
 
 	count := chunkCount - base
@@ -797,26 +800,19 @@ func (ph *ProofHasher) rangeRoot(region []byte, base uint64, level int, chunkCou
 	buf := ph.scratch[:count*32]
 	copy(buf, region[base*32:])
 
-	hashFn := ph.hashFunc()
+	zero := ph.h.zero
 	for l := 0; l < level; l++ {
 		if count == 1 {
-			root := ph.pairRoot(buf[:32], hasher.GetZeroHash(l))
+			root := ph.pairRoot(buf[:32], zero[l][:])
 			copy(buf[:32], root[:])
 			continue
 		}
 		if count%2 == 1 {
 			buf = ph.scratch[:(count+1)*32]
-			copy(buf[count*32:], hasher.GetZeroHash(l))
+			copy(buf[count*32:], zero[l][:])
 			count++
 		}
-		if err := hashFn(buf[:count/2*32], buf[:count*32]); err != nil {
-			// The backend rejects only malformed buffer sizes, which this
-			// packing cannot produce; reduce the level pairwise instead.
-			for i := uint64(0); i < count/2; i++ {
-				root := hashPair(buf[i*64:i*64+32], buf[i*64+32:i*64+64])
-				copy(buf[i*32:], root)
-			}
-		}
+		ph.setCaptureErr(ph.h.fn(buf[:count/2*32], buf[:count*32]))
 		count /= 2
 		buf = buf[:count*32]
 	}

@@ -108,13 +108,13 @@ func proofHasherStream(hh sszutils.HashWalker) {
 	hh.Merkleize(root)
 }
 
-// runProofHasher drives the stream through a ProofHasher with the given
-// schedule and returns the pruned tree.
-func runProofHasher(t *testing.T, sched *ProofSchedule) *Node {
+// runProofHasher drives the stream through a ProofHasher of the given
+// Algorithm with the given schedule and returns the pruned tree.
+func runProofHasher(t *testing.T, alg *hasher.Algorithm, sched *ProofSchedule) *Node {
 	t.Helper()
-	hh := hasher.FastHasherPool.Get()
-	defer hasher.FastHasherPool.Put(hh)
-	ph := NewProofHasher(sched, hh, nil)
+	hh := alg.Pool().Get()
+	defer alg.Pool().Put(hh)
+	ph := NewProofHasher(sched, hh)
 	proofHasherStream(ph)
 	tree, err := ph.ProofTree()
 	if err != nil {
@@ -125,9 +125,19 @@ func runProofHasher(t *testing.T, sched *ProofSchedule) *Node {
 
 // The pruned tree must reproduce the full wrapper tree's root and proofs for
 // every retained path, across all capture states: scheduled scopes, muted
-// subtrees, retained subtrees, and Put-style subtree children.
+// subtrees, retained subtrees, and Put-style subtree children. It is a tree
+// of the hasher's Algorithm, under every Algorithm.
 func TestProofHasherStreamParity(t *testing.T) {
-	ref := NewWrapper()
+	for name, alg := range testAlgorithms(t) {
+		t.Run(name, func(t *testing.T) {
+			testProofHasherStreamParity(t, alg)
+		})
+	}
+}
+
+func testProofHasherStreamParity(t *testing.T, alg *hasher.Algorithm) {
+	t.Helper()
+	ref := NewWrapper(WithAlgorithm(alg))
 	proofHasherStream(ref)
 	refTree := ref.Node()
 	refRoot := refTree.Hash()
@@ -137,7 +147,10 @@ func TestProofHasherStreamParity(t *testing.T) {
 
 	// Retain everything: the pruned tree must serve every proof of the full
 	// tree.
-	full := runProofHasher(t, retainAllSchedule)
+	full := runProofHasher(t, alg, retainAllSchedule)
+	if full.Algorithm() != alg {
+		t.Fatal("the pruned tree is not a tree of the hasher's Algorithm")
+	}
 	if !bytes.Equal(full.Hash(), refRoot) {
 		t.Fatalf("retainAll root = %x, want %x", full.Hash(), refRoot)
 	}
@@ -169,7 +182,7 @@ func TestProofHasherStreamParity(t *testing.T) {
 		12: {retainAll: true},
 		13: {retainAll: true},
 	}}
-	pruned := runProofHasher(t, sched)
+	pruned := runProofHasher(t, alg, sched)
 	if !bytes.Equal(pruned.Hash(), refRoot) {
 		t.Fatalf("pruned root = %x, want %x", pruned.Hash(), refRoot)
 	}
@@ -192,6 +205,36 @@ func TestProofHasherStreamParity(t *testing.T) {
 			t.Fatalf("pruned Prove(%d): %v", gindex, err)
 		}
 		assertSameProof(t, gindex, want, got)
+
+		// The proof verifies under the Algorithm of the tree and under no
+		// other hash.
+		if ok, verifyErr := VerifyProof(refRoot, got, WithAlgorithm(alg)); verifyErr != nil || !ok {
+			t.Fatalf("VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+		}
+		if gindex > 1 {
+			other := hasher.SHA256
+			if alg.Compatible(other) {
+				other = customAlgorithm(t, 0x02, nil)
+			}
+			if ok, _ := VerifyProof(refRoot, got, WithAlgorithm(other)); ok {
+				t.Fatalf("proof %d verifies under another hash", gindex)
+			}
+		}
+	}
+}
+
+// An Algorithm whose hash could not be identified has no zero subtree roots:
+// the capture stays out of the walk and the root is refused with what the
+// function reported.
+func TestProofHasherUnidentifiedAlgorithm(t *testing.T) {
+	hh := hasher.NewHasherWithHashFn(func(_, _ []byte) error { return errBackendRefused }) //nolint:staticcheck // the hook that derives an Algorithm of no known hash
+	ph := NewProofHasher(retainAllSchedule, hh)
+	proofHasherStream(ph)
+	if !errors.Is(ph.HashErr(), errBackendRefused) {
+		t.Fatalf("HashErr = %v, want the refusal", ph.HashErr())
+	}
+	if _, err := ph.ProofTree(); !errors.Is(err, errBackendRefused) {
+		t.Fatalf("ProofTree error = %v, want the refusal", err)
 	}
 }
 
@@ -200,8 +243,8 @@ func collectStreamGindices(node *Node, gindex int, out *[]int) {
 		return
 	}
 	*out = append(*out, gindex)
-	collectStreamGindices(node.left, gindex*2, out)
-	collectStreamGindices(node.right, gindex*2+1, out)
+	collectStreamGindices(node.Left(), gindex*2, out)
+	collectStreamGindices(node.Right(), gindex*2+1, out)
 }
 
 func assertSameProof(t *testing.T, gindex int, want, got *Proof) {
@@ -226,14 +269,14 @@ func TestProofHasherProofTreeErrors(t *testing.T) {
 	defer hasher.FastHasherPool.Put(hh)
 
 	// No content at all: HashRoot fails.
-	ph := NewProofHasher(&ProofSchedule{}, hh, nil)
+	ph := NewProofHasher(&ProofSchedule{}, hh)
 	if _, err := ph.ProofTree(); err == nil {
 		t.Fatal("expected error for empty stream")
 	}
 
 	// A bare chunk without any scope: served as a leaf.
 	hh.Reset()
-	ph = NewProofHasher(&ProofSchedule{}, hh, nil)
+	ph = NewProofHasher(&ProofSchedule{}, hh)
 	ph.PutUint64(7)
 	tree, err := ph.ProofTree()
 	if err != nil {
@@ -245,7 +288,7 @@ func TestProofHasherProofTreeErrors(t *testing.T) {
 
 	// A corrupted captured node diverges from the hasher root.
 	hh.Reset()
-	ph = NewProofHasher(&ProofSchedule{}, hh, nil)
+	ph = NewProofHasher(&ProofSchedule{}, hh)
 	idx := ph.StartTree(sszutils.TreeTypeNone)
 	ph.PutUint64(7)
 	ph.PutUint64(8)
@@ -256,28 +299,52 @@ func TestProofHasherProofTreeErrors(t *testing.T) {
 	}
 }
 
-// rangeRoot pads odd tails and missing levels with zero hashes and falls
-// back to pairwise hashing when the batched backend fails.
+// rangeRoot pads odd tails and missing levels with the zero subtree roots of
+// the capture's Algorithm, and records a refusal of its hash function.
 func TestProofHasherRangeRoot(t *testing.T) {
-	ph := &ProofHasher{}
 	shadow := bytes.Repeat([]byte{1}, 3*32)
 
-	// count 1 with extra levels: zero-hash chain.
-	root := ph.rangeRoot(shadow, 2, 3, 3)
-	want := hashPair(hashPair(hashPair(shadow[64:96], hasher.GetZeroHash(0)), hasher.GetZeroHash(1)), hasher.GetZeroHash(2))
-	if !bytes.Equal(root[:], want) {
-		t.Fatalf("rangeRoot = %x, want %x", root, want)
+	for name, alg := range testAlgorithms(t) {
+		t.Run(name, func(t *testing.T) {
+			ph := NewProofHasher(&ProofSchedule{}, hasher.NewHasherWithAlgorithm(alg))
+			pair := func(left, right []byte) []byte {
+				var dst [32]byte
+				if err := alg.HashPair(&dst, (*[64]byte)(append(bytes.Clone(left), right...))); err != nil {
+					t.Fatalf("HashPair: %v", err)
+				}
+				return dst[:]
+			}
+
+			// count 1 with extra levels: zero-hash chain.
+			root := ph.rangeRoot(shadow, 2, 3, 3)
+			want := pair(pair(pair(shadow[64:96], alg.ZeroHash(0)), alg.ZeroHash(1)), alg.ZeroHash(2))
+			if !bytes.Equal(root[:], want) {
+				t.Fatalf("rangeRoot = %x, want %x", root, want)
+			}
+
+			// An odd tail is padded before the batched reduction.
+			root = ph.rangeRoot(shadow, 0, 2, 3)
+			want = pair(pair(shadow[:32], shadow[32:64]), pair(shadow[64:96], alg.ZeroHash(0)))
+			if !bytes.Equal(root[:], want) {
+				t.Fatalf("rangeRoot = %x, want %x", root, want)
+			}
+
+			// A range beyond the chunks is a zero subtree.
+			if root = ph.rangeRoot(shadow, 4, 2, 3); !bytes.Equal(root[:], alg.ZeroHash(2)) {
+				t.Fatalf("rangeRoot = %x, want the zero subtree root %x", root, alg.ZeroHash(2))
+			}
+			if ph.captureErr != nil {
+				t.Fatalf("captureErr = %v", ph.captureErr)
+			}
+		})
 	}
 
-	// The pairwise fallback must produce the same root as the backend.
-	viaBackend := ph.rangeRoot(shadow, 0, 2, 3)
-	broken := &ProofHasher{}
-	origFn := hasher.FastHasherPool.HashFn
-	hasher.FastHasherPool.HashFn = func(_, _ []byte) error { return errors.New("backend failure") }
-	viaFallback := broken.rangeRoot(shadow, 0, 2, 3)
-	hasher.FastHasherPool.HashFn = origFn
-	if viaBackend != viaFallback {
-		t.Fatalf("fallback root %x != backend root %x", viaFallback, viaBackend)
+	// A refusal of the batched reduction is recorded.
+	ph := NewProofHasher(&ProofSchedule{}, hasher.NewHasher())
+	ph.h.fn = func(_, _ []byte) error { return errBackendRefused }
+	ph.rangeRoot(shadow, 0, 2, 3)
+	if !errors.Is(ph.captureErr, errBackendRefused) {
+		t.Fatalf("captureErr = %v, want the refusal", ph.captureErr)
 	}
 }
 
@@ -316,7 +383,7 @@ func TestProofHasherProgressiveMismatch(t *testing.T) {
 			defer hasher.FastHasherPool.Put(hh)
 			// The root scope is scheduled with a retained child, but the
 			// stream closes it progressively.
-			ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {children: map[uint64]*ProofSchedule{0: {}}}}}, hh, nil)
+			ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {children: map[uint64]*ProofSchedule{0: {}}}}}, hh)
 			stream(ph)
 			tree, err := ph.ProofTree()
 			if err != nil {
@@ -342,7 +409,7 @@ func TestProofHasherProgressiveMismatch(t *testing.T) {
 func TestProofHasherPutRootVectorError(t *testing.T) {
 	hh := hasher.FastHasherPool.Get()
 	defer hasher.FastHasherPool.Put(hh)
-	ph := NewProofHasher(&ProofSchedule{}, hh, nil)
+	ph := NewProofHasher(&ProofSchedule{}, hh)
 	if err := ph.PutRootVector([][]byte{{1, 2}}); err == nil {
 		t.Fatal("expected error for malformed root")
 	}
@@ -354,7 +421,7 @@ func TestProofHasherPutRootVectorError(t *testing.T) {
 func TestProofHasherProofTreeBypassedStream(t *testing.T) {
 	hh := hasher.FastHasherPool.Get()
 	defer hasher.FastHasherPool.Put(hh)
-	ph := NewProofHasher(&ProofSchedule{}, hh, nil)
+	ph := NewProofHasher(&ProofSchedule{}, hh)
 	ph.Hasher.PutUint64(7)
 	tree, err := ph.ProofTree()
 	if err != nil {
@@ -362,15 +429,6 @@ func TestProofHasherProofTreeBypassedStream(t *testing.T) {
 	}
 	if !tree.IsLeaf() {
 		t.Fatal("expected leaf tree for bypassed stream")
-	}
-}
-
-// rangeRoot serves fully padded ranges from the zero-hash table.
-func TestProofHasherRangeRootPadding(t *testing.T) {
-	ph := &ProofHasher{}
-	root := ph.rangeRoot(nil, 4, 2, 2)
-	if !bytes.Equal(root[:], hasher.GetZeroHash(2)) {
-		t.Fatalf("padded rangeRoot = %x, want zero hash", root)
 	}
 }
 
@@ -394,7 +452,7 @@ func TestProofHasherAlignRegion(t *testing.T) {
 func TestProofHasherBaseMerkleize(t *testing.T) {
 	hh := hasher.FastHasherPool.Get()
 	defer hasher.FastHasherPool.Put(hh)
-	ph := NewProofHasher(&ProofSchedule{}, hh, nil)
+	ph := NewProofHasher(&ProofSchedule{}, hh)
 	ph.PutUint64(1)
 	ph.PutUint64(2)
 	ph.Merkleize(0)
@@ -464,7 +522,7 @@ func TestProofHasherPackedScope(t *testing.T) {
 	defer hasher.FastHasherPool.Put(hh)
 	// Root child 0 (the list) -> chunks side -> chunk slot 1.
 	sched := &ProofSchedule{children: map[uint64]*ProofSchedule{0: {children: map[uint64]*ProofSchedule{0: {children: map[uint64]*ProofSchedule{1: {}}}}}}}
-	ph := NewProofHasher(sched, hh, nil)
+	ph := NewProofHasher(sched, hh)
 	stream(ph)
 	tree, err := ph.ProofTree()
 	if err != nil {
@@ -518,7 +576,7 @@ func TestProofHasherShapeMismatch(t *testing.T) {
 
 			hh := hasher.FastHasherPool.Get()
 			defer hasher.FastHasherPool.Put(hh)
-			ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {}}}, hh, nil)
+			ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {}}}, hh)
 			stream(ph)
 			if !errors.Is(ph.HashErr(), sszutils.ErrScopeShapeMismatch) {
 				t.Fatalf("HashErr = %v, want shape mismatch", ph.HashErr())
@@ -601,7 +659,7 @@ func TestProofHasherLegacyReduceAgain(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			hh := hasher.FastHasherPool.Get()
 			defer hasher.FastHasherPool.Put(hh)
-			ph := NewProofHasher(tt.sched, hh, nil)
+			ph := NewProofHasher(tt.sched, hh)
 			stream(ph)
 			tree, err := ph.ProofTree()
 			if err != nil {
@@ -650,7 +708,7 @@ func TestProofHasherCaptureEdges(t *testing.T) {
 		hh := hasher.FastHasherPool.Get()
 		defer hasher.FastHasherPool.Put(hh)
 		// The child is muted, so the hasher sees its declared shape itself.
-		ph := NewProofHasher(&ProofSchedule{}, hh, nil)
+		ph := NewProofHasher(&ProofSchedule{}, hh)
 		root := ph.StartTree(sszutils.TreeTypeNone)
 		child := ph.StartTree(sszutils.TreeTypeBinary)
 		ph.PutUint64(1)
@@ -670,9 +728,10 @@ func TestProofHasherCaptureEdges(t *testing.T) {
 		hh := hasher.FastHasherPool.Get()
 		defer hasher.FastHasherPool.Put(hh)
 		// The progressive child is retained and finalized through the
-		// refusing function; the root's pruned branch falls back to the
-		// built-in compression, and the root is refused with the error.
-		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {retainAll: true}}}, hh, failing)
+		// refusing function, as is the root's pruned branch; the root is
+		// refused with the error.
+		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {retainAll: true}}}, hh)
+		ph.h.fn = failing
 		root := ph.StartTree(sszutils.TreeTypeNone)
 		prog := ph.StartTree(sszutils.TreeTypeProgressive)
 		ph.PutUint64(1)
@@ -704,7 +763,7 @@ func TestProofHasherCaptureEdges(t *testing.T) {
 		refTree := proofHasherRefTree(t, stream)
 		hh := hasher.FastHasherPool.Get()
 		defer hasher.FastHasherPool.Put(hh)
-		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {children: map[uint64]*ProofSchedule{0: {}}}}}, hh, nil)
+		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {children: map[uint64]*ProofSchedule{0: {}}}}}, hh)
 		stream(ph)
 		tree, err := ph.ProofTree()
 		if err != nil {
@@ -729,7 +788,7 @@ func TestProofHasherCaptureEdges(t *testing.T) {
 		refTree := proofHasherRefTree(t, stream)
 		hh := hasher.FastHasherPool.Get()
 		defer hasher.FastHasherPool.Put(hh)
-		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{1: {}}}, hh, nil)
+		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{1: {}}}, hh)
 		stream(ph)
 		tree, err := ph.ProofTree()
 		if err != nil {
@@ -770,7 +829,7 @@ func TestProofHasherCaptureEdges(t *testing.T) {
 		refTree := proofHasherRefTree(t, stream)
 		hh := hasher.FastHasherPool.Get()
 		defer hasher.FastHasherPool.Put(hh)
-		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {retainAll: true}}}, hh, nil)
+		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{0: {retainAll: true}}}, hh)
 		stream(ph)
 		tree, err := ph.ProofTree()
 		if err != nil {
@@ -803,7 +862,7 @@ func TestProofHasherCaptureEdges(t *testing.T) {
 		ph := NewProofHasher(&ProofSchedule{children: map[uint64]*ProofSchedule{
 			0: {children: map[uint64]*ProofSchedule{1: {}}},
 			1: {children: map[uint64]*ProofSchedule{0: {}}},
-		}}, hh, nil)
+		}}, hh)
 		stream(ph)
 		tree, err := ph.ProofTree()
 		if err != nil {

@@ -6,10 +6,12 @@ package treeproof_test
 
 import (
 	"bytes"
+	"crypto/sha512"
 	"errors"
 	"testing"
 
 	dynssz "github.com/pk910/dynamic-ssz"
+	"github.com/pk910/dynamic-ssz/hasher"
 	"github.com/pk910/dynamic-ssz/sszutils"
 	"github.com/pk910/dynamic-ssz/treeproof"
 )
@@ -76,10 +78,80 @@ func proofTestValue() *proofTestContainer {
 	return v
 }
 
+// proofTestSecondHash is a hash of its own for the tests: SHA-512/256.
+var proofTestSecondHash = func() *hasher.Algorithm {
+	alg, err := hasher.AlgorithmFor(func(dst, input []byte) error {
+		for i := 0; i+64 <= len(input); i += 64 {
+			sum := sha512.Sum512_256(input[i : i+64])
+			copy(dst[i/2:], sum[:])
+		}
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	return alg
+}()
+
+// assertSecondHashProofs proves the value under a second hash as well: a
+// sample of its generalized indices one by one, where everything beside the
+// path is reduced off the tree, and in one batch, against the tree GetTree
+// builds under that hash.
+func assertSecondHashProofs(t *testing.T, ds *dynssz.DynSsz, source any) {
+	t.Helper()
+
+	second := dynssz.WithHashAlgorithm(proofTestSecondHash)
+	tree, err := ds.GetTree(source, second)
+	if err != nil {
+		t.Fatalf("GetTree under the second hash: %v", err)
+	}
+	root := tree.Hash()
+
+	var all []int
+	collectGindices(tree, 1, &all)
+	sample := func(limit int) []int {
+		step := len(all)/limit + 1
+		gindices := make([]int, 0, limit)
+		for i := 0; i < len(all); i += step {
+			gindices = append(gindices, all[i])
+		}
+		return gindices
+	}
+	check := func(gindex int, got *treeproof.Proof) {
+		t.Helper()
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("second hash: tree.Prove(%d): %v", gindex, proveErr)
+		}
+		assertProofEqual(t, gindex, want, got)
+		if ok, verifyErr := treeproof.VerifyProof(root, got, treeproof.WithAlgorithm(proofTestSecondHash)); verifyErr != nil || !ok {
+			t.Fatalf("second hash: VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+		}
+	}
+
+	for _, gindex := range sample(48) {
+		got, proofErr := ds.GetProofs(source, []int{gindex}, second)
+		if proofErr != nil {
+			t.Fatalf("second hash: GetProofs(%d): %v", gindex, proofErr)
+		}
+		check(gindex, got[0])
+	}
+	batch := sample(2000)
+	proofs, err := ds.GetProofs(source, batch, second)
+	if err != nil {
+		t.Fatalf("second hash: batched GetProofs: %v", err)
+	}
+	for i, gindex := range batch {
+		check(gindex, proofs[i])
+	}
+}
+
 // proofTestSetup builds the reference full proof tree and a proof generator
-// for a source value.
+// for a source value. The value is proven under a second hash on the way.
 func proofTestSetup(t *testing.T, ds *dynssz.DynSsz, source any) (*treeproof.Node, []byte, func(gindices []int) ([]*treeproof.Proof, error)) {
 	t.Helper()
+
+	assertSecondHashProofs(t, ds, source)
 
 	tree, err := ds.GetTree(source)
 	if err != nil {
