@@ -914,9 +914,13 @@ func (ctx *hashTreeRootContext) hashVector(desc *ssztypes.TypeDescriptor, varNam
 		ctx.appendCode(indent, "\tif %s < %s {\n", indexVar, lenVar)
 		ctx.appendCode(indent, "\t\t%s = %s[%s]\n", valVar, getValueVar(false, ctx.getPtrPrefix(desc.ElemDesc, "&")), indexVar)
 		ctx.appendCode(indent, "\t} else if %s == %s {\n", indexVar, lenVar)
-		if isPtrType {
+		switch {
+		case desc.ElemDesc.SszType == ssztypes.SszOptionalType || desc.ElemDesc.SszType == ssztypes.SszOptionalListType:
+			// An optional pads as its zero value, the nil pointer: absent.
+			ctx.appendCode(indent, "\t\t%s = nil\n", valVar)
+		case isPtrType:
 			ctx.appendCode(indent, "\t\t%s = new(%s)\n", valVar, ctx.typePrinter.InnerTypeString(desc.ElemDesc))
-		} else {
+		default:
 			ctx.appendCode(indent, "\t\t%s = %sEmpty\n", valVar, valVar)
 		}
 		ctx.appendCode(indent, "\t}\n")

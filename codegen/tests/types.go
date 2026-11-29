@@ -870,6 +870,15 @@ var OptionalListSliceVector_Payload3 = OptionalListSliceVector{
 	VecU16: &optSliceVecU16,
 }
 
+// OptionalVectorPadding holds slice-backed vectors of optional and
+// optional-list elements. A slice shorter than the vector pads with the
+// element's zero value, the nil pointer, so the elements it does not hold are
+// absent.
+type OptionalVectorPadding struct {
+	Opt     []*uint32 `ssz-size:"3" ssz-type:"vector,optional"`
+	OptList []*uint32 `ssz-size:"3" ssz-type:"vector,optional-list"`
+}
+
 // UnionExprVariantSize is a regression type for the generated union size code.
 // The union variant is a vector whose length comes from a dynssz-size
 // expression, so its size is computed purely from that expression and never

@@ -4325,6 +4325,134 @@ func TestVectorSliceShorterThanItsLength(t *testing.T) {
 	}
 }
 
+// A slice-backed vector of optional or optional-list elements shorter than its
+// length pads with absent optionals: the value encodes and hashes like the one
+// that spells the nil elements out, on both engines, and its root survives an
+// encode and decode.
+func TestOptionalVectorSliceShorterThanItsLength(t *testing.T) {
+	reflDs := dynssz.NewDynSsz(nil, dynssz.WithExtendedTypes(), dynssz.WithNoFastSsz(), dynssz.WithNoDelegation())
+	codeDs := dynssz.NewDynSsz(nil, dynssz.WithExtendedTypes())
+
+	one, zero := uint32(1), uint32(0)
+	cases := []struct {
+		name    string
+		value   *OptionalVectorPadding
+		full    *OptionalVectorPadding
+		present *OptionalVectorPadding
+	}{
+		{
+			name:  "empty",
+			value: &OptionalVectorPadding{},
+			full: &OptionalVectorPadding{
+				Opt:     []*uint32{nil, nil, nil},
+				OptList: []*uint32{nil, nil, nil},
+			},
+			present: &OptionalVectorPadding{
+				Opt:     []*uint32{&zero, &zero, &zero},
+				OptList: []*uint32{&zero, &zero, &zero},
+			},
+		},
+		{
+			name:  "partial",
+			value: &OptionalVectorPadding{Opt: []*uint32{&one}, OptList: []*uint32{&one}},
+			full: &OptionalVectorPadding{
+				Opt:     []*uint32{&one, nil, nil},
+				OptList: []*uint32{&one, nil, nil},
+			},
+			present: &OptionalVectorPadding{
+				Opt:     []*uint32{&one, &zero, &zero},
+				OptList: []*uint32{&one, &zero, &zero},
+			},
+		},
+		{
+			name:  "nil root",
+			value: nil,
+			full: &OptionalVectorPadding{
+				Opt:     []*uint32{nil, nil, nil},
+				OptList: []*uint32{nil, nil, nil},
+			},
+			present: &OptionalVectorPadding{
+				Opt:     []*uint32{&zero, &zero, &zero},
+				OptList: []*uint32{&zero, &zero, &zero},
+			},
+		},
+	}
+
+	engines := []struct {
+		name string
+		ds   *dynssz.DynSsz
+	}{
+		{"reflection", reflDs},
+		{"generated", codeDs},
+	}
+
+	for _, tc := range cases {
+		for _, engine := range engines {
+			t.Run(tc.name+"/"+engine.name, func(t *testing.T) {
+				ds := engine.ds
+
+				want, err := ds.MarshalSSZ(tc.full)
+				if err != nil {
+					t.Fatalf("MarshalSSZ of the spelled-out value: %v", err)
+				}
+				wantRoot, err := ds.HashTreeRoot(tc.full)
+				if err != nil {
+					t.Fatalf("HashTreeRoot of the spelled-out value: %v", err)
+				}
+				presentRoot, err := ds.HashTreeRoot(tc.present)
+				if err != nil {
+					t.Fatalf("HashTreeRoot of present zeros: %v", err)
+				}
+				if wantRoot == presentRoot {
+					t.Fatalf("absent and present zero elements share the root %x", wantRoot)
+				}
+
+				encoded, err := ds.MarshalSSZ(tc.value)
+				if err != nil {
+					t.Fatalf("MarshalSSZ: %v", err)
+				}
+				if !bytes.Equal(encoded, want) {
+					t.Errorf("encoded %x, want the absent padding %x", encoded, want)
+				}
+				size, err := ds.SizeSSZ(tc.value)
+				if err != nil {
+					t.Fatalf("SizeSSZ: %v", err)
+				}
+				if size != len(want) {
+					t.Errorf("SizeSSZ = %d, want %d", size, len(want))
+				}
+				var stream bytes.Buffer
+				if err = ds.MarshalSSZWriter(tc.value, &stream); err != nil {
+					t.Fatalf("MarshalSSZWriter: %v", err)
+				}
+				if !bytes.Equal(stream.Bytes(), want) {
+					t.Errorf("stream encoded %x, want %x", stream.Bytes(), want)
+				}
+
+				root, err := ds.HashTreeRoot(tc.value)
+				if err != nil {
+					t.Fatalf("HashTreeRoot: %v", err)
+				}
+				if root != wantRoot {
+					t.Errorf("root %x, want the absent padding root %x", root, wantRoot)
+				}
+
+				decoded := new(OptionalVectorPadding)
+				if err = ds.UnmarshalSSZ(decoded, encoded); err != nil {
+					t.Fatalf("UnmarshalSSZ: %v", err)
+				}
+				decodedRoot, err := ds.HashTreeRoot(decoded)
+				if err != nil {
+					t.Fatalf("HashTreeRoot of the decoded value: %v", err)
+				}
+				if decodedRoot != root {
+					t.Errorf("decoded value root %x, want %x", decodedRoot, root)
+				}
+			})
+		}
+	}
+}
+
 // TestCodegenDynSizeVectorNoStatic is a regression test for a codegen parser
 // bug: a slice sized purely by a dynssz-size expression (no static ssz-size
 // fallback) was classified as a variable List instead of a Vector. The

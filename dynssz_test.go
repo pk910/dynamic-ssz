@@ -4759,23 +4759,38 @@ func TestNoDelegationBypassesTopLevelViewMethods(t *testing.T) {
 }
 
 // A vector whose Go slice is shorter than its declared length is zero-padded;
-// for pointer (optional) elements the padding must be sized as a present zero
-// element on every pass so SizeSSZ, the buffer marshalers, and the stream
-// writer agree on the byte layout.
+// the zero value of an optional or optional-list element is the nil pointer, so
+// the padding is absent optionals on every pass: SizeSSZ, the buffer
+// marshalers, the stream writer and the hasher agree with the value that spells
+// the nil elements out.
 func TestOptionalVectorPaddingSizeAgreement(t *testing.T) {
 	type T struct {
 		V    []*uint64 `ssz-size:"4" ssz-type:"vector,optional"`
+		L    []*uint64 `ssz-size:"4" ssz-type:"vector,optional-list"`
 		Tail []byte    `ssz-max:"64"`
 	}
 	ds := NewDynSsz(nil, WithExtendedTypes())
 
-	val := uint64(7)
+	val, zero := uint64(7), uint64(0)
+	absent := []*uint64{nil, nil, nil, nil}
 	cases := []struct {
-		name string
-		v    *T
+		name    string
+		v       *T
+		full    *T
+		present *T
 	}{
-		{"empty", &T{Tail: []byte{0xAA}}},
-		{"partial", &T{V: []*uint64{&val}, Tail: []byte{0xAA, 0xBB}}},
+		{
+			"empty",
+			&T{Tail: []byte{0xAA}},
+			&T{V: absent, L: absent, Tail: []byte{0xAA}},
+			&T{V: []*uint64{&zero, &zero, &zero, &zero}, L: []*uint64{&zero, &zero, &zero, &zero}, Tail: []byte{0xAA}},
+		},
+		{
+			"partial",
+			&T{V: []*uint64{&val}, L: []*uint64{&val}, Tail: []byte{0xAA, 0xBB}},
+			&T{V: []*uint64{&val, nil, nil, nil}, L: []*uint64{&val, nil, nil, nil}, Tail: []byte{0xAA, 0xBB}},
+			&T{V: []*uint64{&val, &zero, &zero, &zero}, L: []*uint64{&val, &zero, &zero, &zero}, Tail: []byte{0xAA, 0xBB}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4800,19 +4815,79 @@ func TestOptionalVectorPaddingSizeAgreement(t *testing.T) {
 			}
 
 			var w bytes.Buffer
-			if err := ds.MarshalSSZWriter(tc.v, &w); err != nil {
+			if err = ds.MarshalSSZWriter(tc.v, &w); err != nil {
 				t.Fatalf("MarshalSSZWriter: %v", err)
 			}
 			if !bytes.Equal(w.Bytes(), enc) {
 				t.Errorf("MarshalSSZWriter diverges from MarshalSSZ:\n  wr:  %x\n  ssz: %x", w.Bytes(), enc)
 			}
 
+			full, err := ds.MarshalSSZ(tc.full)
+			if err != nil {
+				t.Fatalf("MarshalSSZ of the spelled-out value: %v", err)
+			}
+			if !bytes.Equal(enc, full) {
+				t.Errorf("short slice encoded %x, want the absent padding %x", enc, full)
+			}
+
+			root, err := ds.HashTreeRoot(tc.v)
+			if err != nil {
+				t.Fatalf("HashTreeRoot: %v", err)
+			}
+			fullRoot, err := ds.HashTreeRoot(tc.full)
+			if err != nil {
+				t.Fatalf("HashTreeRoot of the spelled-out value: %v", err)
+			}
+			if root != fullRoot {
+				t.Errorf("short slice root %x, want the absent padding root %x", root, fullRoot)
+			}
+			presentRoot, err := ds.HashTreeRoot(tc.present)
+			if err != nil {
+				t.Fatalf("HashTreeRoot of present zeros: %v", err)
+			}
+			if root == presentRoot {
+				t.Errorf("short slice root %x equals the root of present zero elements", root)
+			}
+
 			var dst T
-			if err := ds.UnmarshalSSZ(&dst, enc); err != nil {
-				t.Errorf("roundtrip decode: %v", err)
+			if err = ds.UnmarshalSSZ(&dst, enc); err != nil {
+				t.Fatalf("roundtrip decode: %v", err)
+			}
+			dstRoot, err := ds.HashTreeRoot(&dst)
+			if err != nil {
+				t.Fatalf("HashTreeRoot of the decoded value: %v", err)
+			}
+			if dstRoot != root {
+				t.Errorf("decoded value root %x, want %x", dstRoot, root)
 			}
 		})
 	}
+
+	// A typed nil root is the zero value: every vector element is absent.
+	t.Run("nil root", func(t *testing.T) {
+		enc, err := ds.MarshalSSZ((*T)(nil))
+		if err != nil {
+			t.Fatalf("MarshalSSZ: %v", err)
+		}
+		full, err := ds.MarshalSSZ(&T{V: absent, L: absent})
+		if err != nil {
+			t.Fatalf("MarshalSSZ of the spelled-out value: %v", err)
+		}
+		if !bytes.Equal(enc, full) {
+			t.Errorf("nil root encoded %x, want %x", enc, full)
+		}
+		root, err := ds.HashTreeRoot((*T)(nil))
+		if err != nil {
+			t.Fatalf("HashTreeRoot: %v", err)
+		}
+		fullRoot, err := ds.HashTreeRoot(&T{V: absent, L: absent})
+		if err != nil {
+			t.Fatalf("HashTreeRoot of the spelled-out value: %v", err)
+		}
+		if root != fullRoot {
+			t.Errorf("nil root hashed to %x, want %x", root, fullRoot)
+		}
+	})
 }
 
 // Descriptor byte sizes are uint32; products and sums that wrap must be
