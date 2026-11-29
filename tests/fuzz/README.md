@@ -11,7 +11,9 @@ Valid values also run an oracle battery by default:
   for the SHA-256 root and the root under a second hash;
 - native SHA-256 and accelerated hashing must agree;
 - `SizeSSZ` must equal the marshaled length;
-- `HashTreeRootWith` and repeated root calculations must agree.
+- `HashTreeRootWith` and repeated root calculations must agree;
+- `GetProofs` must give the proofs of the tree `GetTree` builds, with the
+  reflection walk and with the generated one, under SHA-256 or the second hash.
 
 The status line prints reference coverage as `ref: checked/eligible`. Skipped
 schemas are visible rather than being counted as successful oracle checks. The

@@ -11149,3 +11149,949 @@ func TestHashAnnotation(t *testing.T) {
 		t.Errorf("an unknown hash under a call that names its algorithm: %v", err)
 	}
 }
+
+type proofsEntryInner struct {
+	A uint64
+	B [32]byte `ssz-size:"32"`
+}
+
+type proofsEntryContainer struct {
+	Items []*proofsEntryInner `ssz-max:"8"`
+	Count uint64
+}
+
+// GetProofs must return verifiable proofs matching the tree-based path; the
+// reflection engine itself is tested in the reflection package.
+func TestGetProofs(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source := &proofsEntryContainer{
+		Items: []*proofsEntryInner{{A: 1, B: [32]byte{1}}, {A: 2, B: [32]byte{2}}},
+		Count: 2,
+	}
+
+	tree, err := ds.GetTree(source)
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	root := tree.Hash()
+
+	// Items element 0: field 0 of 2 slots -> chunks side -> slot 0 of 8.
+	gindices := []int{1, 2*2*8 + 0, 3}
+	proofs, err := ds.GetProofs(source, gindices)
+	if err != nil {
+		t.Fatalf("GetProofs: %v", err)
+	}
+	if len(proofs) != len(gindices) {
+		t.Fatalf("got %d proofs, want %d", len(proofs), len(gindices))
+	}
+	for i, gindex := range gindices {
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+		}
+		if proofs[i].Index != gindex || !bytes.Equal(proofs[i].Leaf, want.Leaf) {
+			t.Fatalf("gindex %d: proof mismatch", gindex)
+		}
+		if ok, verifyErr := treeproof.VerifyProof(root, proofs[i]); verifyErr != nil || !ok {
+			t.Fatalf("VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+		}
+	}
+}
+
+func TestGetProofsInvalidInput(t *testing.T) {
+	ds := NewDynSsz(nil)
+
+	if _, err := ds.GetProofs(nil, []int{1}); err == nil {
+		t.Fatal("GetProofs(nil) unexpectedly succeeded")
+	}
+	if _, err := ds.GetProofs(&proofsEntryContainer{}, []int{0}); err == nil {
+		t.Fatal("GetProofs with gindex 0 unexpectedly succeeded")
+	}
+	if _, err := ds.GetProofs(make(chan int), []int{1}); err == nil {
+		t.Fatal("GetProofs with unsupported type unexpectedly succeeded")
+	}
+}
+
+// assertProofsMatchTree proves every generalized index of the tree GetTree
+// builds for the value, one by one, so that everything beside a path is
+// reduced off the tree, and all of them in one call. Each proof has to be the
+// one the tree gives; the proofs of the single calls are returned.
+func assertProofsMatchTree(t *testing.T, ds *DynSsz, value any, opts ...CallOption) []*treeproof.Proof {
+	t.Helper()
+
+	tree, err := ds.GetTree(value, opts...)
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	var gindices []int
+	var collect func(node *treeproof.Node, gindex int)
+	collect = func(node *treeproof.Node, gindex int) {
+		if node == nil {
+			return
+		}
+		gindices = append(gindices, gindex)
+		// Deeper nodes have no generalized index an int holds.
+		if gindex <= math.MaxInt/2 {
+			collect(node.Left(), gindex*2)
+			collect(node.Right(), gindex*2+1)
+		}
+	}
+	collect(tree, 1)
+
+	batch, err := ds.GetProofs(value, gindices, opts...)
+	if err != nil {
+		t.Fatalf("GetProofs: %v", err)
+	}
+	proofs := make([]*treeproof.Proof, 0, len(gindices))
+	for i, gindex := range gindices {
+		single, proofErr := ds.GetProofs(value, []int{gindex}, opts...)
+		if proofErr != nil {
+			t.Fatalf("GetProofs(%d): %v", gindex, proofErr)
+		}
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+		}
+		for _, got := range []*treeproof.Proof{single[0], batch[i]} {
+			if got.Index != gindex || !bytes.Equal(got.Leaf, want.Leaf) || len(got.Hashes) != len(want.Hashes) {
+				t.Fatalf("gindex %d: proof mismatch", gindex)
+			}
+			for j := range got.Hashes {
+				if !bytes.Equal(got.Hashes[j], want.Hashes[j]) {
+					t.Fatalf("gindex %d: hash %d = %x, want %x", gindex, j, got.Hashes[j], want.Hashes[j])
+				}
+			}
+		}
+		proofs = append(proofs, single[0])
+	}
+
+	return proofs
+}
+
+// GetProofs hashes with the algorithm HashTreeRoot picks for the same call:
+// the proofs are those of the tree GetTree builds for it, and verify under
+// that algorithm only.
+func TestGetProofsHashAlgorithm(t *testing.T) {
+	value := newHashAlgContainer()
+	declared := &hashDeclSecond{A: 5, B: []uint16{1, 2, 3}}
+	second := WithHashAlgorithm(secondHash)
+
+	tests := []struct {
+		name  string
+		ds    *DynSsz
+		value any
+		opts  []CallOption
+		alg   *hasher.Algorithm
+	}{
+		{"call option", NewDynSsz(nil), value, []CallOption{second}, secondHash},
+		{"instance default", NewDynSsz(nil, WithDefaultHashAlgorithm(secondHash)), value, nil, secondHash},
+		{"call overrides instance", NewDynSsz(nil, WithDefaultHashAlgorithm(secondHash)), value, []CallOption{WithHashAlgorithm(hasher.SHA256)}, hasher.SHA256},
+		{"no fast hash", NewDynSsz(nil, WithNoFastHash()), value, []CallOption{second}, secondHash},
+		{"sha256 without fast hash", NewDynSsz(nil, WithNoFastHash()), value, nil, hasher.SHA256Native},
+		{"reflection", NewDynSsz(nil, WithNoFastSsz(), WithNoDelegation()), value, []CallOption{second}, secondHash},
+		{"async", NewDynSsz(nil, WithAsyncHashing(0)), value, []CallOption{second}, secondHash},
+		{"declared by the type", NewDynSsz(nil), declared, nil, secondHash},
+		{"declared, call names sha256", NewDynSsz(nil), declared, []CallOption{WithHashAlgorithm(hasher.SHA256)}, hasher.SHA256},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tree, err := tt.ds.GetTree(tt.value, tt.opts...)
+			if err != nil {
+				t.Fatalf("GetTree: %v", err)
+			}
+			if !tree.Algorithm().Compatible(tt.alg) {
+				t.Fatal("the tree is of another hash than the call names")
+			}
+			root, err := tt.ds.HashTreeRoot(tt.value, tt.opts...)
+			if err != nil || !bytes.Equal(tree.Hash(), root[:]) {
+				t.Fatalf("HashTreeRoot = %x, %v; want the tree root %x", root, err, tree.Hash())
+			}
+
+			proofs := assertProofsMatchTree(t, tt.ds, tt.value, tt.opts...)
+			other := hasher.SHA256
+			if tt.alg.Compatible(other) {
+				other = secondHash
+			}
+			for _, got := range proofs {
+				if ok, verifyErr := treeproof.VerifyProof(root[:], got, treeproof.WithAlgorithm(tt.alg)); verifyErr != nil || !ok {
+					t.Fatalf("VerifyProof(%d) = %v, %v", got.Index, ok, verifyErr)
+				}
+				if got.Index > 1 {
+					if ok, _ := treeproof.VerifyProof(root[:], got, treeproof.WithAlgorithm(other)); ok {
+						t.Fatalf("proof %d verifies under another hash", got.Index)
+					}
+				}
+			}
+		})
+	}
+
+	// A declaration naming no registered algorithm fails the call.
+	if _, err := NewDynSsz(nil).GetProofs(&hashDeclInvalid{A: 1}, []int{1}); !errors.Is(err, sszutils.ErrInvalidTag) {
+		t.Fatalf("GetProofs of an unregistered declaration: %v, want ErrInvalidTag", err)
+	}
+
+	// A field with only an argument-less HashTreeRoot() is proven under
+	// SHA256 and refused under another hash, as HashTreeRoot refuses it.
+	type rootOnlyHolder struct {
+		N uint64
+		L legacyRootStruct
+	}
+	holder := &rootOnlyHolder{N: 1, L: legacyRootStruct{A: 2, B: 3}}
+	if _, err := NewDynSsz(nil).GetProofs(holder, []int{2, 3}); err != nil {
+		t.Fatalf("GetProofs under SHA256: %v", err)
+	}
+	if _, err := NewDynSsz(nil).GetProofs(holder, []int{2, 3}, second); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Fatalf("GetProofs under the second hash: %v, want ErrHashAlgorithmMismatch", err)
+	}
+}
+
+// proofsDelegated carries the complete dynamic method set and declares
+// whether it is static, as generated code does, so its descriptor holds no
+// fields. Its methods work on a plain twin of the same structure.
+type proofsDelegated struct {
+	A uint64
+	L []uint64 `ssz-max:"8"`
+	B [48]byte
+	E []proofsEntryInner `ssz-max:"4"`
+}
+
+type proofsDelegatedPlain struct {
+	A uint64
+	L []uint64 `ssz-max:"8"`
+	B [48]byte
+	E []proofsEntryInner `ssz-max:"4"`
+}
+
+var _ = sszutils.Annotate[proofsDelegated](`ssz-static:"false"`)
+
+func (c *proofsDelegated) plain() *proofsDelegatedPlain { return (*proofsDelegatedPlain)(c) }
+
+func (c *proofsDelegated) SizeSSZDyn(ds sszutils.DynamicSpecs) int {
+	n, err := reentryInstance(ds).SizeSSZ(c.plain())
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+func (c *proofsDelegated) MarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return reentryInstance(ds).MarshalSSZTo(c.plain(), buf)
+}
+
+func (c *proofsDelegated) UnmarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) error {
+	return reentryInstance(ds).UnmarshalSSZ(c.plain(), buf)
+}
+
+func (c *proofsDelegated) HashTreeRootWithDyn(ds sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	return reentryInstance(ds).HashTreeRootWith(c.plain(), hh)
+}
+
+// proofsOpaque hashes itself by its own methods and has a field no type
+// cache can describe.
+type proofsOpaque struct {
+	A, B uint64
+	C    chan int
+}
+
+var _ = sszutils.Annotate[proofsOpaque](`ssz-static:"true"`)
+
+func (c *proofsOpaque) SizeSSZDyn(_ sszutils.DynamicSpecs) int { return 16 }
+
+func (c *proofsOpaque) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(buf, c.A), c.B), nil
+}
+
+func (c *proofsOpaque) UnmarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) error {
+	if len(buf) != 16 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.A, c.B = binary.LittleEndian.Uint64(buf), binary.LittleEndian.Uint64(buf[8:])
+	return nil
+}
+
+func (c *proofsOpaque) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	idx := hh.StartTree(sszutils.TreeTypeNone)
+	hh.PutUint64(c.A)
+	hh.PutUint64(c.B)
+	hh.Merkleize(idx)
+	return nil
+}
+
+// A type that hashes itself by its own methods is described without its
+// fields. Its proofs follow the structure of the type all the same, at the
+// top of the value and below a described container; a type whose structure
+// cannot be described is kept whole.
+func TestGetProofsDelegatedTypes(t *testing.T) {
+	ds := NewDynSsz(nil)
+	second := WithHashAlgorithm(secondHash)
+
+	value := &proofsDelegated{A: 7, L: []uint64{1, 2, 3}, E: []proofsEntryInner{{A: 1, B: [32]byte{1}}, {A: 2}}}
+	value.B[40] = 9
+	desc, err := ds.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(value), nil, nil, nil)
+	if err != nil || desc.ContainerDesc != nil {
+		t.Fatalf("the delegated type is described with its fields (%v): the test proves nothing", err)
+	}
+	assertProofsMatchTree(t, ds, value)
+	assertProofsMatchTree(t, ds, value, second)
+
+	type holder struct {
+		N uint64
+		D proofsDelegated
+		P *proofsDelegated
+	}
+	assertProofsMatchTree(t, ds, &holder{N: 1, D: *value, P: value})
+	assertProofsMatchTree(t, NewDynSsz(nil, WithNoDelegation()), value)
+
+	opaque := &proofsOpaque{A: 3, B: 4}
+	if _, err = NewDynSsz(nil, WithNoDelegation()).GetTree(opaque); err == nil {
+		t.Fatal("the opaque type is described by its structure: the test proves nothing")
+	}
+	assertProofsMatchTree(t, ds, opaque)
+	assertProofsMatchTree(t, ds, opaque, second)
+
+	type opaqueHolder struct {
+		N uint64
+		O proofsOpaque
+	}
+	assertProofsMatchTree(t, ds, &opaqueHolder{N: 1, O: *opaque})
+
+	// A type nothing describes fails as it does everywhere.
+	if _, err = ds.GetProofs(&struct{ C chan int }{}, []int{1}); err == nil {
+		t.Fatal("GetProofs of an unsupported type succeeded")
+	}
+}
+
+// Custom elements of a basic size pack into chunks, and the proofs follow
+// the chunks.
+func TestGetProofsPackedCustomElements(t *testing.T) {
+	type customElements struct {
+		N uint64
+		L []packedBytesCustom `ssz-max:"8"`
+		V [4]packedBytesCustom
+		M uint64
+	}
+	value := &customElements{N: 1, M: 9, L: make([]packedBytesCustom, 5)}
+	for i := range value.L {
+		value.L[i].B[0] = byte(i + 1)
+	}
+	for i := range value.V {
+		value.V[i].B[3] = byte(i + 7)
+	}
+	assertProofsMatchTree(t, NewDynSsz(nil), value)
+	assertProofsMatchTree(t, NewDynSsz(nil), value, WithHashAlgorithm(secondHash))
+}
+
+// A list whose limit asks for a chunk tree of 63 and of 64 levels is proven
+// like any other.
+func TestGetProofsDeepLimits(t *testing.T) {
+	ds := NewDynSsz(nil)
+	items := []proofsEntryInner{{A: 1, B: [32]byte{1}}, {A: 2}, {A: 3}}
+
+	assertProofsMatchTree(t, ds, &struct {
+		A uint64
+		L []proofsEntryInner `ssz-max:"9223372036854775808"`
+	}{A: 1, L: items})
+	assertProofsMatchTree(t, ds, &struct {
+		A uint64
+		L []proofsEntryInner `ssz-max:"9223372036854775809"`
+	}{A: 1, L: items})
+	assertProofsMatchTree(t, ds, &struct {
+		A uint64
+		L []proofsEntryInner `ssz-max:"18446744073709551615"`
+	}{A: 1, L: items}, WithHashAlgorithm(secondHash))
+}
+
+type proofTestInner struct {
+	A uint64
+	B [32]byte `ssz-size:"32"`
+}
+
+type proofTestContainer struct {
+	F0  uint64
+	F1  [48]byte          `ssz-size:"48"`
+	F2  []*proofTestInner `ssz-max:"10"`
+	F3  []uint64          `ssz-max:"100"`
+	F4  []byte            `ssz-max:"70"`
+	F5  [][32]byte        `ssz-size:"4,32"`
+	F6  []uint64          `ssz-size:"6"`
+	F7  [5]byte           `ssz-size:"5"`
+	F8  bool
+	F9  []proofTestInner  `ssz-max:"3"`
+	F10 []uint16          `ssz-max:"20"`
+	F11 []uint32          `ssz-max:"20"`
+	F12 []bool            `ssz-max:"20"`
+	F13 string            `ssz-max:"64"`
+	F14 [2]proofTestInner `ssz-size:"2"`
+	F15 *proofTestInner
+	F16 [][]byte `ssz-type:"?,uint128" ssz-size:"?,16" ssz-max:"4"`
+	F17 [][]byte `ssz-type:"?,uint256" ssz-size:"?,32" ssz-max:"4"`
+}
+
+func proofTestValue() *proofTestContainer {
+	v := &proofTestContainer{
+		F0:  0x1122334455667788,
+		F3:  []uint64{9, 8, 7, 6, 5, 4, 3, 2, 1},
+		F4:  bytes.Repeat([]byte{0xaa, 0xbb}, 33),
+		F6:  []uint64{60, 61, 62, 63, 64, 65},
+		F7:  [5]byte{1, 2, 3, 4, 5},
+		F8:  true,
+		F10: []uint16{10, 11, 12},
+		F11: []uint32{20, 21},
+		F12: []bool{true, false, true},
+		F13: "a string that spans multiple chunks of merkleized data",
+	}
+	for i := range v.F1 {
+		v.F1[i] = byte(i + 1)
+	}
+	for i := range 3 {
+		inner := &proofTestInner{A: uint64(i + 100)}
+		for j := range inner.B {
+			inner.B[j] = byte(i*32 + j)
+		}
+		v.F2 = append(v.F2, inner)
+	}
+	v.F5 = make([][32]byte, 4)
+	for i := range v.F5 {
+		for j := range v.F5[i] {
+			v.F5[i][j] = byte(i + j)
+		}
+	}
+	v.F14[0] = proofTestInner{A: 200}
+	v.F14[1] = proofTestInner{A: 201}
+	v.F16 = [][]byte{bytes.Repeat([]byte{1}, 16), bytes.Repeat([]byte{2}, 16), bytes.Repeat([]byte{3}, 16)}
+	v.F17 = [][]byte{bytes.Repeat([]byte{4}, 32)}
+	return v
+}
+
+// assertSecondHashProofs proves the value under a second hash as well: a
+// sample of its generalized indices one by one, where everything beside the
+// path is reduced off the tree, and in one batch, against the tree GetTree
+// builds under that hash.
+func assertSecondHashProofs(t *testing.T, ds *DynSsz, source any) {
+	t.Helper()
+
+	second := WithHashAlgorithm(secondHash)
+	tree, err := ds.GetTree(source, second)
+	if err != nil {
+		t.Fatalf("GetTree under the second hash: %v", err)
+	}
+	root := tree.Hash()
+
+	var all []int
+	collectGindices(tree, 1, &all)
+	sample := func(limit int) []int {
+		step := len(all)/limit + 1
+		gindices := make([]int, 0, limit)
+		for i := 0; i < len(all); i += step {
+			gindices = append(gindices, all[i])
+		}
+		return gindices
+	}
+	check := func(gindex int, got *treeproof.Proof) {
+		t.Helper()
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("second hash: tree.Prove(%d): %v", gindex, proveErr)
+		}
+		assertProofEqual(t, gindex, want, got)
+		if ok, verifyErr := treeproof.VerifyProof(root, got, treeproof.WithAlgorithm(secondHash)); verifyErr != nil || !ok {
+			t.Fatalf("second hash: VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+		}
+	}
+
+	for _, gindex := range sample(48) {
+		got, proofErr := ds.GetProofs(source, []int{gindex}, second)
+		if proofErr != nil {
+			t.Fatalf("second hash: GetProofs(%d): %v", gindex, proofErr)
+		}
+		check(gindex, got[0])
+	}
+	batch := sample(2000)
+	proofs, err := ds.GetProofs(source, batch, second)
+	if err != nil {
+		t.Fatalf("second hash: batched GetProofs: %v", err)
+	}
+	for i, gindex := range batch {
+		check(gindex, proofs[i])
+	}
+}
+
+// proofTestSetup builds the reference full proof tree and a proof generator
+// for a source value. The value is proven under a second hash on the way.
+func proofTestSetup(t *testing.T, ds *DynSsz, source any) (*treeproof.Node, []byte, func(gindices []int) ([]*treeproof.Proof, error)) {
+	t.Helper()
+
+	assertSecondHashProofs(t, ds, source)
+
+	tree, err := ds.GetTree(source)
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	root := tree.Hash()
+
+	getProofs := func(gindices []int) ([]*treeproof.Proof, error) {
+		return ds.GetProofs(source, gindices)
+	}
+
+	return tree, root, getProofs
+}
+
+// collectGindices walks the proof tree and returns every reachable
+// generalized index, including zero-padding nodes.
+func collectGindices(node *treeproof.Node, gindex int, gindices *[]int) {
+	if node == nil {
+		return
+	}
+	*gindices = append(*gindices, gindex)
+	collectGindices(node.Left(), gindex*2, gindices)
+	collectGindices(node.Right(), gindex*2+1, gindices)
+}
+
+func assertProofEqual(t *testing.T, gindex int, want, got *treeproof.Proof) {
+	t.Helper()
+	if got.Index != gindex {
+		t.Fatalf("gindex %d: result gindex = %d", gindex, got.Index)
+	}
+	if !bytes.Equal(got.Leaf, want.Leaf) {
+		t.Fatalf("gindex %d: leaf = %x, want %x", gindex, got.Leaf, want.Leaf)
+	}
+	if len(got.Hashes) != len(want.Hashes) {
+		t.Fatalf("gindex %d: %d hashes, want %d", gindex, len(got.Hashes), len(want.Hashes))
+	}
+	for i := range got.Hashes {
+		if !bytes.Equal(got.Hashes[i], want.Hashes[i]) {
+			t.Fatalf("gindex %d: hash %d = %x, want %x", gindex, i, got.Hashes[i], want.Hashes[i])
+		}
+	}
+}
+
+// GetProofs must produce byte-identical proofs to the tree-based Prove for
+// every generalized index of the tree, both individually and in one shared
+// batch.
+func TestGetProofsMatchesTree(t *testing.T) {
+	tests := []struct {
+		name   string
+		source *proofTestContainer
+	}{
+		{"filled", proofTestValue()},
+		{"zero value", &proofTestContainer{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ds := NewDynSsz(nil)
+			tree, root, getProofs := proofTestSetup(t, ds, tt.source)
+
+			var gindices []int
+			collectGindices(tree, 1, &gindices)
+			if len(gindices) < 50 {
+				t.Fatalf("expected a richer tree, got %d nodes", len(gindices))
+			}
+
+			for _, gindex := range gindices {
+				want, proveErr := tree.Prove(gindex)
+				if proveErr != nil {
+					t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+				}
+				got, proofErr := getProofs([]int{gindex})
+				if proofErr != nil {
+					t.Fatalf("GetProofs(%d): %v", gindex, proofErr)
+				}
+				assertProofEqual(t, gindex, want, got[0])
+
+				if ok, verifyErr := treeproof.VerifyProof(root, got[0]); verifyErr != nil || !ok {
+					t.Fatalf("VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+				}
+			}
+
+			// The whole set in one batch shares paths but must match too.
+			batch, err := getProofs(gindices)
+			if err != nil {
+				t.Fatalf("batched GetProofs: %v", err)
+			}
+			for i, gindex := range gindices {
+				want, proveErr := tree.Prove(gindex)
+				if proveErr != nil {
+					t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+				}
+				assertProofEqual(t, gindex, want, batch[i])
+			}
+		})
+	}
+}
+
+// Paths with no nodes must be rejected: below zero-padding chunks, below
+// data chunks, below a list length chunk, and invalid indices.
+func TestGetProofsInvalidPaths(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source := proofTestValue()
+	tree, _, getProofs := proofTestSetup(t, ds, source)
+
+	var gindices []int
+	collectGindices(tree, 1, &gindices)
+	maxGindex := 0
+	for _, gindex := range gindices {
+		if gindex > maxGindex {
+			maxGindex = gindex
+		}
+	}
+
+	// Deep below any existing node; below F4's first data chunk (field 4 of
+	// 32 slots, chunks side, first chunk); below F2's length chunk.
+	f4Chunk := (32+4)*2*4 + 0
+	f2Length := (32+2)*2 + 1
+	for _, gindex := range []int{maxGindex * 1024, f4Chunk * 2, f2Length * 2} {
+		if _, err := tree.Prove(gindex); err == nil {
+			t.Fatalf("tree.Prove(%d) unexpectedly succeeded", gindex)
+		}
+		if _, err := getProofs([]int{gindex}); err == nil {
+			t.Fatalf("GetProofs(%d) unexpectedly succeeded", gindex)
+		}
+	}
+
+	if _, err := getProofs([]int{0}); err == nil {
+		t.Fatal("GetProofs(0) unexpectedly succeeded")
+	}
+}
+
+type proofTestBitlist struct {
+	Bits []byte `ssz-type:"bitlist" ssz-max:"50"`
+}
+
+type proofTestProgressive struct {
+	Slot   uint64   `ssz-index:"0"`
+	Root   [32]byte `ssz-index:"1" ssz-size:"32"`
+	Values []uint64 `ssz-index:"3" ssz-max:"64"`
+}
+
+type proofTestProgList struct {
+	L []uint64 `ssz-type:"progressive-list" ssz-max:"4096"`
+	B []byte   `ssz-type:"progressive-bitlist" ssz-max:"4096"`
+}
+
+type proofTestUnionDesc struct {
+	VarA proofTestInner
+	VarB proofTestBadList
+}
+
+type proofTestUnionHolder struct {
+	U CompatibleUnion[proofTestUnionDesc]
+}
+
+type proofTestOptional struct {
+	Opt  *uint32           `ssz-type:"optional"`
+	Node *proofTestInner   `ssz-type:"optional"`
+	L    []*proofTestInner `ssz-max:"4"`
+}
+
+// Shapes without a native descent (bitlists, progressive containers and
+// lists, unions, optionals) prove through subtree materialization; every
+// generalized index must still match the tree-based Prove path.
+func TestGetProofsExoticShapes(t *testing.T) {
+	union, err := NewCompatibleUnion[proofTestUnionDesc](1, proofTestInner{A: 9, B: [32]byte{1, 2}})
+	if err != nil {
+		t.Fatalf("NewCompatibleUnion: %v", err)
+	}
+	optVal := uint32(42)
+
+	tests := []struct {
+		name     string
+		source   any
+		extended bool
+	}{
+		{"bitlist", &proofTestBitlist{Bits: []byte{0xff, 0x35, 0x01}}, false},
+		{"progressive container", &proofTestProgressive{Slot: 3, Root: [32]byte{9}, Values: []uint64{1, 2, 3, 4, 5}}, false},
+		{"progressive list and bitlist", &proofTestProgList{L: []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9}, B: []byte{0xaa, 0x55, 0x01}}, false},
+		{"union", &proofTestUnionHolder{U: *union}, false},
+		{"optional", &proofTestOptional{Opt: &optVal, Node: &proofTestInner{A: 5}, L: []*proofTestInner{{A: 6}}}, true},
+		{"optional empty", &proofTestOptional{}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []DynSszOption
+			if tt.extended {
+				opts = append(opts, WithExtendedTypes())
+			}
+			ds := NewDynSsz(nil, opts...)
+			tree, root, getProofs := proofTestSetup(t, ds, tt.source)
+
+			var gindices []int
+			collectGindices(tree, 1, &gindices)
+
+			batch, err := getProofs(gindices)
+			if err != nil {
+				t.Fatalf("batched GetProofs: %v", err)
+			}
+			for i, gindex := range gindices {
+				want, proveErr := tree.Prove(gindex)
+				if proveErr != nil {
+					t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+				}
+				assertProofEqual(t, gindex, want, batch[i])
+
+				if ok, verifyErr := treeproof.VerifyProof(root, batch[i]); verifyErr != nil || !ok {
+					t.Fatalf("VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+				}
+			}
+		})
+	}
+}
+
+type proofTestBadList struct {
+	Good uint64
+	Bad  []uint64 `ssz-max:"2"`
+}
+
+// An over-limit list fails both when descended into and when its root is
+// needed as an off-path sibling.
+func TestGetProofsOverLimitList(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source := &proofTestBadList{Good: 1, Bad: []uint64{1, 2, 3}}
+
+	// The walk hashes the whole value, so the over-limit list fails the
+	// proof generation regardless of which path is requested.
+	if _, err := ds.GetProofs(source, []int{3 * 2}); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Fatalf("expected ErrListTooBig for list descent, got %v", err)
+	}
+	if _, err := ds.GetProofs(source, []int{2}); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Fatalf("expected ErrListTooBig for sibling path, got %v", err)
+	}
+}
+
+type proofTestBadElem struct {
+	Inner []*proofTestBadList `ssz-max:"4"`
+	Vec   [2]proofTestBadList `ssz-size:"2"`
+}
+
+// A failing element root surfaces both from off-path range gathering and
+// from on-path descents in lists and vectors.
+func TestGetProofsBadElementRoots(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source := &proofTestBadElem{
+		Inner: []*proofTestBadList{
+			{Good: 1},
+			{Good: 2, Bad: []uint64{1, 2, 3}},
+		},
+	}
+	vecSource := &proofTestBadElem{Inner: []*proofTestBadList{{Good: 1}}}
+	vecSource.Vec[1].Bad = []uint64{1, 2, 3}
+
+	// Inner is field 0 of a 2-slot container; element 1's over-limit inner
+	// list fails the walk for any requested path.
+	elem0 := (2+0)*2*4 + 0
+	if _, err := ds.GetProofs(source, []int{elem0 * 2}); err == nil {
+		t.Fatal("expected error from off-path element root")
+	}
+	elem1Bad := ((2+0)*2*4 + 1) * 2 * 2
+	if _, err := ds.GetProofs(source, []int{elem1Bad}); err == nil {
+		t.Fatal("expected error from on-path element descent")
+	}
+	// Same through the vector: element 1 of the 2-slot vector at field 1.
+	vecElem1Bad := ((2+1)*2 + 1) * 2 * 2
+	if _, err := ds.GetProofs(vecSource, []int{vecElem1Bad}); err == nil {
+		t.Fatal("expected error from vector element descent")
+	}
+}
+
+type proofTestNoLimit struct {
+	L []uint64
+}
+
+// A list without a declared limit has no SSZ root to descend into.
+func TestGetProofsNoLimitList(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source := &proofTestNoLimit{L: []uint64{1, 2, 3}}
+
+	if _, err := ds.GetProofs(source, []int{2}); err == nil {
+		t.Fatal("expected error for descent into a list without ssz root")
+	}
+}
+
+type proofTestExtInner struct {
+	V uint64
+}
+
+type proofTestExtList struct {
+	L []proofTestExtInner
+}
+
+// With extended types, a composite list without a limit merkleizes to its
+// occupied chunks; descents must match the tree.
+func TestGetProofsExtendedNoLimitList(t *testing.T) {
+	ds := NewDynSsz(nil, WithExtendedTypes())
+	source := &proofTestExtList{L: []proofTestExtInner{{V: 1}, {V: 2}, {V: 3}}}
+	tree, _, getProofs := proofTestSetup(t, ds, source)
+
+	var gindices []int
+	collectGindices(tree, 1, &gindices)
+	for _, gindex := range gindices {
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+		}
+		got, proofErr := getProofs([]int{gindex})
+		if proofErr != nil {
+			t.Fatalf("GetProofs(%d): %v", gindex, proofErr)
+		}
+		assertProofEqual(t, gindex, want, got[0])
+	}
+}
+
+type proofTestWrapperDesc struct {
+	Data []uint64 `ssz-max:"16"`
+}
+
+// A type wrapper is transparent to proof paths: descents pass through to the
+// wrapped value.
+func TestGetProofsTypeWrapper(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source, err := NewTypeWrapper[proofTestWrapperDesc]([]uint64{1, 2, 3, 4, 5})
+	if err != nil {
+		t.Fatalf("NewTypeWrapper: %v", err)
+	}
+	tree, _, getProofs := proofTestSetup(t, ds, source)
+
+	var gindices []int
+	collectGindices(tree, 1, &gindices)
+	for _, gindex := range gindices {
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+		}
+		got, proofErr := getProofs([]int{gindex})
+		if proofErr != nil {
+			t.Fatalf("GetProofs(%d): %v", gindex, proofErr)
+		}
+		assertProofEqual(t, gindex, want, got[0])
+	}
+}
+
+type proofTestBadBitvector struct {
+	BV []byte `ssz-type:"bitvector" ssz-bitsize:"4"`
+}
+
+// A value that fails validation during the walk (stray bitvector padding
+// bits) surfaces the error from proof generation.
+func TestGetProofsPackedMarshalError(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source := &proofTestBadBitvector{BV: []byte{0xff}}
+
+	if _, err := ds.GetProofs(source, []int{2}); err == nil {
+		t.Fatal("expected error from bitvector with stray padding bits")
+	}
+}
+
+type proofWrapU64Desc struct {
+	V uint64
+}
+
+type proofTestWrapElemList struct {
+	L []*TypeWrapper[proofWrapU64Desc, uint64] `ssz-max:"8"`
+}
+
+// Wrapped basic elements pack like their inner type; descents must match the
+// tree.
+func TestGetProofsWrappedElements(t *testing.T) {
+	ds := NewDynSsz(nil)
+	source := &proofTestWrapElemList{}
+	for i := range 5 {
+		w, err := NewTypeWrapper[proofWrapU64Desc](uint64(i + 1))
+		if err != nil {
+			t.Fatalf("NewTypeWrapper: %v", err)
+		}
+		source.L = append(source.L, w)
+	}
+	tree, _, getProofs := proofTestSetup(t, ds, source)
+
+	var gindices []int
+	collectGindices(tree, 1, &gindices)
+	for _, gindex := range gindices {
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+		}
+		got, proofErr := getProofs([]int{gindex})
+		if proofErr != nil {
+			t.Fatalf("GetProofs(%d): %v", gindex, proofErr)
+		}
+		assertProofEqual(t, gindex, want, got[0])
+	}
+}
+
+type proofTestAsyncElem struct {
+	V uint64
+	W uint64
+}
+
+type proofTestAsyncContainer struct {
+	Count uint64
+	Items []proofTestAsyncElem `ssz-max:"65536"`
+	Tail  [32]byte             `ssz-size:"32"`
+}
+
+// With async hashing enabled, proofs must stay byte-identical to the tree
+// path: a muted large list reduces through background jobs while a
+// scheduled one runs non-incrementally, and both agree with GetTree+Prove.
+func TestGetProofsAsyncHashing(t *testing.T) {
+	ds := NewDynSsz(nil, WithAsyncHashing(4))
+	source := &proofTestAsyncContainer{Count: 7}
+	source.Items = make([]proofTestAsyncElem, 40000)
+	for i := range source.Items {
+		source.Items[i].V = uint64(i)
+		source.Items[i].W = uint64(i * 2)
+	}
+	tree, root, getProofs := proofTestSetup(t, ds, source)
+
+	// Count and Tail leave the big list muted; the element target schedules
+	// the list scope itself.
+	countG := 4 + 0
+	tailG := 4 + 2
+	elemG := (4+1)*2*65536 + 31337
+	lengthG := (4+1)*2 + 1
+
+	proofs, err := getProofs([]int{countG, tailG, elemG, elemG * 2, lengthG, 1})
+	if err != nil {
+		t.Fatalf("GetProofs: %v", err)
+	}
+	for i, gindex := range []int{countG, tailG, elemG, elemG * 2, lengthG, 1} {
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+		}
+		assertProofEqual(t, gindex, want, proofs[i])
+		if ok, verifyErr := treeproof.VerifyProof(root, proofs[i]); verifyErr != nil || !ok {
+			t.Fatalf("VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+		}
+	}
+}
+
+// WithNoFastHash covers proof generation too: sibling-range reduction runs
+// on the native Go sha256 implementation and stays byte-identical to the
+// tree path.
+func TestGetProofsNoFastHash(t *testing.T) {
+	ds := NewDynSsz(nil, WithNoFastHash())
+	source := &proofTestAsyncContainer{Count: 3}
+	source.Items = make([]proofTestAsyncElem, 500)
+	for i := range source.Items {
+		source.Items[i].V = uint64(i)
+		source.Items[i].W = uint64(i * 3)
+	}
+	tree, root, getProofs := proofTestSetup(t, ds, source)
+
+	elemG := (4+1)*2*65536 + 123
+	for _, gindex := range []int{4, elemG, elemG * 2} {
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d): %v", gindex, proveErr)
+		}
+		got, err := getProofs([]int{gindex})
+		if err != nil {
+			t.Fatalf("GetProofs(%d): %v", gindex, err)
+		}
+		assertProofEqual(t, gindex, want, got[0])
+		if ok, verifyErr := treeproof.VerifyProof(root, got[0]); verifyErr != nil || !ok {
+			t.Fatalf("VerifyProof(%d) = %v, %v", gindex, ok, verifyErr)
+		}
+	}
+}

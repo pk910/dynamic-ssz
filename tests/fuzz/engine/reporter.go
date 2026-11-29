@@ -21,6 +21,7 @@ const (
 	IssueUnmarshalDiff     IssueType = "unmarshal-diff"
 	IssueReferenceMismatch IssueType = "reference-mismatch"
 	IssueNonDeterministic  IssueType = "nondeterministic"
+	IssueProofMismatch     IssueType = "proof-mismatch"
 )
 
 // Issue represents a single fuzzing issue found.

@@ -1544,3 +1544,60 @@ func (d *DynSsz) ValidateType(t reflect.Type, opts ...CallOption) error {
 
 	return nil
 }
+
+// GetProofs generates Merkle proofs for the given generalized indices
+// without materializing the value's proof tree. The value is hashed through
+// the regular optimized hashing path while a proof capture keeps just the
+// subtrees the requested paths may run through, so the cost stays close to a
+// plain HashTreeRoot and memory stays bounded by the retained proof paths.
+// The capture follows the hash walk itself: all SSZ shapes are supported,
+// and the walk delegates to generated code exactly like HashTreeRoot does.
+//
+// The value is hashed with the algorithm HashTreeRoot picks for the same
+// call. The proofs are returned in the order of the given indices and verify
+// against the value's HashTreeRoot via treeproof.VerifyProof, which is given
+// that algorithm (treeproof.WithAlgorithm) when it is not SHA256.
+func (d *DynSsz) GetProofs(source any, gindices []int, opts ...CallOption) ([]*treeproof.Proof, error) {
+	if source == nil {
+		return nil, sszutils.NewSszError(sszutils.ErrInvalidValueRange, "source must not be nil")
+	}
+
+	// The hasher and the capture compress with the algorithm this call hashes
+	// with, so the pruned tree answers with the root every other entry point
+	// gives.
+	cfg := applyCallOptions(opts)
+	alg, err := d.hashAlgorithm(source, cfg)
+	if err != nil {
+		return nil, err
+	}
+	pool := alg.Pool()
+	hh := pool.Get()
+	defer pool.Put(hh)
+	if d.options.AsyncHashing {
+		hh.SetAsyncHashing(true)
+	}
+
+	w, err := treeproof.NewProofHasher(gindices, hh)
+	if err != nil {
+		return nil, err
+	}
+	err = d.hashTreeRootWith(source, w, cfg)
+	if err != nil {
+		return nil, err
+	}
+	tree, err := w.ProofTree()
+	if err != nil {
+		return nil, err
+	}
+
+	proofs := make([]*treeproof.Proof, len(gindices))
+	for i, gindex := range gindices {
+		proof, err := tree.Prove(gindex)
+		if err != nil {
+			return nil, err
+		}
+		proofs[i] = proof
+	}
+
+	return proofs, nil
+}

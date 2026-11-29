@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/pk910/dynamic-ssz/hasher"
 	"github.com/pk910/dynamic-ssz/ssztypes"
 	"github.com/pk910/dynamic-ssz/sszutils"
+	"github.com/pk910/dynamic-ssz/treeproof"
 )
 
 type TestPayload struct {
@@ -1596,6 +1598,56 @@ func testCodegenPayloadWithView(t *testing.T, payload, view any) {
 	}
 }
 
+// assertProofsMatchTree proves a sample of the generalized indices of the
+// tree GetTree builds for the payload, one by one and in one call: GetProofs
+// has to give the proofs of that tree.
+func assertProofsMatchTree(t *testing.T, ds *dynssz.DynSsz, payload any, opts ...dynssz.CallOption) {
+	t.Helper()
+
+	tree, err := ds.GetTree(payload, opts...)
+	if err != nil {
+		t.Fatalf("GetTree failed: %v", err)
+	}
+	var all []int
+	var collect func(node *treeproof.Node, gindex int)
+	collect = func(node *treeproof.Node, gindex int) {
+		if node == nil {
+			return
+		}
+		all = append(all, gindex)
+		// Deeper nodes have no generalized index an int holds.
+		if gindex <= math.MaxInt/2 {
+			collect(node.Left(), gindex*2)
+			collect(node.Right(), gindex*2+1)
+		}
+	}
+	collect(tree, 1)
+
+	gindices := make([]int, 0, 128)
+	for i := 0; i < len(all); i += len(all)/128 + 1 {
+		gindices = append(gindices, all[i])
+	}
+	batch, err := ds.GetProofs(payload, gindices, opts...)
+	if err != nil {
+		t.Fatalf("GetProofs failed: %v", err)
+	}
+	for i, gindex := range gindices {
+		single, proofErr := ds.GetProofs(payload, []int{gindex}, opts...)
+		if proofErr != nil {
+			t.Fatalf("GetProofs(%d) failed: %v", gindex, proofErr)
+		}
+		want, proveErr := tree.Prove(gindex)
+		if proveErr != nil {
+			t.Fatalf("tree.Prove(%d) failed: %v", gindex, proveErr)
+		}
+		for _, got := range []*treeproof.Proof{single[0], batch[i]} {
+			if got.Index != gindex || !bytes.Equal(got.Leaf, want.Leaf) || !slices.EqualFunc(got.Hashes, want.Hashes, bytes.Equal) {
+				t.Fatalf("proof of gindex %d differs from the tree's", gindex)
+			}
+		}
+	}
+}
+
 // testCodegenPayloadByReflection compares generated code output against
 // reflection-based implementation. No pre-computed hash needed.
 func testCodegenPayloadByReflection(t *testing.T, payload any, specs map[string]any, opts ...dynssz.DynSszOption) {
@@ -1625,6 +1677,7 @@ func testCodegenPayloadByReflection(t *testing.T, payload any, specs map[string]
 	if refHash != genHash {
 		t.Fatalf("HashTreeRoot mismatch: ref=%x gen=%x", refHash, genHash)
 	}
+	assertProofsMatchTree(t, genDs, payload)
 
 	// Under another hash the engines agree as well. A child that is hashed
 	// by its argument-less HashTreeRoot() has no root there; the reference
@@ -1642,6 +1695,7 @@ func testCodegenPayloadByReflection(t *testing.T, payload any, specs map[string]
 		if refSecond != genSecond {
 			t.Fatalf("second hash HashTreeRoot mismatch: ref=%x gen=%x", refSecond, genSecond)
 		}
+		assertProofsMatchTree(t, genDs, payload, second)
 	}
 
 	// Compare size
