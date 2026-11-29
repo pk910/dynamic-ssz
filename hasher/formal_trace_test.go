@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -62,7 +63,6 @@ func TestFormalTrace(t *testing.T) {
 		seed, _ = strconv.ParseInt(v, 10, 64)
 	}
 
-	installMixZeroHashes(t)
 	const workers = 2
 	EnableAsyncHashing(workers)
 	t.Cleanup(DisableAsyncHashing)
@@ -94,8 +94,8 @@ func mixU64(a, b uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
-// fingerprint folds a chunk into the 64-bit value the model calls it by.
-func fingerprint(c []byte) uint64 {
+// chunkFP folds a chunk into the 64-bit value the model calls it by.
+func chunkFP(c []byte) uint64 {
 	return binary.LittleEndian.Uint64(c[0:]) +
 		binary.LittleEndian.Uint64(c[8:])*0xC2B2AE3D27D4EB4F +
 		binary.LittleEndian.Uint64(c[16:])*0x165667B19E3779F9 +
@@ -113,25 +113,24 @@ func chunkOf(v uint64) [32]byte {
 func mixHash(dst, input []byte) error {
 	n := len(input) / 64
 	for i := 0; i < n; i++ {
-		a := fingerprint(input[64*i : 64*i+32])
-		b := fingerprint(input[64*i+32 : 64*i+64])
+		a := chunkFP(input[64*i : 64*i+32])
+		b := chunkFP(input[64*i+32 : 64*i+64])
 		c := chunkOf(mixU64(a, b))
 		copy(dst[32*i:32*i+32], c[:])
 	}
 	return nil
 }
 
-// installMixZeroHashes rebuilds the zero-hash table from mixHash for the
-// test (the reduction pads with it), restoring the sha256 table afterwards.
-func installMixZeroHashes(t *testing.T) {
-	t.Helper()
-	initHasher()
-	saved := zeroHashes
-	for i := 0; i < 64; i++ {
-		zeroHashes[i+1] = chunkOf(mixU64(fingerprint(zeroHashes[i][:]), fingerprint(zeroHashes[i][:])))
+// mixAlgorithm is the trace hash backend as an Algorithm: its zero-subtree
+// roots are computed from mixHash itself, which is the table the model pads
+// with.
+var mixAlgorithm = sync.OnceValue(func() *Algorithm {
+	alg, err := AlgorithmFor(mixHash)
+	if err != nil {
+		panic(err)
 	}
-	t.Cleanup(func() { zeroHashes = saved })
-}
+	return alg
+})
 
 // --- model process --------------------------------------------------------
 
@@ -328,7 +327,7 @@ func (g *walkGen) items(depth, n int, packed bool, collapseP int) int {
 				g.emit("", func(r *walkRun) { r.h.Append(h1) })
 			} else {
 				full := append(append([]byte(nil), half...), h1...)
-				fp := fingerprint(full)
+				fp := chunkFP(full)
 				half = nil
 				chunks++
 				g.emit(fmt.Sprintf("lf %016x", fp), func(r *walkRun) { r.h.Append(h1) })
@@ -338,7 +337,7 @@ func (g *walkGen) items(depth, n int, packed bool, collapseP int) int {
 		if half != nil {
 			padded := append(append([]byte(nil), half...), make([]byte, 16)...)
 			// The close pads the region; the model sees the padded chunk now.
-			g.ops = append(g.ops, traceOp{model: fmt.Sprintf("lf %016x", fingerprint(padded)),
+			g.ops = append(g.ops, traceOp{model: fmt.Sprintf("lf %016x", chunkFP(padded)),
 				apply: func(r *walkRun) {}, skip: true})
 			chunks++
 		}
@@ -388,7 +387,7 @@ func (g *walkGen) leaf() {
 		return
 	}
 	c := g.leafChunk()
-	g.emit(fmt.Sprintf("lf %016x", fingerprint(c[:])), func(r *walkRun) { r.h.PutBytes(c[:]) })
+	g.emit(fmt.Sprintf("lf %016x", chunkFP(c[:])), func(r *walkRun) { r.h.PutBytes(c[:]) })
 }
 
 // refBytesRoot is an independent reference for PutBytes outside packed
@@ -399,7 +398,7 @@ func refBytesRoot(b []byte) uint64 {
 	for i := 0; i < n; i++ {
 		var c [32]byte
 		copy(c[:], b[32*i:min(len(b), 32*i+32)])
-		layer[i] = fingerprint(c[:])
+		layer[i] = chunkFP(c[:])
 	}
 	z := uint64(0)
 	for len(layer) > 1 {
@@ -461,7 +460,7 @@ func (g *walkGen) closeProgressive(int) {
 
 func runWalk(t *testing.T, m *modelProc, w int, ops []traceOp) bool {
 	t.Helper()
-	h := NewHasherWithHashFn(mixHash)
+	h := NewHasherWithAlgorithm(mixAlgorithm())
 	r := &walkRun{h: h}
 	m.ask("R", false)
 	var history []string
@@ -489,7 +488,7 @@ func runWalk(t *testing.T, m *modelProc, w int, ops []traceOp) bool {
 	}
 	root, err := h.HashRoot()
 	want := m.ask("HR", true)
-	gotLine := fmt.Sprintf("ROOT %016x", fingerprint(root[:]))
+	gotLine := fmt.Sprintf("ROOT %016x", chunkFP(root[:]))
 	if err != nil {
 		gotLine = "NOROOT " + err.Error()
 	}
@@ -517,7 +516,7 @@ func renderHasher(h *Hasher) string {
 		if holes[i] {
 			return "?"
 		}
-		return fmt.Sprintf("%016x", fingerprint(h.buf[32*i:32*i+32]))
+		return fmt.Sprintf("%016x", chunkFP(h.buf[32*i:32*i+32]))
 	}
 	cells := func(from, to int) string {
 		parts := make([]string, 0, to-from)
