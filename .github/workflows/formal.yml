@@ -313,6 +313,9 @@ jobs:
         # No preset argument: the link appends the preset itself.
         echo "CONSENSUS_SPEC_TESTS_DIR=$(./setup_test_data.sh export)" >> $GITHUB_ENV
 
+    - name: Generate the Ethereum types' methods
+      run: tests/spectests/codegen/generate.sh
+
     - name: Run the Ethereum link
       working-directory: formal/harness
       run: |
