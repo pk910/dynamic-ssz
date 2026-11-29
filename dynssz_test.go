@@ -7,6 +7,7 @@ package dynssz
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -4757,23 +4759,38 @@ func TestNoDelegationBypassesTopLevelViewMethods(t *testing.T) {
 }
 
 // A vector whose Go slice is shorter than its declared length is zero-padded;
-// for pointer (optional) elements the padding must be sized as a present zero
-// element on every pass so SizeSSZ, the buffer marshalers, and the stream
-// writer agree on the byte layout.
+// the zero value of an optional or optional-list element is the nil pointer, so
+// the padding is absent optionals on every pass: SizeSSZ, the buffer
+// marshalers, the stream writer and the hasher agree with the value that spells
+// the nil elements out.
 func TestOptionalVectorPaddingSizeAgreement(t *testing.T) {
 	type T struct {
 		V    []*uint64 `ssz-size:"4" ssz-type:"vector,optional"`
+		L    []*uint64 `ssz-size:"4" ssz-type:"vector,optional-list"`
 		Tail []byte    `ssz-max:"64"`
 	}
 	ds := NewDynSsz(nil, WithExtendedTypes())
 
-	val := uint64(7)
+	val, zero := uint64(7), uint64(0)
+	absent := []*uint64{nil, nil, nil, nil}
 	cases := []struct {
-		name string
-		v    *T
+		name    string
+		v       *T
+		full    *T
+		present *T
 	}{
-		{"empty", &T{Tail: []byte{0xAA}}},
-		{"partial", &T{V: []*uint64{&val}, Tail: []byte{0xAA, 0xBB}}},
+		{
+			"empty",
+			&T{Tail: []byte{0xAA}},
+			&T{V: absent, L: absent, Tail: []byte{0xAA}},
+			&T{V: []*uint64{&zero, &zero, &zero, &zero}, L: []*uint64{&zero, &zero, &zero, &zero}, Tail: []byte{0xAA}},
+		},
+		{
+			"partial",
+			&T{V: []*uint64{&val}, L: []*uint64{&val}, Tail: []byte{0xAA, 0xBB}},
+			&T{V: []*uint64{&val, nil, nil, nil}, L: []*uint64{&val, nil, nil, nil}, Tail: []byte{0xAA, 0xBB}},
+			&T{V: []*uint64{&val, &zero, &zero, &zero}, L: []*uint64{&val, &zero, &zero, &zero}, Tail: []byte{0xAA, 0xBB}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4798,19 +4815,79 @@ func TestOptionalVectorPaddingSizeAgreement(t *testing.T) {
 			}
 
 			var w bytes.Buffer
-			if err := ds.MarshalSSZWriter(tc.v, &w); err != nil {
+			if err = ds.MarshalSSZWriter(tc.v, &w); err != nil {
 				t.Fatalf("MarshalSSZWriter: %v", err)
 			}
 			if !bytes.Equal(w.Bytes(), enc) {
 				t.Errorf("MarshalSSZWriter diverges from MarshalSSZ:\n  wr:  %x\n  ssz: %x", w.Bytes(), enc)
 			}
 
+			full, err := ds.MarshalSSZ(tc.full)
+			if err != nil {
+				t.Fatalf("MarshalSSZ of the spelled-out value: %v", err)
+			}
+			if !bytes.Equal(enc, full) {
+				t.Errorf("short slice encoded %x, want the absent padding %x", enc, full)
+			}
+
+			root, err := ds.HashTreeRoot(tc.v)
+			if err != nil {
+				t.Fatalf("HashTreeRoot: %v", err)
+			}
+			fullRoot, err := ds.HashTreeRoot(tc.full)
+			if err != nil {
+				t.Fatalf("HashTreeRoot of the spelled-out value: %v", err)
+			}
+			if root != fullRoot {
+				t.Errorf("short slice root %x, want the absent padding root %x", root, fullRoot)
+			}
+			presentRoot, err := ds.HashTreeRoot(tc.present)
+			if err != nil {
+				t.Fatalf("HashTreeRoot of present zeros: %v", err)
+			}
+			if root == presentRoot {
+				t.Errorf("short slice root %x equals the root of present zero elements", root)
+			}
+
 			var dst T
-			if err := ds.UnmarshalSSZ(&dst, enc); err != nil {
-				t.Errorf("roundtrip decode: %v", err)
+			if err = ds.UnmarshalSSZ(&dst, enc); err != nil {
+				t.Fatalf("roundtrip decode: %v", err)
+			}
+			dstRoot, err := ds.HashTreeRoot(&dst)
+			if err != nil {
+				t.Fatalf("HashTreeRoot of the decoded value: %v", err)
+			}
+			if dstRoot != root {
+				t.Errorf("decoded value root %x, want %x", dstRoot, root)
 			}
 		})
 	}
+
+	// A typed nil root is the zero value: every vector element is absent.
+	t.Run("nil root", func(t *testing.T) {
+		enc, err := ds.MarshalSSZ((*T)(nil))
+		if err != nil {
+			t.Fatalf("MarshalSSZ: %v", err)
+		}
+		full, err := ds.MarshalSSZ(&T{V: absent, L: absent})
+		if err != nil {
+			t.Fatalf("MarshalSSZ of the spelled-out value: %v", err)
+		}
+		if !bytes.Equal(enc, full) {
+			t.Errorf("nil root encoded %x, want %x", enc, full)
+		}
+		root, err := ds.HashTreeRoot((*T)(nil))
+		if err != nil {
+			t.Fatalf("HashTreeRoot: %v", err)
+		}
+		fullRoot, err := ds.HashTreeRoot(&T{V: absent, L: absent})
+		if err != nil {
+			t.Fatalf("HashTreeRoot of the spelled-out value: %v", err)
+		}
+		if root != fullRoot {
+			t.Errorf("nil root hashed to %x, want %x", root, fullRoot)
+		}
+	})
 }
 
 // Descriptor byte sizes are uint32; products and sums that wrap must be
@@ -6256,6 +6333,32 @@ func benchStatePayload(tb testing.TB, records int) ([]byte, *DynSsz) {
 		tb.Fatalf("marshal: %v", err)
 	}
 	return data, ds
+}
+
+// BenchmarkMarshalCheckpointParallel marshals a small cached type from many
+// goroutines at once, where the type cache lookup is a large share of a call.
+func BenchmarkMarshalCheckpointParallel(b *testing.B) {
+	type checkpoint struct {
+		Epoch uint64
+		Root  [32]byte
+	}
+	ds := NewDynSsz(nil)
+	value := &checkpoint{Epoch: 7, Root: [32]byte{1, 2, 3}}
+	if _, err := ds.MarshalSSZ(value); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		buf := make([]byte, 0, 40)
+		for pb.Next() {
+			var err error
+			if buf, err = ds.MarshalSSZTo(value, buf[:0]); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
 }
 
 // BenchmarkUnmarshalReader compares the three decode paths on the same payload.
@@ -8901,7 +9004,7 @@ func TestHashTreeRootWithReportsAFailedHashFunction(t *testing.T) {
 	failing := errors.New("hash backend unavailable")
 
 	ds := NewDynSsz(nil)
-	h := hasher.NewHasherWithHashFn(func(dst []byte, input []byte) error {
+	h := hasher.NewHasherWithHashFn(func(dst []byte, input []byte) error { //nolint:staticcheck // a counting function must not be probed
 		return failing
 	})
 	defer h.Reset()
@@ -9902,8 +10005,8 @@ func TestAsyncHashingOldGeneratedProgressiveList(t *testing.T) {
 }
 
 // RemoveType on the instance's cache rebuilds the descriptor a call through a
-// pointer cached, and removals racing with encode, decode and hash calls leave
-// every result correct.
+// pointer cached, and removals (RemoveType and RemoveAllTypes) racing with
+// encode, decode and hash calls leave every result correct.
 func TestRemoveTypeThroughDynSsz(t *testing.T) {
 	type removeItem struct {
 		A uint64
@@ -9926,7 +10029,7 @@ func TestRemoveTypeThroughDynSsz(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc.RemoveType(reflect.TypeOf(removeItem{}))
+	tc.RemoveType(reflect.TypeOf(removeItem{})) //nolint:staticcheck // debugging aid under test
 	if again, _ := tc.GetTypeDescriptor(ptr, nil, nil, nil); again == first {
 		t.Fatal("RemoveType did not evict the descriptor cached for the pointer")
 	}
@@ -9944,8 +10047,9 @@ func TestRemoveTypeThroughDynSsz(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				tc.RemoveType(ptr)
-				tc.RemoveType(reflect.TypeOf(removeItem{}))
+				tc.RemoveType(ptr)                          //nolint:staticcheck // debugging aid under test
+				tc.RemoveType(reflect.TypeOf(removeItem{})) //nolint:staticcheck // debugging aid under test
+				tc.RemoveAllTypes()                         //nolint:staticcheck // debugging aid under test
 			}
 		}
 	}()
@@ -9976,4 +10080,1072 @@ func TestRemoveTypeThroughDynSsz(t *testing.T) {
 	workers.Wait()
 	close(stop)
 	wg.Wait()
+}
+
+// reentryPayload is the plain container the re-entrant types below wrap.
+type reentryPayload struct{ A, B uint32 }
+
+// reentryInstance returns the instance a re-entrant type was handed.
+func reentryInstance(ds sszutils.DynamicSpecs) *DynSsz {
+	d, _ := ds.(*DynSsz)
+	return d
+}
+
+// reentryCalls counts how often reentryWrap's sizer runs.
+var reentryCalls atomic.Int32
+
+// reentryWrap is a custom static type that sizes, encodes and hashes its
+// payload through the instance it is given, the natural way to write a
+// wrapper around an SSZ value.
+type reentryWrap struct{ Inner reentryPayload }
+
+var _ = sszutils.Annotate[reentryWrap](`ssz-type:"custom" ssz-static:"true"`)
+
+func (c *reentryWrap) SizeSSZDyn(ds sszutils.DynamicSpecs) int {
+	reentryCalls.Add(1)
+	n, err := reentryInstance(ds).SizeSSZ(&c.Inner)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+func (c *reentryWrap) MarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return reentryInstance(ds).MarshalSSZTo(&c.Inner, buf)
+}
+
+func (c *reentryWrap) UnmarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) error {
+	return reentryInstance(ds).UnmarshalSSZ(&c.Inner, buf)
+}
+
+func (c *reentryWrap) HashTreeRootWithDyn(ds sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	root, err := reentryInstance(ds).HashTreeRoot(&c.Inner)
+	if err != nil {
+		return err
+	}
+	hh.PutBytes(root[:])
+	return nil
+}
+
+// reentryExprWrap takes its width from a spec expression nobody defines, so
+// the width is read from its sizer.
+type reentryExprWrap struct{ reentryWrap }
+
+var _ = sszutils.Annotate[reentryExprWrap](`ssz-type:"custom"`)
+
+// reentryFull is a non-custom type with the complete dynamic surface that
+// declares itself static, so it is described from its sizer without a walk.
+type reentryFull struct{ Inner reentryPayload }
+
+var _ = sszutils.Annotate[reentryFull](`ssz-static:"true"`)
+
+func (c *reentryFull) wrap() *reentryWrap { return (*reentryWrap)(c) }
+
+func (c *reentryFull) SizeSSZDyn(ds sszutils.DynamicSpecs) int { return c.wrap().SizeSSZDyn(ds) }
+
+func (c *reentryFull) MarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return c.wrap().MarshalSSZDyn(ds, buf)
+}
+
+func (c *reentryFull) UnmarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) error {
+	return c.wrap().UnmarshalSSZDyn(ds, buf)
+}
+
+func (c *reentryFull) HashTreeRootWithDyn(ds sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	return c.wrap().HashTreeRootWithDyn(ds, hh)
+}
+
+// reentryNested is sized through a holder whose field needs a re-entrant
+// sizer itself.
+type reentryNested struct{ Inner reentryHolder }
+
+var _ = sszutils.Annotate[reentryNested](`ssz-type:"custom" ssz-static:"true"`)
+
+func (c *reentryNested) SizeSSZDyn(ds sszutils.DynamicSpecs) int {
+	n, err := reentryInstance(ds).SizeSSZ(&c.Inner)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+func (c *reentryNested) MarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return reentryInstance(ds).MarshalSSZTo(&c.Inner, buf)
+}
+
+func (c *reentryNested) UnmarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) error {
+	return reentryInstance(ds).UnmarshalSSZ(&c.Inner, buf)
+}
+
+func (c *reentryNested) HashTreeRootWithDyn(ds sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	root, err := reentryInstance(ds).HashTreeRoot(&c.Inner)
+	if err != nil {
+		return err
+	}
+	hh.PutBytes(root[:])
+	return nil
+}
+
+// reentryPanicky is a custom static type whose sizer panics.
+type reentryPanicky struct{ reentryWrap }
+
+var _ = sszutils.Annotate[reentryPanicky](`ssz-type:"custom" ssz-static:"true"`)
+
+func (c *reentryPanicky) SizeSSZDyn(sszutils.DynamicSpecs) int { panic("sizer failure") }
+
+type (
+	reentryHolder struct {
+		W reentryWrap
+		Y uint8
+	}
+	reentryHolder2 struct {
+		X uint16
+		W reentryWrap
+	}
+	reentryExprHolder struct {
+		W reentryExprWrap `dynssz-size:"REENTRY_UNDEFINED"`
+		Y uint8
+	}
+	reentryFullHolder struct {
+		W reentryFull
+		Y uint8
+	}
+	reentryNestedHolder struct {
+		N reentryNested
+		Z uint8
+	}
+	reentryPanicHolder struct {
+		W reentryPanicky
+		Y uint8
+	}
+)
+
+// withTimeout fails the test instead of hanging when fn never returns.
+func withTimeout(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: deadlock, the call never returned", what)
+	}
+}
+
+// A static type's sizer runs while the type is described, and may call back
+// into the instance it is given: that used to wait on the cache lock its own
+// build was holding.
+func TestStaticSizerCallsBackIntoInstance(t *testing.T) {
+	payload := reentryPayload{A: 0x01020304, B: 0x05060708}
+	chunk := func(v uint32) []byte {
+		c := make([]byte, 32)
+		binary.LittleEndian.PutUint32(c, v)
+		return c
+	}
+	payloadRoot := sha256.Sum256(append(chunk(payload.A), chunk(payload.B)...))
+	wantRoot := sha256.Sum256(append(payloadRoot[:], chunk(9)...))
+	wantBytes := []byte{4, 3, 2, 1, 8, 7, 6, 5, 9}
+
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"static custom", &reentryHolder{W: reentryWrap{payload}, Y: 9}},
+		{"custom sized from an undefined expression", &reentryExprHolder{W: reentryExprWrap{reentryWrap{payload}}, Y: 9}},
+		{"fully delegated static", &reentryFullHolder{W: reentryFull{payload}, Y: 9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := NewDynSsz(nil)
+			withTimeout(t, tc.name, func() {
+				got, err := ds.MarshalSSZ(tc.value)
+				if err != nil || !bytes.Equal(got, wantBytes) {
+					t.Errorf("MarshalSSZ = %x, %v; want %x", got, err, wantBytes)
+				}
+				if size, err := ds.SizeSSZ(tc.value); err != nil || size != len(wantBytes) {
+					t.Errorf("SizeSSZ = %d, %v; want %d", size, err, len(wantBytes))
+				}
+				if root, err := ds.HashTreeRoot(tc.value); err != nil || root != wantRoot {
+					t.Errorf("HashTreeRoot = %x, %v; want %x", root, err, wantRoot)
+				}
+				decoded := reflect.New(reflect.TypeOf(tc.value).Elem()).Interface()
+				if err := ds.UnmarshalSSZ(decoded, wantBytes); err != nil || !reflect.DeepEqual(decoded, tc.value) {
+					t.Errorf("UnmarshalSSZ = %+v, %v; want %+v", decoded, err, tc.value)
+				}
+			})
+		})
+	}
+
+	t.Run("nested re-entry", func(t *testing.T) {
+		ds := NewDynSsz(nil)
+		value := &reentryNestedHolder{N: reentryNested{reentryHolder{W: reentryWrap{payload}, Y: 9}}, Z: 7}
+		withTimeout(t, "nested", func() {
+			got, err := ds.MarshalSSZ(value)
+			if want := append(append([]byte{}, wantBytes...), 7); err != nil || !bytes.Equal(got, want) {
+				t.Errorf("MarshalSSZ = %x, %v; want %x", got, err, want)
+			}
+		})
+	})
+
+	t.Run("sizer runs once per instance", func(t *testing.T) {
+		ds := NewDynSsz(nil)
+		reentryCalls.Store(0)
+		withTimeout(t, "memo", func() {
+			for _, v := range []any{&reentryHolder{}, &reentryHolder2{}, &reentryHolder{}} {
+				if _, err := ds.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(v), nil, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		if n := reentryCalls.Load(); n != 1 {
+			t.Errorf("sizer ran %d times while describing two holders, want 1", n)
+		}
+	})
+
+	t.Run("panicking sizer leaves the instance usable", func(t *testing.T) {
+		ds := NewDynSsz(nil)
+		withTimeout(t, "panic", func() {
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Error("the sizer's panic did not reach the caller")
+					}
+				}()
+				_, _ = ds.MarshalSSZ(&reentryPanicHolder{})
+			}()
+			if got, err := ds.MarshalSSZ(&reentryHolder{W: reentryWrap{payload}, Y: 9}); err != nil || !bytes.Equal(got, wantBytes) {
+				t.Errorf("MarshalSSZ after a panic = %x, %v", got, err)
+			}
+		})
+	})
+
+	t.Run("concurrent first use", func(t *testing.T) {
+		ds := NewDynSsz(nil)
+		withTimeout(t, "concurrent", func() {
+			var wg sync.WaitGroup
+			for i := range 16 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					values := []any{
+						&reentryHolder{W: reentryWrap{payload}, Y: 9},
+						&reentryFullHolder{W: reentryFull{payload}, Y: 9},
+						&reentryExprHolder{W: reentryExprWrap{reentryWrap{payload}}, Y: 9},
+					}
+					v := values[i%len(values)]
+					if got, err := ds.MarshalSSZ(v); err != nil || !bytes.Equal(got, wantBytes) {
+						t.Errorf("%T: MarshalSSZ = %x, %v", v, got, err)
+					}
+					if root, err := ds.HashTreeRoot(v); err != nil || root != wantRoot {
+						t.Errorf("%T: HashTreeRoot = %x, %v", v, root, err)
+					}
+				}()
+			}
+			wg.Wait()
+		})
+	})
+}
+
+// windowSized is a static custom type whose sizer parks on its first call, so
+// a test can publish other types while a build waits on it.
+type windowSized struct{ V uint32 }
+
+var _ = sszutils.Annotate[windowSized](`ssz-type:"custom" ssz-static:"true"`)
+
+var (
+	windowFirst   atomic.Bool
+	windowEntered chan struct{}
+	windowRelease chan struct{}
+)
+
+func (w *windowSized) SizeSSZDyn(sszutils.DynamicSpecs) int {
+	if windowFirst.CompareAndSwap(false, true) {
+		close(windowEntered)
+		<-windowRelease
+	}
+	return 4
+}
+
+func (w *windowSized) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return append(buf, 0, 0, 0, 0), nil
+}
+
+func (w *windowSized) UnmarshalSSZDyn(_ sszutils.DynamicSpecs, _ []byte) error { return nil }
+
+func (w *windowSized) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	hh.PutBytes(make([]byte, 32))
+	return nil
+}
+
+type (
+	windowNode struct {
+		S        windowSized
+		Children []*windowNode `ssz-max:"4"`
+	}
+	windowHolder struct{ N *windowNode }
+)
+
+// A build that waits on a sizer while another build publishes the same
+// recursive type ends up referencing the published cycle.
+func TestRecursiveBuildAcrossSizerWindow(t *testing.T) {
+	windowEntered = make(chan struct{})
+	windowRelease = make(chan struct{})
+
+	windowFirst.Store(true) // the clean build never parks
+	clean, err := NewDynSsz(nil).GetTypeCache().GetTypeDescriptor(reflect.TypeOf(&windowHolder{}), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	windowFirst.Store(false)
+	cache := NewDynSsz(nil).GetTypeCache()
+	done := make(chan *ssztypes.TypeDescriptor, 1)
+	go func() {
+		d, err := cache.GetTypeDescriptor(reflect.TypeOf(&windowHolder{}), nil, nil, nil)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- d
+	}()
+	withTimeout(t, "enter sizer", func() { <-windowEntered })
+	if _, err := cache.GetTypeDescriptor(reflect.TypeOf(&windowNode{}), nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	close(windowRelease)
+	var holder *ssztypes.TypeDescriptor
+	withTimeout(t, "parked build", func() { holder = <-done })
+	if holder == nil {
+		t.Fatal("the parked build failed")
+	}
+
+	node := holder.ContainerDesc.Fields[0].Type
+	children := node.ContainerDesc.Fields[1].Type
+	if children.ElemDesc != node {
+		t.Error("the parked build's node lost its back-edge")
+	}
+	if node.SszTypeFlags&ssztypes.SszTypeFlagRecursionMember == 0 {
+		t.Error("the parked build's node is not marked as a recursion member")
+	}
+	if holder.GetTypeHash() != clean.GetTypeHash() {
+		t.Error("type hash differs from a clean build")
+	}
+	if published, _ := cache.GetTypeDescriptor(reflect.TypeOf(&windowNode{}), nil, nil, nil); published != node {
+		t.Error("the parked build's holder does not reference the published node")
+	}
+	if again, _ := cache.GetTypeDescriptor(reflect.TypeOf(&windowHolder{}), nil, nil, nil); again != holder {
+		t.Error("later callers do not get the parked build's holder")
+	}
+}
+
+// dispatchInstance is the instance dispatchData's view dispatcher calls back
+// into; the test sets it.
+var dispatchInstance atomic.Pointer[DynSsz]
+
+// dispatchInner is sized by dispatchData's dispatcher and used nowhere else,
+// so a fresh instance has to describe it.
+type dispatchInner struct{ A, B uint32 }
+
+// dispatchData has a hand-written view surface whose dispatcher calls back
+// into the instance before it answers. Its view schema declares itself
+// static, so the view is described from the dispatcher without a walk.
+type dispatchData struct{ V uint32 }
+
+var _ = sszutils.Annotate[dispatchDataView](`ssz-static:"true"`)
+
+type (
+	dispatchDataView struct{ V uint32 }
+	dispatchHolder   struct {
+		D dispatchData
+		Y uint8
+	}
+	dispatchHolderView struct {
+		D dispatchDataView
+		Y uint8
+	}
+)
+
+// serves is the dispatcher's check: it sizes dispatchInner through the
+// instance, then recognizes only dispatchDataView.
+func (d *dispatchData) serves(view any) bool {
+	if n, err := dispatchInstance.Load().SizeSSZ(&dispatchInner{}); err != nil || n != 8 {
+		return false
+	}
+	_, ok := view.(*dispatchDataView)
+	return ok
+}
+
+func (d *dispatchData) SizeSSZDynView(view any) func(sszutils.DynamicSpecs) int {
+	if !d.serves(view) {
+		return nil
+	}
+	return func(sszutils.DynamicSpecs) int { return 4 }
+}
+
+func (d *dispatchData) MarshalSSZDynView(view any) func(sszutils.DynamicSpecs, []byte) ([]byte, error) {
+	if !d.serves(view) {
+		return nil
+	}
+	return func(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+		return binary.LittleEndian.AppendUint32(buf, d.V), nil
+	}
+}
+
+func (d *dispatchData) UnmarshalSSZDynView(view any) func(sszutils.DynamicSpecs, []byte) error {
+	if !d.serves(view) {
+		return nil
+	}
+	return func(_ sszutils.DynamicSpecs, buf []byte) error {
+		d.V = binary.LittleEndian.Uint32(buf)
+		return nil
+	}
+}
+
+func (d *dispatchData) HashTreeRootWithDynView(view any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	if !d.serves(view) {
+		return nil
+	}
+	return func(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+		hh.PutUint32(d.V)
+		return nil
+	}
+}
+
+// A view type's dispatcher runs while the type is described, and may call
+// back into the instance: that used to wait on the build lock its own build
+// was holding.
+func TestViewDispatcherCallsBackIntoInstance(t *testing.T) {
+	ds := NewDynSsz(nil)
+	dispatchInstance.Store(ds)
+	value := &dispatchHolder{D: dispatchData{V: 0x01020304}, Y: 9}
+	view := WithViewDescriptor(&dispatchHolderView{})
+	withTimeout(t, "view dispatcher", func() {
+		if size, err := ds.SizeSSZ(value, view); err != nil || size != 5 {
+			t.Errorf("SizeSSZ = %d, %v; want 5", size, err)
+		}
+		if got, err := ds.MarshalSSZ(value, view); err != nil || !bytes.Equal(got, []byte{4, 3, 2, 1, 9}) {
+			t.Errorf("MarshalSSZ = %x, %v", got, err)
+		}
+	})
+}
+
+// overReportReader serves r but claims one byte more than the buffer it was
+// given.
+type overReportReader struct{ r io.Reader }
+
+func (o overReportReader) Read(p []byte) (int, error) {
+	_, err := o.r.Read(p)
+	return len(p) + 1, err
+}
+
+// A reader claiming more bytes than it was given makes UnmarshalSSZReader fail
+// with ErrNegativeRead instead of panicking, and leaves the instance usable.
+func TestUnmarshalSSZReaderOverReportedRead(t *testing.T) {
+	type payload struct {
+		A uint64
+		L []uint64 `ssz-max:"64"`
+		B [40]byte
+	}
+	value := &payload{A: 7, L: []uint64{1, 2, 3, 4, 5}, B: [40]byte{9}}
+
+	for _, bufSize := range []int{8, 64, 4096} {
+		ds := NewDynSsz(nil, WithStreamReaderBufferSize(bufSize))
+		raw, err := ds.MarshalSSZ(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, size := range []int{len(raw), -1} {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("buffer=%d size=%d: panic: %v", bufSize, size, r)
+					}
+				}()
+				err := ds.UnmarshalSSZReader(&payload{}, overReportReader{bytes.NewReader(raw)}, size)
+				if !errors.Is(err, sszutils.ErrNegativeRead) {
+					t.Errorf("buffer=%d size=%d: err = %v, want ErrNegativeRead", bufSize, size, err)
+				}
+			}()
+			decoded := &payload{}
+			if err := ds.UnmarshalSSZReader(decoded, bytes.NewReader(raw), size); err != nil || !reflect.DeepEqual(decoded, value) {
+				t.Errorf("buffer=%d size=%d: decode after the error = %+v, %v", bufSize, size, decoded, err)
+			}
+		}
+	}
+}
+
+// packedBytesCustom is a custom element of a basic size, so a list of it packs;
+// its hash method hands its bytes to the reflection engine as a byte vector.
+type packedBytesCustom struct{ B [16]byte }
+
+var _ = sszutils.Annotate[packedBytesCustom](`ssz-type:"custom" ssz-static:"true" ssz-size:"16"`)
+
+func (c *packedBytesCustom) SizeSSZDyn(_ sszutils.DynamicSpecs) int { return 16 }
+func (c *packedBytesCustom) MarshalSSZEncoder(_ sszutils.DynamicSpecs, e sszutils.Encoder) error {
+	e.EncodeBytes(c.B[:])
+	return nil
+}
+
+func (c *packedBytesCustom) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, d sszutils.Decoder) error {
+	_, err := d.DecodeBytes(c.B[:])
+	return err
+}
+
+func (c *packedBytesCustom) HashTreeRootWithDyn(ds sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	d, ok := ds.(*DynSsz)
+	if !ok {
+		return errors.New("specs are not a *DynSsz")
+	}
+	return d.HashTreeRootWith(&c.B, hh)
+}
+
+// A byte vector shorter than a chunk, hashed by reflection inside a packed
+// scope, leaves its packed bytes: the list root is that of its packed values.
+func TestHashTreeRootShortByteVectorInPackedScope(t *testing.T) {
+	v := struct {
+		L []packedBytesCustom `ssz-max:"8"`
+	}{L: make([]packedBytesCustom, 3)}
+	packed := make([]byte, 64)
+	for i := range v.L {
+		for j := range v.L[i].B {
+			v.L[i].B[j] = byte(i*16 + j + 1)
+		}
+		copy(packed[i*16:], v.L[i].B[:])
+	}
+
+	// Four chunks hold the limit of eight 16-byte values; the last two are zero.
+	var zero, num [32]byte
+	binary.LittleEndian.PutUint64(num[:], 3)
+	left := sha256.Sum256(packed)
+	right := sha256.Sum256(append(zero[:], zero[:]...))
+	body := sha256.Sum256(append(left[:], right[:]...))
+	want := sha256.Sum256(append(body[:], num[:]...))
+
+	got, err := NewDynSsz(nil).HashTreeRoot(&v)
+	if err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+	if got != want {
+		t.Fatalf("root = %x, want %x", got, want)
+	}
+}
+
+type hashAlgElem struct {
+	X uint64
+	Y [32]byte
+	Z uint16
+}
+
+type hashAlgContainer struct {
+	A uint64
+	B [48]byte
+	C []uint64      `ssz-max:"1024"`
+	D []hashAlgElem `ssz-max:"16"`
+}
+
+func newHashAlgContainer() *hashAlgContainer {
+	v := &hashAlgContainer{A: 7, C: []uint64{1, 2, 3, 4, 5}}
+	for i := range v.B {
+		v.B[i] = byte(i)
+	}
+	for i := uint64(0); i < 3; i++ {
+		v.D = append(v.D, hashAlgElem{X: i, Y: [32]byte{byte(i + 1)}, Z: uint16(i)})
+	}
+	return v
+}
+
+// secondHash is a hash algorithm of its own for the tests, SHA-512/256,
+// registered under a name so that a type can declare it with ssz-hash.
+var secondHash = func() *hasher.Algorithm {
+	alg, err := hasher.AlgorithmFor(func(dst, input []byte) error {
+		for i := 0; i+64 <= len(input); i += 64 {
+			sum := sha512.Sum512_256(input[i : i+64])
+			copy(dst[i/2:], sum[:])
+		}
+		return nil
+	})
+	if err == nil {
+		err = hasher.RegisterAlgorithm("sha512-256", alg)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return alg
+}()
+
+// secondHashPair compresses two chunks with the second hash.
+func secondHashPair(a, b [32]byte) [32]byte {
+	return sha512.Sum512_256(append(a[:], b[:]...))
+}
+
+func TestHashAlgorithmOptions(t *testing.T) {
+	value := newHashAlgContainer()
+	second := WithHashAlgorithm(secondHash)
+
+	root := func(ds *DynSsz, opts ...CallOption) [32]byte {
+		t.Helper()
+		r, err := ds.HashTreeRoot(value, opts...)
+		if err != nil {
+			t.Fatalf("HashTreeRoot: %v", err)
+		}
+		return r
+	}
+
+	shaRoot := root(NewDynSsz(nil))
+	secondRoot := root(NewDynSsz(nil), second)
+	if shaRoot == secondRoot {
+		t.Fatal("both algorithms give the same root")
+	}
+
+	for name, got := range map[string][32]byte{
+		"explicit sha256":            root(NewDynSsz(nil), WithHashAlgorithm(hasher.SHA256)),
+		"sha256 instance default":    root(NewDynSsz(nil, WithDefaultHashAlgorithm(hasher.SHA256))),
+		"call overrides instance":    root(NewDynSsz(nil, WithDefaultHashAlgorithm(secondHash)), WithHashAlgorithm(hasher.SHA256)),
+		"nil algorithm keeps sha256": root(NewDynSsz(nil), WithHashAlgorithm(nil)),
+	} {
+		if got != shaRoot {
+			t.Errorf("%s: root %x, want the sha256 root %x", name, got, shaRoot)
+		}
+	}
+	for name, got := range map[string][32]byte{
+		"instance default": root(NewDynSsz(nil, WithDefaultHashAlgorithm(secondHash))),
+		"no fast hash":     root(NewDynSsz(nil, WithNoFastHash()), second),
+		"native":           root(NewDynSsz(nil), WithHashAlgorithm(secondHash)),
+		"reflection":       root(NewDynSsz(nil, WithNoFastSsz(), WithNoDelegation()), second),
+		"async":            root(NewDynSsz(nil, WithAsyncHashing(0)), second),
+	} {
+		if got != secondRoot {
+			t.Errorf("%s: root %x, want the the second hash root %x", name, got, secondRoot)
+		}
+	}
+
+	// A hash of the caller's own is used like a built-in one.
+	custom, err := hasher.AlgorithmFor(func(dst, input []byte) error {
+		for i := 0; i+64 <= len(input); i += 64 {
+			sum := sha256.Sum256(input[i : i+64])
+			sum[0] ^= 0x40
+			copy(dst[i/2:], sum[:])
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("AlgorithmFor: %v", err)
+	}
+	customRoot := root(NewDynSsz(nil), WithHashAlgorithm(custom))
+	if customRoot == shaRoot || customRoot == secondRoot {
+		t.Error("a custom hash gives the root of a built-in one")
+	}
+	if got := root(NewDynSsz(nil, WithDefaultHashAlgorithm(custom), WithNoFastHash())); got != customRoot {
+		t.Errorf("custom instance default: root %x, want %x", got, customRoot)
+	}
+	customTree, err := NewDynSsz(nil).GetTree(value, WithHashAlgorithm(custom))
+	if err != nil || !bytes.Equal(customTree.Hash(), customRoot[:]) {
+		t.Errorf("custom tree root %x, %v; want %x", customTree.Hash(), err, customRoot)
+	}
+
+	// A container of two basic fields is the hash of its two chunks.
+	pair := struct{ A, B uint64 }{A: 1, B: 2}
+	got, err := NewDynSsz(nil).HashTreeRoot(&pair, second)
+	if err != nil {
+		t.Fatalf("HashTreeRoot: %v", err)
+	}
+	if want := secondHashPair([32]byte{1}, [32]byte{2}); got != want {
+		t.Errorf("two field container: root %x, want %x", got, want)
+	}
+}
+
+func TestHashTreeRootWithChecksWalkerAlgorithm(t *testing.T) {
+	ds := NewDynSsz(nil, WithDefaultHashAlgorithm(secondHash))
+	value := newHashAlgContainer()
+	want, err := ds.HashTreeRoot(value)
+	if err != nil {
+		t.Fatalf("HashTreeRoot: %v", err)
+	}
+
+	// A walker of the native counterpart computes the same hash.
+	hh := hasher.NewHasherWithAlgorithm(secondHash)
+	if err = ds.HashTreeRootWith(value, hh, WithHashAlgorithm(secondHash)); err != nil {
+		t.Fatalf("HashTreeRootWith a compatible walker: %v", err)
+	}
+	if got, rootErr := hh.HashRoot(); rootErr != nil || got != want {
+		t.Errorf("walker root %x, %v; want %x", got, rootErr, want)
+	}
+
+	// The walker decides: the instance default does not apply to it.
+	sha := hasher.NewHasher()
+	if err = ds.HashTreeRootWith(value, sha); err != nil {
+		t.Fatalf("HashTreeRootWith a sha256 walker: %v", err)
+	}
+	if got, rootErr := sha.HashRoot(); rootErr != nil || got == want {
+		t.Errorf("sha256 walker root %x, %v; want a root other than the the second hash one", got, rootErr)
+	}
+
+	for name, walker := range map[string]sszutils.HashWalker{
+		"hasher":  hasher.NewHasher(),
+		"wrapper": treeproof.NewWrapper(),
+	} {
+		err = ds.HashTreeRootWith(value, walker, WithHashAlgorithm(secondHash))
+		if !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+			t.Errorf("%s: err = %v, want ErrHashAlgorithmMismatch", name, err)
+		}
+	}
+}
+
+func TestGetTreeHashAlgorithm(t *testing.T) {
+	value := newHashAlgContainer()
+	second := WithHashAlgorithm(secondHash)
+	want, err := NewDynSsz(nil).HashTreeRoot(value, second)
+	if err != nil {
+		t.Fatalf("HashTreeRoot: %v", err)
+	}
+
+	for name, tc := range map[string]struct {
+		ds   *DynSsz
+		opts []CallOption
+	}{
+		"call option":      {NewDynSsz(nil), []CallOption{second}},
+		"instance default": {NewDynSsz(nil, WithDefaultHashAlgorithm(secondHash)), nil},
+		"no fast hash":     {NewDynSsz(nil, WithNoFastHash()), []CallOption{second}},
+		"native":           {NewDynSsz(nil), []CallOption{WithHashAlgorithm(secondHash)}},
+	} {
+		tree, treeErr := tc.ds.GetTree(value, tc.opts...)
+		if treeErr != nil {
+			t.Fatalf("%s: GetTree: %v", name, treeErr)
+		}
+		if !bytes.Equal(tree.Hash(), want[:]) {
+			t.Errorf("%s: tree root %x, want %x", name, tree.Hash(), want)
+		}
+
+		// Field C is the third of four fields: gindex 6. Its data tree is 12
+		// and holds 256 chunks, so its first chunk is 12*256.
+		proof, proofErr := tree.Prove(12 * 256)
+		if proofErr != nil {
+			t.Fatalf("%s: Prove: %v", name, proofErr)
+		}
+		ok, verifyErr := treeproof.VerifyProof(want[:], proof, treeproof.WithAlgorithm(secondHash))
+		if verifyErr != nil || !ok {
+			t.Errorf("%s: VerifyProof = %v, %v", name, ok, verifyErr)
+		}
+		if ok, verifyErr = treeproof.VerifyProof(want[:], proof); verifyErr != nil || ok {
+			t.Errorf("%s: VerifyProof as sha256 = %v, %v", name, ok, verifyErr)
+		}
+	}
+}
+
+// legacyRootStruct has a structure and hashes itself through the
+// argument-less method only, which returns a root no walk of it gives.
+type legacyRootStruct struct {
+	A uint64
+	B uint64
+}
+
+var legacyRootMarker = [32]byte{0xaa, 0xbb, 0xcc}
+
+func (l *legacyRootStruct) HashTreeRoot() ([32]byte, error) {
+	return legacyRootMarker, nil
+}
+
+// legacyRootCustom is a custom type that hashes itself through the
+// argument-less method only.
+type legacyRootCustom struct{ V [64]byte }
+
+func (c *legacyRootCustom) SizeSSZ() int                          { return 64 }
+func (c *legacyRootCustom) MarshalSSZ() ([]byte, error)           { return c.MarshalSSZTo(nil) }
+func (c *legacyRootCustom) MarshalSSZTo(b []byte) ([]byte, error) { return append(b, c.V[:]...), nil }
+func (c *legacyRootCustom) UnmarshalSSZ(b []byte) error {
+	copy(c.V[:], b)
+	return nil
+}
+
+func (c *legacyRootCustom) HashTreeRoot() ([32]byte, error) {
+	return legacyRootMarker, nil
+}
+
+// legacyRootSmallCustom is a custom type of 20 bytes that hashes itself
+// through the argument-less method only.
+type legacyRootSmallCustom struct{ V [20]byte }
+
+func (c *legacyRootSmallCustom) SizeSSZ() int                { return 20 }
+func (c *legacyRootSmallCustom) MarshalSSZ() ([]byte, error) { return c.MarshalSSZTo(nil) }
+func (c *legacyRootSmallCustom) MarshalSSZTo(b []byte) ([]byte, error) {
+	return append(b, c.V[:]...), nil
+}
+
+func (c *legacyRootSmallCustom) UnmarshalSSZ(b []byte) error {
+	copy(c.V[:], b)
+	return nil
+}
+
+func (c *legacyRootSmallCustom) HashTreeRoot() ([32]byte, error) {
+	return legacyRootMarker, nil
+}
+
+// legacyRootWord is a basic value that hashes itself through the
+// argument-less method only.
+type legacyRootWord uint64
+
+func (w *legacyRootWord) HashTreeRoot() ([32]byte, error) {
+	return legacyRootMarker, nil
+}
+
+// walkerRootCustom is a custom type that hashes itself into the walker it is
+// given.
+type walkerRootCustom struct{ legacyRootCustom }
+
+func (c *walkerRootCustom) HashTreeRootWith(hh sszutils.HashWalker) error {
+	idx := hh.StartTree(sszutils.TreeTypeNone)
+	hh.Append(c.V[:])
+	hh.Merkleize(idx)
+	return nil
+}
+
+// legacyRootSpecList is legacyRootStruct over a list whose limit is a spec
+// expression.
+type legacyRootSpecList struct {
+	L []uint64 `ssz-max:"8" dynssz-max:"MAX_ITEMS"`
+}
+
+func (l *legacyRootSpecList) HashTreeRoot() ([32]byte, error) {
+	return legacyRootMarker, nil
+}
+
+// A type with only an argument-less HashTreeRoot() and a limit expression is
+// walked under another hash whatever the expression resolves to: generated
+// code never hashes such a type by its method.
+func TestLegacyHashRootWithExpressionUnderAnotherHash(t *testing.T) {
+	second := WithHashAlgorithm(secondHash)
+	type plain struct {
+		L []uint64 `ssz-max:"8" dynssz-max:"MAX_ITEMS"`
+	}
+	type holder struct {
+		N uint64
+		L legacyRootSpecList
+	}
+	type plainHolder struct {
+		N uint64
+		L plain
+	}
+
+	// The limit equals the static one, and differs from it.
+	for _, limit := range []uint64{8, 9} {
+		ds := NewDynSsz(map[string]any{"MAX_ITEMS": limit})
+		want, err := ds.HashTreeRoot(&plainHolder{N: 1, L: plain{L: []uint64{2, 3}}}, second)
+		if err != nil {
+			t.Fatalf("limit %d: root of the plain structure: %v", limit, err)
+		}
+		got, err := ds.HashTreeRoot(&holder{N: 1, L: legacyRootSpecList{L: []uint64{2, 3}}}, second)
+		if err != nil || got != want {
+			t.Errorf("limit %d: root %x, %v; want %x", limit, got, err, want)
+		}
+	}
+}
+
+func TestLegacyHashRootUnderAnotherHash(t *testing.T) {
+	second := WithHashAlgorithm(secondHash)
+	ds := NewDynSsz(nil)
+
+	type structHolder struct {
+		N uint64
+		L legacyRootStruct
+	}
+	holder := &structHolder{N: 1, L: legacyRootStruct{A: 2, B: 3}}
+
+	// Under sha256 the method's root is the field's chunk.
+	got, err := ds.HashTreeRoot(holder)
+	if err != nil {
+		t.Fatalf("sha256 HashTreeRoot: %v", err)
+	}
+	if want := sha256Pair([32]byte{1}, legacyRootMarker); !bytes.Equal(got[:], want) {
+		t.Errorf("sha256 root %x, want %x", got, want)
+	}
+
+	// Under the second hash the method has no root to give, for a field and
+	// for the value itself. Without the fastssz methods the struct is walked.
+	if _, err = ds.HashTreeRoot(holder, second); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("the second hash root: err = %v, want ErrHashAlgorithmMismatch", err)
+	}
+	if _, err = ds.HashTreeRoot(&holder.L, second); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("the second hash root of the struct itself: err = %v, want ErrHashAlgorithmMismatch", err)
+	}
+	if _, err = ds.GetTree(holder, second); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("the second hash tree: err = %v, want ErrHashAlgorithmMismatch", err)
+	}
+	inner := secondHashPair([32]byte{2}, [32]byte{3})
+	got, err = NewDynSsz(nil, WithNoFastSsz()).HashTreeRoot(holder, second)
+	if want := secondHashPair([32]byte{1}, inner); err != nil || got != want {
+		t.Errorf("the second hash root without fastssz methods %x, %v; want %x", got, err, want)
+	}
+
+	// A custom type answers for its root whatever it does to produce it: its
+	// method is called under every algorithm.
+	type customHolder struct {
+		N uint64
+		C legacyRootCustom `ssz-type:"custom" ssz-size:"64"`
+	}
+	custom := &customHolder{N: 1}
+	if got, err = ds.HashTreeRoot(custom); err != nil || !bytes.Equal(got[:], sha256Pair([32]byte{1}, legacyRootMarker)) {
+		t.Errorf("sha256 root of a custom type %x, %v", got, err)
+	}
+	wantCustom := secondHashPair([32]byte{1}, legacyRootMarker)
+	if got, err = ds.HashTreeRoot(custom, second); err != nil || got != wantCustom {
+		t.Errorf("the second hash root of a custom type %x, %v; want %x", got, err, wantCustom)
+	}
+	tree, err := ds.GetTree(custom, second)
+	if err != nil || !bytes.Equal(tree.Hash(), wantCustom[:]) {
+		t.Errorf("the second hash tree of a custom type: %v", err)
+	}
+
+	// A root that takes no hashing is the same under every algorithm, so
+	// the method of a basic value is called as well.
+	type chunkHolder struct {
+		N uint64
+		C legacyRootSmallCustom `ssz-type:"custom" ssz-size:"20"`
+		W legacyRootWord
+	}
+	chunks := &chunkHolder{N: 1}
+	wantChunks := secondHashPair(secondHashPair([32]byte{1}, legacyRootMarker), secondHashPair(legacyRootMarker, [32]byte{}))
+	if got, err = ds.HashTreeRoot(chunks, second); err != nil || got != wantChunks {
+		t.Errorf("the second hash root of single-chunk children %x, %v; want %x", got, err, wantChunks)
+	}
+
+	// One that hashes into the walker follows the walker's algorithm.
+	type walkerHolder struct {
+		N uint64
+		C walkerRootCustom `ssz-type:"custom" ssz-size:"64"`
+	}
+	got, err = ds.HashTreeRoot(&walkerHolder{N: 1}, second)
+	if err != nil {
+		t.Fatalf("the second hash HashTreeRoot of a walker custom type: %v", err)
+	}
+	if want := secondHashPair([32]byte{1}, secondHashPair([32]byte{}, [32]byte{})); got != want {
+		t.Errorf("walker custom type root %x, want %x", got, want)
+	}
+}
+
+type hashDeclSecond struct {
+	A uint64
+	B []uint16 `ssz-max:"40"`
+}
+
+type hashDeclSHA struct {
+	A uint64
+	B []uint16 `ssz-max:"40"`
+}
+
+type hashDeclNone struct {
+	A uint64
+	B []uint16 `ssz-max:"40"`
+}
+
+type hashDeclSecondView struct {
+	A uint64
+	B []uint16 `ssz-max:"40"`
+}
+
+type hashDeclNoneView struct {
+	A uint64
+	B []uint16 `ssz-max:"40"`
+}
+
+type hashDeclInvalid struct {
+	A uint64
+}
+
+// hashDeclHolder declares no hash and nests a type that declares one.
+type hashDeclHolder struct {
+	Inner hashDeclSecond
+	C     uint64
+}
+
+var (
+	_ = sszutils.Annotate[hashDeclSecond](`ssz-hash:"sha512-256"`)
+	_ = sszutils.Annotate[hashDeclSHA](`ssz-hash:"sha256"`)
+	_ = sszutils.Annotate[hashDeclSecondView](`ssz-hash:"sha512-256"`)
+	_ = sszutils.Annotate[hashDeclInvalid](`ssz-hash:"unregistered"`)
+)
+
+// A type declares the hash of its own tree with ssz-hash. A call that names
+// an algorithm overrides the declaration, and the declaration overrides the
+// default of the instance; a nested type's declaration does not apply.
+func TestHashAnnotation(t *testing.T) {
+	secondValue := &hashDeclSecond{A: 5, B: []uint16{1, 2, 3}}
+	shaValue := &hashDeclSHA{A: 5, B: []uint16{1, 2, 3}}
+	plainValue := &hashDeclNone{A: 5, B: []uint16{1, 2, 3}}
+
+	plain := NewDynSsz(nil)
+	secondDefault := NewDynSsz(nil, WithDefaultHashAlgorithm(secondHash))
+	root := func(ds *DynSsz, value any, opts ...CallOption) [32]byte {
+		t.Helper()
+		r, err := ds.HashTreeRoot(value, opts...)
+		if err != nil {
+			t.Fatalf("HashTreeRoot: %v", err)
+		}
+		return r
+	}
+	shaRoot := root(plain, plainValue, WithHashAlgorithm(hasher.SHA256))
+	secondRoot := root(plain, plainValue, WithHashAlgorithm(secondHash))
+
+	for name, tc := range map[string]struct {
+		got, want [32]byte
+	}{
+		"declared the second hash":                      {root(plain, secondValue), secondRoot},
+		"declared sha256":                               {root(plain, shaValue), shaRoot},
+		"no declaration":                                {root(plain, plainValue), shaRoot},
+		"declared sha256, the second hash instance":     {root(secondDefault, shaValue), shaRoot},
+		"no declaration, the second hash instance":      {root(secondDefault, plainValue), secondRoot},
+		"declared the second hash, call names sha256":   {root(plain, secondValue, WithHashAlgorithm(hasher.SHA256)), shaRoot},
+		"declared sha256, call names the second hash":   {root(plain, shaValue, WithHashAlgorithm(secondHash)), secondRoot},
+		"declared the second hash, no fast hash":        {root(NewDynSsz(nil, WithNoFastHash()), secondValue), secondRoot},
+		"declared the second hash, reflection":          {root(NewDynSsz(nil, WithNoDelegation(), WithNoFastSsz()), secondValue), secondRoot},
+		"view declares the second hash":                 {root(plain, plainValue, WithViewDescriptor((*hashDeclSecondView)(nil))), secondRoot},
+		"view declares none, data type sha256":          {root(secondDefault, shaValue, WithViewDescriptor((*hashDeclNoneView)(nil))), shaRoot},
+		"view declares the second hash over sha256":     {root(plain, shaValue, WithViewDescriptor((*hashDeclSecondView)(nil))), secondRoot},
+		"value form of a declared the second hash type": {root(plain, *secondValue), secondRoot},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: root %x, want %x", name, tc.got, tc.want)
+		}
+	}
+
+	// The declaration of a nested type does not apply.
+	holder := &hashDeclHolder{Inner: *secondValue, C: 1}
+	var pair [64]byte
+	copy(pair[:32], shaRoot[:])
+	pair[32] = 1
+	if want := sha256.Sum256(pair[:]); root(plain, holder) != want {
+		t.Errorf("a nested declaration changed the root: %x, want %x", root(plain, holder), want)
+	}
+
+	// The tree of a type is built with the hash it declares.
+	tree, err := plain.GetTree(secondValue)
+	if err != nil || [32]byte(tree.Hash()) != secondRoot || !tree.Algorithm().Compatible(secondHash) {
+		t.Errorf("GetTree of a declared the second hash type: root %x, %v", tree.Hash(), err)
+	}
+
+	// A walker the caller supplies carries its own algorithm.
+	hh := hasher.SHA256.Pool().Get()
+	defer hasher.SHA256.Pool().Put(hh)
+	if err = plain.HashTreeRootWith(secondValue, hh); err != nil {
+		t.Fatalf("HashTreeRootWith: %v", err)
+	}
+	if got, rootErr := hh.HashRoot(); rootErr != nil || got != shaRoot {
+		t.Errorf("a SHA256 walker over a declared the second hash type: root %x, %v; want %x", got, rootErr, shaRoot)
+	}
+
+	// A hash no Algorithm is registered for is refused.
+	invalid := &hashDeclInvalid{A: 1}
+	if _, err = plain.HashTreeRoot(invalid); !errors.Is(err, sszutils.ErrInvalidTag) {
+		t.Errorf("HashTreeRoot of a type with an unknown hash: err = %v, want ErrInvalidTag", err)
+	}
+	if _, err = plain.GetTree(invalid); !errors.Is(err, sszutils.ErrInvalidTag) {
+		t.Errorf("GetTree of a type with an unknown hash: err = %v, want ErrInvalidTag", err)
+	}
+	if _, err = plain.HashTreeRoot(plainValue, WithViewDescriptor((*hashDeclInvalid)(nil))); !errors.Is(err, sszutils.ErrInvalidTag) {
+		t.Errorf("a view type with an unknown hash: err = %v, want ErrInvalidTag", err)
+	}
+	// A call that names its algorithm does not ask the type.
+	if _, err = plain.HashTreeRoot(invalid, WithHashAlgorithm(hasher.SHA256)); err != nil {
+		t.Errorf("an unknown hash under a call that names its algorithm: %v", err)
+	}
 }

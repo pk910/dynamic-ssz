@@ -147,8 +147,25 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 				return nil
 			}
 
-			if hasher, ok := sourceValuePtr.Interface().(sszutils.FastsszHashRoot); ok {
-				hashBytes, err := hasher.HashTreeRoot()
+			// The argument-less HashTreeRoot computes its root on its own,
+			// with SHA256. A custom type answers for its root whatever it
+			// does to produce it, and a root that takes no hashing is the
+			// same under every hash. Any other type is hashed under another
+			// hash by its spec-aware method, which takes the walker, and has
+			// no root there without one. A type with a size or limit
+			// expression is not one generated code hashes by this method, so
+			// it is walked there as generated code walks it.
+			rootHasher, ok := sourceValuePtr.Interface().(sszutils.FastsszHashRoot)
+			if ok && sourceType.SszType != ssztypes.SszCustomType && !sourceType.RootIsChunk() &&
+				!hasher.AlgorithmOf(hh).Compatible(hasher.SHA256) {
+				hasExpr := sourceType.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0
+				if !useDynamicHashRoot && !hasExpr {
+					return sszutils.NewSszErrorf(sszutils.ErrHashAlgorithmMismatch, "%s has only an argument-less HashTreeRoot(), which hashes with SHA256", sourceType.Type)
+				}
+				ok = false
+			}
+			if ok {
+				hashBytes, err := rootHasher.HashTreeRoot()
 				if err != nil {
 					return fmt.Errorf("failed HashTreeRoot: %w", err)
 				}
@@ -656,6 +673,19 @@ func (ctx *ReflectionCtx) buildRootFromVector(sourceType *ssztypes.TypeDescripto
 	vecLen := sourceType.Len
 	if vecLen > math.MaxInt {
 		return sszutils.ErrPlatformOverflowWidthFn("vector length", uint64(sourceType.Len))
+	}
+
+	// A full byte vector is put as it is, as the generated code does: its root
+	// is the same, without a scope of its own, and a value of fewer than 32
+	// bytes inside a packed scope leaves its packed bytes, as a delegate must.
+	// An array is never shorter than its vector, but must be addressable to be
+	// read in place; a slice must hold exactly the vector.
+	isArray := sourceValue.Kind() == reflect.Array
+	if sourceType.GoTypeFlags&(ssztypes.GoTypeFlagIsByteArray|ssztypes.GoTypeFlagIsString) == ssztypes.GoTypeFlagIsByteArray &&
+		sourceType.BitSize == 0 && vecLen > 0 &&
+		(isArray && sourceValue.CanAddr() || !isArray && sourceValue.Len() == int(vecLen)) {
+		hh.PutBytes(sourceValue.Bytes()[:vecLen])
+		return nil
 	}
 
 	packed := packedElemSize(sourceType.ElemDesc) > 0

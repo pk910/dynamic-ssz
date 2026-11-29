@@ -19,8 +19,9 @@ var (
 	ErrUnexpectedEOF = fmt.Errorf("unexpected end of SSZ")
 
 	// ErrNegativeRead is returned when an io.Reader violates the io.Reader
-	// contract by reporting a negative byte count.
-	ErrNegativeRead = fmt.Errorf("reader returned negative byte count")
+	// contract by reporting a negative byte count, or more bytes than the
+	// buffer it was given.
+	ErrNegativeRead = fmt.Errorf("reader returned an invalid byte count")
 
 	// ErrOffset is returned when an SSZ offset is out of range, does not
 	// monotonically increase, or a field does not consume exactly the
@@ -77,6 +78,12 @@ var (
 	// depth; the bound turns what would be an unrecoverable stack overflow into
 	// an error the caller can handle. See WithMaxNestingDepth.
 	ErrMaxDepthExceeded = fmt.Errorf("maximum nesting depth exceeded")
+
+	// ErrHashAlgorithmMismatch is returned when a call names a hash algorithm
+	// other than the one the given hash walker compresses with, and when a
+	// type that offers only an argument-less HashTreeRoot(), which hashes
+	// with SHA256, is hashed by a walker of another hash.
+	ErrHashAlgorithmMismatch = fmt.Errorf("hash walker compresses with another hash algorithm")
 
 	// ErrBitlistNotTerminated is an alias for ErrInvalidValueRange,
 	// retained for backward compatibility. New code should use
