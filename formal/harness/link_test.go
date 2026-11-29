@@ -99,7 +99,7 @@ func TestOracleLink(t *testing.T) {
 	rd := bufio.NewReaderSize(stdout, 1<<20)
 	wr := bufio.NewWriterSize(stdin, 1<<20)
 
-	eng := newEngineSet(nil)
+	base := newEngineSet(nil)
 
 	// ask returns the certified Lean decoder's verdict for the given type
 	// name and bytes, plus the certified hash tree root on accepts;
@@ -128,128 +128,140 @@ func TestOracleLink(t *testing.T) {
 		return false, ""
 	}
 
-	checked := 0
-	perType := map[string]int{}
-	for _, vec := range vectors {
-		reg, ok := Registries[vec.Dir]
-		if !ok {
-			continue
+	for _, a := range linkAlgorithms(t) {
+		fmt.Fprintf(wr, "A %s\n", a.name)
+		if err := wr.Flush(); err != nil {
+			t.Fatalf("write to oracle: %v", err)
 		}
-		entry, ok := reg[vec.TypeName]
-		if !ok {
-			continue
+		if line, err := rd.ReadString('\n'); err != nil || strings.TrimSpace(line) != "OK" {
+			t.Fatalf("oracle refused algorithm %s: %q %v", a.name, line, err)
 		}
-		goName := reflect.TypeOf(entry.New()).Elem().Name()
-		// Standalone generic union aliases cannot carry generated methods
-		// (Go limitation); they are certified through container fields.
-		if strings.Contains(goName, "[") {
-			continue
-		}
-
-		var raw []byte
-		if vec.RejectionReason != "" {
-			raw = mustHex(t, vec.RawBytes)
-		} else {
-			raw = mustHex(t, vec.Serialized)
-		}
-
-		ctx := vec.Dir + "/" + vec.TestID + " " + goName
-		fail := failer(t, ctx)
-		goAccept, decoded := eng.decodePaths(fail, entry.New, raw)
-		oracleAccept, leanRoot := ask(goName, raw)
-		if goAccept != oracleAccept {
-			t.Errorf("VERDICT DIVERGENCE %s: go=%v lean=%v (bytes 0x%s)", ctx, goAccept, oracleAccept, shortHex(raw))
-		}
-		if goAccept && oracleAccept {
-			eng.rootPaths(fail, decoded, leanRoot)
-		}
-		checked++
-		perType[goName]++
-	}
-
-	// Phase 2: generative coverage. Every certified type gets random valid
-	// values drawn from its descriptor, boundary-biased (must be accepted by
-	// the oracle on every encoding path and root identically on every
-	// merkleization path), and byte mutations (verdict agreement on every
-	// decoding path).
-	subjects := certifiedSubjects(t)
-	names := make([]string, 0, len(subjects))
-	for _, sub := range subjects {
-		sub := sub
-		names = append(names, sub.name)
-		t.Run("gen/"+sub.name, func(t *testing.T) {
-			rapid.Check(t, func(rt *rapid.T) {
-				name := sub.name
-				v := sub.genValue(t, rt, eng)
-				fail := failer(t, "gen/"+name)
-				enc, ok := eng.encodePaths(fail, v)
+		eng := base.under(a)
+		t.Run(a.name, func(t *testing.T) {
+			checked := 0
+			perType := map[string]int{}
+			for _, vec := range vectors {
+				reg, ok := Registries[vec.Dir]
 				if !ok {
-					t.Fatalf("gen/%s: generated value is not encodable", name)
+					continue
 				}
-				accepted, leanRoot := ask(name, enc)
-				if !accepted {
-					t.Errorf("VERDICT DIVERGENCE gen/%s: lean rejects generated encoding 0x%s", name, shortHex(enc))
-				} else {
-					eng.rootPaths(fail, v, leanRoot)
-					if goAccept, decoded := eng.decodePaths(fail, sub.newFn, enc); !goAccept {
-						t.Errorf("VERDICT DIVERGENCE gen/%s: go rejects its own encoding 0x%s", name, shortHex(enc))
-					} else {
-						eng.rootPaths(fail, decoded, leanRoot)
-					}
+				entry, ok := reg[vec.TypeName]
+				if !ok {
+					continue
 				}
-				perType[name]++
-				checked++
+				goName := reflect.TypeOf(entry.New()).Elem().Name()
+				// Standalone generic union aliases cannot carry generated methods
+				// (Go limitation); they are certified through container fields.
+				if strings.Contains(goName, "[") {
+					continue
+				}
 
-				mut := mutateBytes(rt, enc)
-				mfail := failer(t, "gen-mut/"+name)
-				goAccept, mutDecoded := eng.decodePaths(mfail, sub.newFn, mut)
-				oracleAccept, mutRoot := ask(name, mut)
+				var raw []byte
+				if vec.RejectionReason != "" {
+					raw = mustHex(t, vec.RawBytes)
+				} else {
+					raw = mustHex(t, vec.Serialized)
+				}
+
+				ctx := vec.Dir + "/" + vec.TestID + " " + goName
+				fail := failer(t, ctx)
+				goAccept, decoded := eng.decodePaths(fail, entry.New, raw)
+				oracleAccept, leanRoot := ask(goName, raw)
 				if goAccept != oracleAccept {
-					t.Errorf("VERDICT DIVERGENCE gen/%s mutation: go=%v lean=%v (go: %v; bytes 0x%s)",
-						name, goAccept, oracleAccept, eng.goRefusal(sub.newFn, mut), shortHex(mut))
+					t.Errorf("VERDICT DIVERGENCE %s: go=%v lean=%v (bytes 0x%s)", ctx, goAccept, oracleAccept, shortHex(raw))
 				}
 				if goAccept && oracleAccept {
-					eng.rootPaths(mfail, mutDecoded, mutRoot)
+					eng.rootPaths(fail, decoded, leanRoot)
 				}
 				checked++
-			})
+				perType[goName]++
+			}
+
+			// Phase 2: generative coverage. Every certified type gets random valid
+			// values drawn from its descriptor, boundary-biased (must be accepted by
+			// the oracle on every encoding path and root identically on every
+			// merkleization path), and byte mutations (verdict agreement on every
+			// decoding path).
+			subjects := certifiedSubjects(t)
+			names := make([]string, 0, len(subjects))
+			for _, sub := range subjects {
+				sub := sub
+				names = append(names, sub.name)
+				t.Run("gen/"+sub.name, func(t *testing.T) {
+					rapid.Check(t, func(rt *rapid.T) {
+						name := sub.name
+						v := sub.genValue(t, rt, eng)
+						fail := failer(t, "gen/"+name)
+						enc, ok := eng.encodePaths(fail, v)
+						if !ok {
+							t.Fatalf("gen/%s: generated value is not encodable", name)
+						}
+						accepted, leanRoot := ask(name, enc)
+						if !accepted {
+							t.Errorf("VERDICT DIVERGENCE gen/%s: lean rejects generated encoding 0x%s", name, shortHex(enc))
+						} else {
+							eng.rootPaths(fail, v, leanRoot)
+							if goAccept, decoded := eng.decodePaths(fail, sub.newFn, enc); !goAccept {
+								t.Errorf("VERDICT DIVERGENCE gen/%s: go rejects its own encoding 0x%s", name, shortHex(enc))
+							} else {
+								eng.rootPaths(fail, decoded, leanRoot)
+							}
+						}
+						perType[name]++
+						checked++
+
+						mut := mutateBytes(rt, enc)
+						mfail := failer(t, "gen-mut/"+name)
+						goAccept, mutDecoded := eng.decodePaths(mfail, sub.newFn, mut)
+						oracleAccept, mutRoot := ask(name, mut)
+						if goAccept != oracleAccept {
+							t.Errorf("VERDICT DIVERGENCE gen/%s mutation: go=%v lean=%v (go: %v; bytes 0x%s)",
+								name, goAccept, oracleAccept, eng.goRefusal(sub.newFn, mut), shortHex(mut))
+						}
+						if goAccept && oracleAccept {
+							eng.rootPaths(mfail, mutDecoded, mutRoot)
+						}
+						checked++
+					})
+				})
+			}
+
+			// Phase 3: deterministic limit probes. Every list and bitlist type with a
+			// limit is decoded at limit−1, limit and limit+1 elements on every Go
+			// path; the verdicts must match the oracle's (and roots on accepts).
+			probeDS := reflectionInstance(nil)
+			probes := 0
+			for _, sub := range subjects {
+				for _, raw := range limitProbes(runtimeDescriptor(t, probeDS, sub.newFn)) {
+					fail := failer(t, "limit/"+sub.name)
+					goAccept, decoded := eng.decodePaths(fail, sub.newFn, raw)
+					oracleAccept, leanRoot := ask(sub.name, raw)
+					if goAccept != oracleAccept {
+						t.Errorf("VERDICT DIVERGENCE limit/%s: go=%v lean=%v (%d bytes, 0x%s)",
+							sub.name, goAccept, oracleAccept, len(raw), shortHex(raw))
+					}
+					if goAccept && oracleAccept {
+						eng.rootPaths(fail, decoded, leanRoot)
+					}
+					probes++
+					checked++
+				}
+			}
+			if probes == 0 {
+				t.Error("no limit probes: no certified list or bitlist type has a limit")
+			}
+			t.Logf("oracle link: %d limit probes", probes)
+
+			// Every generated (certified) type must have been exercised.
+			for _, name := range names {
+				if perType[name] == 0 {
+					t.Errorf("COVERAGE GAP: no oracle-link vector exercised %s", name)
+				}
+			}
+			if len(names) == 0 {
+				t.Error("no certified types")
+			}
+			t.Logf("oracle link (%s): %d vectors checked across %d/%d types", a.name, checked, len(perType), len(names))
 		})
 	}
-
-	// Phase 3: deterministic limit probes. Every list and bitlist type with a
-	// limit is decoded at limit−1, limit and limit+1 elements on every Go
-	// path; the verdicts must match the oracle's (and roots on accepts).
-	probeDS := reflectionInstance(nil)
-	probes := 0
-	for _, sub := range subjects {
-		for _, raw := range limitProbes(runtimeDescriptor(t, probeDS, sub.newFn)) {
-			fail := failer(t, "limit/"+sub.name)
-			goAccept, decoded := eng.decodePaths(fail, sub.newFn, raw)
-			oracleAccept, leanRoot := ask(sub.name, raw)
-			if goAccept != oracleAccept {
-				t.Errorf("VERDICT DIVERGENCE limit/%s: go=%v lean=%v (%d bytes, 0x%s)",
-					sub.name, goAccept, oracleAccept, len(raw), shortHex(raw))
-			}
-			if goAccept && oracleAccept {
-				eng.rootPaths(fail, decoded, leanRoot)
-			}
-			probes++
-			checked++
-		}
-	}
-	if probes == 0 {
-		t.Error("no limit probes: no certified list or bitlist type has a limit")
-	}
-	t.Logf("oracle link: %d limit probes", probes)
-
-	// Every generated (certified) type must have been exercised.
-	for _, name := range names {
-		if perType[name] == 0 {
-			t.Errorf("COVERAGE GAP: no oracle-link vector exercised %s", name)
-		}
-	}
-	if len(names) == 0 {
-		t.Error("no certified types")
-	}
-	t.Logf("oracle link: %d vectors checked across %d/%d types", checked, len(perType), len(names))
 }

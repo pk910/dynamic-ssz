@@ -49,12 +49,13 @@ const (
 	Wrapper
 	SelfRef // the root type itself (a recursive shape)
 	Custom  // a type serialized by its own methods (ssz-type:"custom"), N bytes, laid out like ByteVector[N]
+	Legacy  // Elem's shape behind a type whose own methods serialize it and hash it with SHA-256, offering no hash walker method
 )
 
 var kindNames = [...]string{"Bool", "Uint8", "Uint16", "Uint32", "Uint64", "Uint128", "Uint256",
 	"Int8", "Int16", "Int32", "Int64", "Float32", "Float64", "BigInt", "Time",
 	"ByteVector", "ByteList", "BitVector", "BitList", "ProgBitList", "Vector", "List", "ProgList",
-	"Container", "ProgContainer", "CompatUnion", "Union", "Optional", "OptionalList", "Wrapper", "SelfRef", "Custom"}
+	"Container", "ProgContainer", "CompatUnion", "Union", "Optional", "OptionalList", "Wrapper", "SelfRef", "Custom", "Legacy"}
 
 func (k Kind) String() string { return kindNames[k] }
 
@@ -104,6 +105,10 @@ type Shape struct {
 	// IllFormed marks a shape the SSZ specification declares illegal although
 	// dynamic-ssz accepts it; the spec oracle must refuse its declaration.
 	IllFormed bool
+	// HashDecl is the algorithm the shape's Go type declares with ssz-hash
+	// ("" for none). It applies only where the type is the root of what is
+	// hashed; the declaration of the shape (Decl, CertDecl) is unaffected.
+	HashDecl string
 }
 
 // Specs are the spec values the corpus is linked under. Every expression's
@@ -151,6 +156,8 @@ func (s *Shape) DeclStatic() string {
 // specification (so it has no EthLib declaration).
 func (s *Shape) Extended() bool {
 	switch s.Kind {
+	case Legacy:
+		return s.Elem.Extended()
 	case Int8, Int16, Int32, Int64, Float32, Float64, BigInt, Union, Optional:
 		return true
 	case Bool, Uint8, Uint16, Uint32, Uint64, Uint128, Uint256, Time, ByteVector, ByteList, BitVector, BitList, ProgBitList, SelfRef, Custom:
@@ -177,6 +184,9 @@ func (s *Shape) Extended() bool {
 
 // Variable reports whether the shape has a variable-size encoding.
 func (s *Shape) Variable() bool {
+	if s.Kind == Legacy {
+		return s.Elem.Variable()
+	}
 	switch s.Kind {
 	case ByteList, BitList, ProgBitList, List, ProgList, CompatUnion, Union, Optional, OptionalList, BigInt, SelfRef:
 		return true
@@ -199,6 +209,9 @@ func (s *Shape) Variable() bool {
 // SpecParametric reports whether the shape, or anything in it, carries a
 // spec-value expression.
 func (s *Shape) SpecParametric() bool {
+	if s.Kind == Legacy {
+		return s.Elem.SpecParametric()
+	}
 	if s.Spec != "" {
 		return true
 	}
@@ -250,6 +263,8 @@ func (s *Shape) CertUnrolled() []string {
 
 func (s *Shape) decl() string {
 	switch s.Kind {
+	case Legacy:
+		return s.Elem.decl()
 	case Bool:
 		return `{"kind":"Boolean"}`
 	case Uint8:
@@ -358,6 +373,8 @@ func (s *Shape) CertDecl() string {
 		return ""
 	}
 	switch s.Kind {
+	case Legacy:
+		return s.Elem.CertDecl()
 	case Int8:
 		return `{"kind":"Uint8","bits":8}`
 	case Int16:
@@ -447,6 +464,9 @@ func (s *Shape) CertDecl() string {
 
 // Recursive reports whether the shape refers to its root.
 func (s *Shape) Recursive() bool {
+	if s.Kind == Legacy {
+		return s.Elem.Recursive()
+	}
 	if s.Kind == SelfRef {
 		return true
 	}
@@ -509,6 +529,9 @@ const MaxUnroll = 8
 // derive its declaration (the methods carry the semantics), so the
 // declaration checks skip it and the link relies on the intended one.
 func (s *Shape) Opaque() bool {
+	if s.Kind == Legacy {
+		return s.Elem.Opaque()
+	}
 	if s.Kind == Custom {
 		return true
 	}
@@ -531,6 +554,68 @@ func (s *Shape) Opaque() bool {
 // CustomOf returns a custom type of n bytes.
 func CustomOf(n uint64) *Shape { return &Shape{Kind: Custom, N: n} }
 
+// LegacyOf returns s behind a legacy type: a type whose own methods
+// (MarshalSSZ, UnmarshalSSZ, SizeSSZ, HashTreeRoot) serialize it and hash it
+// with SHA-256, and which offers no hash walker method. A shape that cannot
+// stand alone as a Go type with methods is wrapped in a one-field container.
+func LegacyOf(s *Shape) *Shape {
+	if embedOnly(s) {
+		s = ContainerOf(s)
+	}
+	return &Shape{Kind: Legacy, Elem: s}
+}
+
+// WithHash returns s declaring the algorithm with ssz-hash on its Go type.
+func (s *Shape) WithHash(alg string) *Shape { c := *s; c.HashDecl = alg; return &c }
+
+// basicWidth is the serialized width of a basic kind, 0 for any other.
+func (s *Shape) basicWidth() uint64 {
+	switch s.Kind {
+	case Bool, Uint8, Int8:
+		return 1
+	case Uint16, Int16:
+		return 2
+	case Uint32, Int32, Float32:
+		return 4
+	case Uint64, Int64, Float64, Time:
+		return 8
+	case Uint128:
+		return 16
+	case Uint256:
+		return 32
+	default:
+		return 0
+	}
+}
+
+// RootIsChunk reports a shape whose hash tree root is its serialization
+// padded to one chunk, so that no hash is computed for it: a basic value, a
+// vector of basic values or a bit vector of up to 32 bytes, with no
+// spec-sized length (dynamic-ssz's TypeDescriptor.RootIsChunk: the root of
+// such a type is the same under every hash algorithm, so a child offering
+// only an argument-less HashTreeRoot is still hashed through it under
+// another algorithm).
+func (s *Shape) RootIsChunk() bool {
+	switch s.Kind {
+	case Legacy, Wrapper:
+		return s.Elem.RootIsChunk()
+	}
+	if s.Spec != "" {
+		return false
+	}
+	switch s.Kind {
+	case ByteVector:
+		return s.N <= 32
+	case BitVector:
+		return s.N <= 256
+	case Vector:
+		w := s.Elem.basicWidth()
+		return s.Elem.Spec == "" && w > 0 && s.N*w <= 32
+	default:
+		return s.basicWidth() > 0
+	}
+}
+
 // Describe renders the shape for a report.
 func (s *Shape) Describe() string {
 	var b strings.Builder
@@ -539,6 +624,12 @@ func (s *Shape) Describe() string {
 }
 
 func (s *Shape) describe(b *strings.Builder) {
+	if s.Kind == Legacy {
+		b.WriteString("Legacy(")
+		s.Elem.describe(b)
+		b.WriteString(")")
+		return
+	}
 	b.WriteString(s.Kind.String())
 	if s.Rep != RepDefault {
 		b.WriteString("/" + repNames[s.Rep])

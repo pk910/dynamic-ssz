@@ -31,64 +31,68 @@ func (o *specOracle) declare(name, declaration string) string {
 // particular — so its correctness is what makes the link generic.
 func TestSpecLinkInline(t *testing.T) {
 	o := startSpecOracle(t)
-	eng := newEngineSet(nil)
+	base := newEngineSet(nil)
 	rng := rand.New(rand.NewSource(20261113))
 	st := &specStats{}
 	declaredHere := 0
 
-	for _, sub := range certifiedSubjects(t) {
-		if !sub.spec {
-			continue
-		}
-		sub := sub
-		name := sub.name
-		inline := "I_" + name
-		desc, err := eng.refl.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(sub.newFn()).Elem(), nil, nil, nil)
-		if err != nil {
-			t.Fatalf("descriptor of %s: %v", name, err)
-		}
-		declaration, err := certlib.SpecJSON(desc)
-		if err != nil {
-			t.Fatalf("declaration of %s: %v", name, err)
-		}
-		if ans := o.declare(inline, declaration); ans != "OK" {
-			t.Fatalf("declare %s (%s): %s", name, declaration, ans)
-		}
-		declaredHere++
-		t.Run("inline/"+name, func(t *testing.T) {
-			parent := o.t
-			o.t = t
-			defer func() { o.t = parent }()
-			rapid.Check(t, func(rt *rapid.T) {
-				v := sub.genValue(t, rt, eng)
-				enc, ok := eng.encodePaths(failer(t, "inline/"+name), v)
-				if !ok {
-					t.Fatalf("inline/%s: generated value is not encodable", name)
-				}
-				accepted, specRoot := o.decode(inline, enc)
-				compiledAccepted, compiledRoot := o.decode(name, enc)
-				if accepted != compiledAccepted || specRoot != compiledRoot {
-					t.Errorf("DECLARATION DIVERGENCE %s: inline (%v, %s) vs compiled (%v, %s) on 0x%s",
-						name, accepted, specRoot, compiledAccepted, compiledRoot, shortHex(enc))
-				}
-				if !accepted {
-					t.Errorf("VERDICT DIVERGENCE inline/%s: spec rejects generated encoding 0x%s", name, shortHex(enc))
-				} else {
-					o.checkValue("inline", inline, v, enc, specRoot, eng, rng, st)
-				}
+	for _, a := range linkAlgorithms(t) {
+		o.algorithm(a.name)
+		eng := base.under(a)
+		for _, sub := range certifiedSubjects(t) {
+			if !sub.spec {
+				continue
+			}
+			sub := sub
+			name := sub.name
+			inline := "I_" + name
+			desc, err := eng.refl.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(sub.newFn()).Elem(), nil, nil, nil)
+			if err != nil {
+				t.Fatalf("descriptor of %s: %v", name, err)
+			}
+			declaration, err := certlib.SpecJSON(desc)
+			if err != nil {
+				t.Fatalf("declaration of %s: %v", name, err)
+			}
+			if ans := o.declare(inline, declaration); ans != "OK" {
+				t.Fatalf("declare %s (%s): %s", name, declaration, ans)
+			}
+			declaredHere++
+			t.Run(a.name+"/inline/"+name, func(t *testing.T) {
+				parent := o.t
+				o.t = t
+				defer func() { o.t = parent }()
+				rapid.Check(t, func(rt *rapid.T) {
+					v := sub.genValue(t, rt, eng)
+					enc, ok := eng.encodePaths(failer(t, "inline/"+name), v)
+					if !ok {
+						t.Fatalf("inline/%s: generated value is not encodable", name)
+					}
+					accepted, specRoot := o.decode(inline, enc)
+					compiledAccepted, compiledRoot := o.decode(name, enc)
+					if accepted != compiledAccepted || specRoot != compiledRoot {
+						t.Errorf("DECLARATION DIVERGENCE %s: inline (%v, %s) vs compiled (%v, %s) on 0x%s",
+							name, accepted, specRoot, compiledAccepted, compiledRoot, shortHex(enc))
+					}
+					if !accepted {
+						t.Errorf("VERDICT DIVERGENCE inline/%s: spec rejects generated encoding 0x%s", name, shortHex(enc))
+					} else {
+						o.checkValue("inline", inline, v, enc, specRoot, eng, rng, st)
+					}
 
-				mut := mutateBytes(rt, enc)
-				goAccept, mutDecoded := eng.decodePaths(failer(t, "inline-mut/"+name), sub.newFn, mut)
-				specAccept, mutRoot := o.decode(inline, mut)
-				if goAccept != specAccept {
-					t.Errorf("VERDICT DIVERGENCE inline/%s mutation: go=%v spec=%v (bytes 0x%s)",
-						name, goAccept, specAccept, shortHex(mut))
-				}
-				if goAccept && specAccept {
-					o.checkValue("inline-mut", inline, mutDecoded, mut, mutRoot, eng, rng, st)
-				}
+					mut := mutateBytes(rt, enc)
+					goAccept, mutDecoded := eng.decodePaths(failer(t, "inline-mut/"+name), sub.newFn, mut)
+					specAccept, mutRoot := o.decode(inline, mut)
+					if goAccept != specAccept {
+						t.Errorf("VERDICT DIVERGENCE inline/%s mutation: go=%v spec=%v (bytes 0x%s)",
+							name, goAccept, specAccept, shortHex(mut))
+					}
+					if goAccept && specAccept {
+						o.checkValue("inline-mut", inline, mutDecoded, mut, mutRoot, eng, rng, st)
+					}
+				})
 			})
-		})
+		}
 	}
 	t.Logf("inline spec link: %d declarations; %d values rooted, %d branches, %d multiproofs, %d refusals agreed",
 		declaredHere, st.vectors, st.proofs, st.multiproofs, st.refusedBoth)

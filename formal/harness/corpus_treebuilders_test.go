@@ -25,7 +25,7 @@ func chunksOf(b []byte) [][]byte {
 func leavesOf(chunks [][]byte) []*treeproof.Node {
 	out := make([]*treeproof.Node, len(chunks))
 	for i, c := range chunks {
-		out[i] = treeproof.NewNodeWithValue(c)
+		out[i] = treeproof.NewNodeWithValue(c) //nolint:staticcheck // the deprecated builders are what this test checks
 	}
 	return out
 }
@@ -42,7 +42,9 @@ func TestCorpusTreeBuilders(t *testing.T) {
 	eng := newEngineSet(typegen.Specs())
 	built := 0
 	for _, e := range entries {
-		if e.Recursive || e.Opaque {
+		// A type declaring its own algorithm (stage hash) is rooted under
+		// that algorithm, not the one the builders are given.
+		if e.Recursive || e.Opaque || e.HashDecl != "" {
 			continue
 		}
 		rt := reflect.TypeOf(e.New()).Elem()
@@ -75,45 +77,49 @@ func TestCorpusTreeBuilders(t *testing.T) {
 				if !ok {
 					return
 				}
-				want, err := eng.gen.HashTreeRoot(v)
-				if err != nil {
-					t.Fatalf("%s: HashTreeRoot: %v", e.Name, err)
-				}
-				root := hex.EncodeToString(want[:])
-				chunks := chunksOf(enc)
-				check := func(builder string, node *treeproof.Node, err error) {
+				for _, a := range linkAlgorithms(t) {
+					ea := eng.under(a)
+					opts := ea.treeOpts()
+					want, err := ea.gen.HashTreeRoot(v, ea.callOpts()...)
 					if err != nil {
-						t.Errorf("TREE BUILDER %s %s: %v", e.Name, builder, err)
-						return
+						t.Fatalf("%s: HashTreeRoot: %v", e.Name, err)
 					}
-					if got := hex.EncodeToString(node.Hash()); got != root {
-						t.Errorf("TREE BUILDER DIVERGENCE %s %s: built %s, engines %s", e.Name, builder, got, root)
+					root := hex.EncodeToString(want[:])
+					chunks := chunksOf(enc)
+					check := func(builder string, node *treeproof.Node, err error) {
+						if err != nil {
+							t.Errorf("TREE BUILDER %s %s (%s): %v", e.Name, builder, a.name, err)
+							return
+						}
+						if got := hex.EncodeToString(node.Hash()); got != root {
+							t.Errorf("TREE BUILDER DIVERGENCE %s %s (%s): built %s, engines %s", e.Name, builder, a.name, got, root)
+						}
 					}
-				}
-				switch mode {
-				case "vector":
-					// a fixed vector of basic elements: the tree over its chunks,
-					// padded to the power of two the builders take (as fastssz)
-					padded := chunks
-					for len(padded)&(len(padded)-1) != 0 || len(padded) == 0 {
-						padded = append(padded, make([]byte, 32))
+					switch mode {
+					case "vector":
+						// a fixed vector of basic elements: the tree over its chunks,
+						// padded to the power of two the builders take (as fastssz)
+						padded := chunks
+						for len(padded)&(len(padded)-1) != 0 || len(padded) == 0 {
+							padded = append(padded, make([]byte, 32))
+						}
+						n, err := treeproof.TreeFromChunks(padded, opts...) //nolint:staticcheck // the deprecated builders are what this test checks
+						check("TreeFromChunks", n, err)
+						n, err = treeproof.TreeFromNodes(leavesOf(chunks), len(padded), opts...) //nolint:staticcheck // the deprecated builders are what this test checks
+						check("TreeFromNodes", n, err)
+						n, err = treeproof.TreeFromNodes64(leavesOf(chunks), uint64(len(padded)), opts...) //nolint:staticcheck // the deprecated builders are what this test checks
+						check("TreeFromNodes64", n, err)
+					case "list":
+						elemSize := uint64(desc.ElemDesc.Size)
+						limitChunks := (desc.Limit*elemSize + 31) / 32
+						num := uint64(len(enc)) / elemSize
+						if limitChunks <= uint64(1<<31) {
+							n, err := treeproof.TreeFromNodesWithMixin(leavesOf(chunks), int(num), int(limitChunks), opts...) //nolint:staticcheck // the deprecated builders are what this test checks
+							check("TreeFromNodesWithMixin", n, err)
+						}
+						n, err := treeproof.TreeFromNodesWithMixin64(leavesOf(chunks), num, limitChunks, opts...) //nolint:staticcheck // the deprecated builders are what this test checks
+						check("TreeFromNodesWithMixin64", n, err)
 					}
-					n, err := treeproof.TreeFromChunks(padded)
-					check("TreeFromChunks", n, err)
-					n, err = treeproof.TreeFromNodes(leavesOf(chunks), len(padded))
-					check("TreeFromNodes", n, err)
-					n, err = treeproof.TreeFromNodes64(leavesOf(chunks), uint64(len(padded)))
-					check("TreeFromNodes64", n, err)
-				case "list":
-					elemSize := uint64(desc.ElemDesc.Size)
-					limitChunks := (desc.Limit*elemSize + 31) / 32
-					num := uint64(len(enc)) / elemSize
-					if limitChunks <= uint64(1<<31) {
-						n, err := treeproof.TreeFromNodesWithMixin(leavesOf(chunks), int(num), int(limitChunks))
-						check("TreeFromNodesWithMixin", n, err)
-					}
-					n, err := treeproof.TreeFromNodesWithMixin64(leavesOf(chunks), num, limitChunks)
-					check("TreeFromNodesWithMixin64", n, err)
 				}
 				built++
 			})

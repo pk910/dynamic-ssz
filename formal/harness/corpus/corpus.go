@@ -33,7 +33,19 @@ type Entry struct {
 	Opaque bool
 	// Views are the schema views of a container root (stage views).
 	Views []ViewEntry
-	New   func() any
+	// HashDecl is the algorithm the root type declares with ssz-hash (stage
+	// hash), "" for none; an unregistered name must make hashing fail.
+	HashDecl string
+	// Legacy: the root is a container whose first field is a legacy type —
+	// serialized and hashed (SHA-256) by its own methods, no hash walker
+	// method (stage legacy). RootIsChunk tells whether that field's root
+	// takes no hashing (so it is the same under every algorithm) and
+	// LegacySpec whether the field is spec-parametric (its static methods
+	// are then not used).
+	Legacy      bool
+	RootIsChunk bool
+	LegacySpec  bool
+	New         func() any
 }
 
 // ViewEntry is one schema view of a root: a struct with a subset or a
@@ -44,6 +56,8 @@ type ViewEntry struct {
 	Decl     string // "" if extended
 	CertDecl string
 	Extended bool
+	// HashDecl is the algorithm the view type declares with ssz-hash ("" for none).
+	HashDecl string
 	New      func() any // a nil pointer of the view type
 }
 

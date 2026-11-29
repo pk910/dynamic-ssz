@@ -428,3 +428,67 @@ func randomShape(rng *rand.Rand, depth int) *Shape {
 		}
 	}
 }
+
+// HashStage is the ssz-hash declaration axis: every leaf as a root declaring
+// keccak256 (H_), the leaf declaring keccak256 as the only field of a plain
+// container (HN_: a nested declaration is not used, the tree has one hash),
+// and a few leaves declaring an algorithm no one registered (Hx_: hashing
+// must fail).
+func HashStage() []*Root {
+	leaves := Leaves()
+	out := make([]*Root, 0, 5*len(leaves)+6)
+	for _, l := range leaves {
+		if l.IllFormed || l.Recursive() {
+			continue
+		}
+		// A shape that cannot stand alone as a Go type declares the algorithm
+		// on the container that holds it.
+		declared := l.WithHash("keccak256")
+		if embedOnly(l) {
+			declared = ContainerOf(l).WithHash("keccak256")
+		}
+		out = append(out, NewRoot(name("H", l.Label), declared, "hash"),
+			NewRoot(name("HN", l.Label), ContainerOf(declared, Basic(Uint8)), "hash"))
+	}
+	for _, l := range []*Shape{Basic(Uint64), Bytes(32), ListOf(Basic(Uint64), 8), BitListOf(16), ContainerOf(Basic(Uint8), Bytes(4)), ProgContainerOf([]int{0, 2}, Basic(Uint16), ListOf(Basic(Uint8), 4))} {
+		out = append(out, NewRoot(name("Hx", l.Describe()), l.WithHash("nosuch"), "hash"))
+	}
+	// Under a view the view type's declaration is read before the data
+	// type's: a plain root with a view declaring keccak256 (HV_), a root
+	// declaring keccak256 with a plain view (HVd_: the root's declaration
+	// applies), and a view declaring an unregistered name (HVx_).
+	for _, l := range leaves {
+		if l.Kind != Container || len(l.Fields) < 2 || l.Opaque() || l.Recursive() || l.SpecParametric() || l.IllFormed {
+			continue
+		}
+		prefix := &Shape{Kind: Container, Fields: append([]Field{}, l.Fields[:len(l.Fields)-1]...)}
+		r := NewRoot(name("HV", l.Label), l, "hash")
+		r.Views = []View{{Name: "V_" + r.Name, Shape: prefix, HashDecl: "keccak256"}}
+		rd := NewRoot(name("HVd", l.Label), l.WithHash("keccak256"), "hash")
+		rd.Views = []View{{Name: "V_" + rd.Name, Shape: prefix}}
+		rx := NewRoot(name("HVx", l.Label), l, "hash")
+		rx.Views = []View{{Name: "V_" + rx.Name, Shape: prefix, HashDecl: "nosuch"}}
+		out = append(out, r, rd, rx)
+	}
+	return out
+}
+
+// LegacyStage is the rule for a child that offers only an argument-less
+// HashTreeRoot: every leaf behind a legacy type as the first field of a
+// container (Lc_). Under SHA-256 the method is called; under another
+// algorithm the engines refuse the value unless the field's root takes no
+// hashing (RootIsChunk) or its static methods are not used (spec-parametric).
+func LegacyStage() []*Root {
+	leaves := Leaves()
+	out := make([]*Root, 0, len(leaves))
+	for _, l := range leaves {
+		if l.IllFormed || l.Recursive() {
+			continue
+		}
+		lg := LegacyOf(l)
+		r := NewRoot(name("Lc", l.Label), ContainerOf(lg, Basic(Uint8)), "legacy")
+		r.Legacy, r.RootIsChunk, r.LegacySpec = true, lg.RootIsChunk(), lg.SpecParametric()
+		out = append(out, r)
+	}
+	return out
+}

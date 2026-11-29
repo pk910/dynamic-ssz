@@ -112,6 +112,19 @@ finds are recorded in the verification project's issue log and gated as
 known issues until fixed, so the corpus stays a regression gate for
 everything else.
 
+Both models are stated for an arbitrary compression function, and both
+oracles hash with the one a request selects, so the link also runs under
+other algorithms than SHA-256 (`SSZ_ALGORITHMS`): SHA-256 through a
+caller-made function, SHA-256 over the children in swapped order (a
+synthetic algorithm that shares nothing with the default), and Keccak-256.
+Under each one the engines take the algorithm as a call option, as an
+instance default and in a caller-supplied walker, and the proofs are
+verified under it. Two further stages cover the `ssz-hash` declaration (a
+root declaring an algorithm, a nested declaration that is not used, a
+declaration on a view, an unregistered name) and the rule for a child that
+offers only an argument-less `HashTreeRoot` (called under SHA-256; under
+another algorithm refused unless its root takes no hashing).
+
 ## What the link checks
 
 For every certified type, on ssz-specs fixtures (when configured), on

@@ -176,6 +176,47 @@ of `hasher.go`/`async.go` that the Go hasher is held to call by call):
   basic collections. Library defects the corpus finds are listed in the
   verification project's ISSUES.md and gated as known issues until fixed.
 
+* **Any hash algorithm (PR 288).** Both models are stated for an
+  arbitrary compression function: `SszCert` reads the parent hash from a
+  `Merkle.HashAlg` instance (no theorem unfolds it, so every certificate
+  and combinator theorem holds for each instance), and EthLib's
+  merkleization takes a `Hasher` (its proof walk and branch verification,
+  written for SHA-256, are restated with the hasher threaded through in
+  `SszSpec.Hashed`, and under `sha256-generic` every answer of the copies
+  is checked against the originals). Both oracles take `A <algorithm>` and
+  answer the following requests under it: `sha256`, `sha256-swapped`
+  (SHA-256 over the children in swapped order — a synthetic second
+  algorithm sharing no node or zero root with the default, so a place that
+  still hashes with SHA-256 diverges at once) and `keccak256` (an in-house
+  Keccak-f[1600] in the certified model, EthLib's in the specification,
+  keccaktree on the Go side). `SSZ_ALGORITHMS` runs every link under the
+  listed algorithms: the engines take the algorithm as a call option
+  (`WithHashAlgorithm`), as an instance default (`WithDefaultHashAlgorithm`)
+  and in a caller-supplied walker, `GetTree`, `Prove`/`ProveMulti`,
+  `VerifyProof`/`VerifyMultiproof`, `Compress`/`Decompress` and the
+  deprecated tree builders take it through `treeproof.WithAlgorithm`, and
+  the generated `HashTreeRootWith`/`HashTreeRootWithDyn` walk under the
+  walker's algorithm; a walker of another algorithm than the call names is
+  refused, a branch of another algorithm does not verify under SHA-256, and
+  a call option is honoured over the instance default. Two corpus stages
+  cover the rules the PR adds: `hash` declares every leaf with
+  `ssz-hash:"keccak256"` as a root (the plain calls, `GetTree`, an instance
+  with another default and the generated argument-less methods answer the
+  keccak256 model root; a call option or a walker naming SHA-256 answers the
+  SHA-256 root), as a field of a plain container (a nested declaration is not
+  used: a tree has one hash), on a view type over a plain root and on a plain
+  view over a declaring root (the view type's declaration is read first, then
+  the data type's), and under an unregistered name (`ErrInvalidTag`);
+  `legacy` puts every leaf behind a type offering only an argument-less
+  `HashTreeRoot`: hashed through it under SHA-256, refused under keccak256
+  with `ErrHashAlgorithmMismatch` by both engines unless the leaf's root
+  takes no hashing (`RootIsChunk`: a basic value, a vector of basic values or
+  a bitvector of up to 32 bytes — the engines' predicate is checked against
+  the intended one on every leaf) or the leaf is spec-parametric (its static
+  methods are not used). `TestAlgorithmProperties` holds the
+  `hasher.Algorithm` handle to its zero-root chain, its families
+  (`Compatible`), its identity per function value, its names and the
+  reference pair hashes of Keccak-256.
 * **Every public API path, both engines.** `MarshalSSZ`, `MarshalSSZTo`,
   `MarshalSSZWriter` (also with a one-byte writer), `SizeSSZ`,
   `UnmarshalSSZ`, `UnmarshalSSZReader` with known and unknown size and with
@@ -244,6 +285,21 @@ copy of the tree and requires the links to kill it.
   branches), minimal 8,730 cases + 7,525 values (54,021 branches). Zero
   divergences beyond the gated findings L7, L9, L10, L11. The same matrix
   against the head of #288 merged with this branch gives the same result.
+* Under every algorithm (sha256, sha256-generic, sha256-swapped, keccak256;
+  2026-11-28, #288 merged): stage 1 180/180 — 83,445 values rooted, 299,173
+  branches, 58,775 multiproofs, 9,500 tree-builder trees; deleg 360/360 —
+  64,608 values, 230,893 branches; views 95 roots — 15,355 values; random
+  50/50 — 9,375 values; Ethereum link mainnet 5,820 cases + 29,300 generated
+  values (210,586 branches), minimal 34,920 cases + 30,100 values (216,318
+  branches); stage 2 761/761 under each of sha256-generic, sha256-swapped and
+  keccak256 (10,7xx values, ~60,000 branches each); stage 3 988/988 under
+  each of the four algorithms (9,4xx values, ~65,000 branches each); stage
+  hash 385 types
+  and stage legacy 179 types at 20 values each (every precedence rule and
+  every intended refusal). The certified types at full check counts under
+  all four algorithms: inline 31,954 values rooted, 142,341 branches,
+  22,140 multiproofs; spec link 12,600 vectors × 4; in-house link 14,227
+  vectors × 4. Zero divergences; no defect of #288 found.
 
 ## Findings
 
@@ -303,6 +359,8 @@ compiler; the Go toolchain.
 (cd formal/lean && lake build)                       # in-house proofs + oracles
 (cd formal/spec && lake exe cache get && lake build && lake build SszSpecTheorems)
 (cd formal/harness && go test -run 'TestOracleLink|TestSpecLink|TestExtendedEdgeCases|TestHasherAPILink' .)
+SSZ_ALGORITHMS=sha256,sha256-generic,sha256-swapped,keccak256 go test -run 'TestSpecLinkInline|TestOracleLink|TestSpecLink' ./formal/harness/
+./formal/corpus.sh hash,legacy                        # ssz-hash declarations, legacy children
 HASHER_TRACE_WALKS=3000 go test -tags dynssz_smallhash -run TestFormalTrace ./hasher/
 CONSENSUS_SPEC_TESTS_DIR=… go test -run TestEthLink ./formal/harness/   # tests/spectests/setup_test_data.sh
 python3 formal/mutation/run.py

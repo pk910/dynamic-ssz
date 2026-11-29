@@ -79,6 +79,14 @@ func (o *certOracle) ask(line string) string {
 	return text
 }
 
+// algorithm selects the compression function the oracle hashes every
+// following request with (`A <name>`).
+func (o *certOracle) algorithm(name string) {
+	if ans := o.ask("A " + name); ans != "OK" {
+		o.t.Fatalf("in-house oracle refused algorithm %s: %s", name, ans)
+	}
+}
+
 // declare submits a declaration (CertJSON spelling) for this session.
 func (o *certOracle) declare(name, declaration string) string {
 	if strings.ContainsAny(declaration, " \t\r\n") {

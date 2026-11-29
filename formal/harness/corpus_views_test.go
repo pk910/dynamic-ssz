@@ -20,6 +20,9 @@ func TestCorpusViews(t *testing.T) {
 	entries := corpusEntries(t)
 	var withViews int
 	for _, e := range entries {
+		if e.Stage == "hash" {
+			continue // the views declaring an algorithm are checked by TestCorpusHash
+		}
 		withViews += len(e.Views)
 	}
 	if withViews == 0 {
