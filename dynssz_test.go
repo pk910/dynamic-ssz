@@ -4815,7 +4815,7 @@ func TestOptionalVectorPaddingSizeAgreement(t *testing.T) {
 			}
 
 			var w bytes.Buffer
-			if err := ds.MarshalSSZWriter(tc.v, &w); err != nil {
+			if err = ds.MarshalSSZWriter(tc.v, &w); err != nil {
 				t.Fatalf("MarshalSSZWriter: %v", err)
 			}
 			if !bytes.Equal(w.Bytes(), enc) {
@@ -4850,7 +4850,7 @@ func TestOptionalVectorPaddingSizeAgreement(t *testing.T) {
 			}
 
 			var dst T
-			if err := ds.UnmarshalSSZ(&dst, enc); err != nil {
+			if err = ds.UnmarshalSSZ(&dst, enc); err != nil {
 				t.Fatalf("roundtrip decode: %v", err)
 			}
 			dstRoot, err := ds.HashTreeRoot(&dst)
