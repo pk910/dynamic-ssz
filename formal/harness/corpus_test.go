@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -110,6 +112,14 @@ func TestCorpusLink(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261113))
 	st := &specStats{}
 	linked := map[string]int{}
+	// The oracles walk lists of bytes; a value beyond corpusMaxOracle bytes
+	// (random shapes at depth 4 reach tens of megabytes) is held to the
+	// engines alone: round trip on every path and canonical re-encoding.
+	corpusMaxOracle := 1 << 20
+	if v, err := strconv.Atoi(os.Getenv("CORPUS_MAX_ORACLE")); err == nil && v > 0 {
+		corpusMaxOracle = v
+	}
+	enginesOnly := 0
 
 	for _, e := range entries {
 		e := e
@@ -142,9 +152,10 @@ func TestCorpusLink(t *testing.T) {
 			}
 		}
 		t.Run(e.Stage+"/"+e.Name, func(t *testing.T) {
+			parentO, parentC := o.t, c.t
 			o.t = t
 			c.t = t
-			defer func() { o.t = t; c.t = t }()
+			defer func() { o.t = parentO; c.t = parentC }()
 			ctx := e.Stage + "/" + e.Name
 			// inHouse holds the engines to the in-house certified codec:
 			// verdict agreement, and the root on every path; for spec-defined
@@ -171,6 +182,21 @@ func TestCorpusLink(t *testing.T) {
 				}
 				mut := mutateBytes(rt, enc)
 				goAccept, mutDecoded := eng.decodePaths(failer(t, ctx+" mutation"), e.New, mut)
+				if len(enc) > corpusMaxOracle {
+					okDec, back := eng.decodePaths(failer(t, ctx), e.New, enc)
+					if !okDec {
+						t.Errorf("ROUNDTRIP %s: engines reject their own encoding (%d bytes)", ctx, len(enc))
+					} else if diff := EqualNormalized(v, back); diff != "" {
+						t.Errorf("ROUNDTRIP %s: decoded value differs: %s", ctx, diff)
+					}
+					if goAccept {
+						if again, ok := eng.encodePaths(failer(t, ctx+" mutation re-encode"), mutDecoded); ok && !bytes.Equal(again, mut) {
+							t.Errorf("CANONICITY %s: accepted a %d-byte mutation that re-encodes differently", ctx, len(mut))
+						}
+					}
+					enginesOnly++
+					return
+				}
 				specRoot, mutRoot := "", ""
 				if sub.spec {
 					accepted, root := o.decode(e.Name, enc)
@@ -226,6 +252,6 @@ func TestCorpusLink(t *testing.T) {
 			}
 		})
 	}
-	t.Logf("corpus link: %d/%d types linked; %d values rooted, %d branches, %d multiproofs, %d refusals agreed",
-		len(linked), len(entries), st.vectors, st.proofs, st.multiproofs, st.refusedBoth)
+	t.Logf("corpus link: %d/%d types linked; %d values rooted, %d branches, %d multiproofs, %d refusals agreed; %d values beyond %d bytes held to the engines alone",
+		len(linked), len(entries), st.vectors, st.proofs, st.multiproofs, st.refusedBoth, enginesOnly, corpusMaxOracle)
 }
