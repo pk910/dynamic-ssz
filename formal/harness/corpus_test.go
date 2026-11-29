@@ -28,17 +28,6 @@ var knownIssues = map[string][]string{
 	"S1_Uint128Words":   {"generated/HashTreeRootWith"},
 	"W_S1_Uint128Words": {"generated/HashTreeRootWith"},
 	"H_Uint128Words":    {"generated/HashTreeRootWith"},
-	// L11: generated decoders copy a bitvector whose bit size is a spec value
-	// without checking its padding bits (minimal: CommitteeBits is 4 bits).
-	"minimal_ElectraAttestation":             {"bitvector padding bits are not zero"},
-	"minimal_ElectraAggregateAndProof":       {"bitvector padding bits are not zero"},
-	"minimal_ElectraSignedAggregateAndProof": {"bitvector padding bits are not zero"},
-	"minimal_FuluAttestation":                {"bitvector padding bits are not zero"},
-	"minimal_FuluAggregateAndProof":          {"bitvector padding bits are not zero"},
-	"minimal_FuluSignedAggregateAndProof":    {"bitvector padding bits are not zero"},
-	"minimal_GloasAttestation":               {"bitvector padding bits are not zero"},
-	"minimal_GloasAggregateAndProof":         {"bitvector padding bits are not zero"},
-	"minimal_GloasSignedAggregateAndProof":   {"bitvector padding bits are not zero"},
 }
 
 // corpusEntries returns the generated corpus, or skips.

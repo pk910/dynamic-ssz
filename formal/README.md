@@ -283,7 +283,7 @@ copy of the tree and requires the links to kill it.
   3,872 values; random 50/50 — 2,355 values; rec 8 roots by unrolling.
   Ethereum link: mainnet 1,455 cases + 7,325 generated values (52,566
   branches), minimal 8,730 cases + 7,525 values (54,021 branches). Zero
-  divergences beyond the gated findings L7, L9, L10, L11. The same matrix
+  divergences beyond the gated findings L7, L9, L10. The same matrix
   against the head of #288 merged with this branch gives the same result.
 * Under every algorithm (sha256, sha256-generic, sha256-swapped, keccak256;
   2026-11-28, #288 merged): stage 1 180/180 — 83,445 values rooted, 299,173
@@ -312,15 +312,13 @@ copy of the tree and requires the links to kill it.
   went unchecked, where the specification has `Bitvector[4]`. `EthCross.lean`
   proved the 18 affected declarations to differ from EthLib's; since #273
   declares the field `ssz-type:"bitvector" dynssz-bitsize:"MAX_COMMITTEES_PER_SLOT"`
-  it proves them equal, and the Ethereum link found the next layer (L11
-  below).
-* **Generated decoders do not check the padding bits of a spec-sized
-  bitvector (L11).** For a bitvector whose bit size is a spec value
-  (`dynssz-bitsize`), the generated `UnmarshalSSZDyn` copies the bytes
-  without checking the bits above the resolved size; under minimal the
-  reflection engine and both models refuse `0x15` for the 4-bit
-  `CommitteeBits`, the generated code accepts it. Found by `TestEthLink`
-  minimal; gated as a known issue.
+  it proves them equal.
+* **(Retracted.)** A report that generated decoders skip the padding-bit
+  check of a spec-sized bitvector came from a stale, gitignored
+  `tests/spectests/codegen/gen_ssz.go` on the machine running the Ethereum
+  link; freshly generated code checks the padding bits on both decoders.
+  The link is run against freshly generated spectests code
+  (`tests/spectests/codegen/generate.sh`), as CI does.
 * **Generated and reflection code pad a short slice-vector of optionals
   differently (L10).** A slice-backed vector shorter than declared is
   zero-padded; for optional (and optional-list) elements the generated code
@@ -362,6 +360,7 @@ compiler; the Go toolchain.
 SSZ_ALGORITHMS=sha256,sha256-generic,sha256-swapped,keccak256 go test -run 'TestSpecLinkInline|TestOracleLink|TestSpecLink' ./formal/harness/
 ./formal/corpus.sh hash,legacy                        # ssz-hash declarations, legacy children
 HASHER_TRACE_WALKS=3000 go test -tags dynssz_smallhash -run TestFormalTrace ./hasher/
+(cd tests/spectests/codegen && ./generate.sh)       # fresh generated code for the Ethereum types
 CONSENSUS_SPEC_TESTS_DIR=… go test -run TestEthLink ./formal/harness/   # tests/spectests/setup_test_data.sh
 python3 formal/mutation/run.py
 ```
