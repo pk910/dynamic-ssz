@@ -79,6 +79,12 @@ var (
 	// an error the caller can handle. See WithMaxNestingDepth.
 	ErrMaxDepthExceeded = fmt.Errorf("maximum nesting depth exceeded")
 
+	// ErrHashAlgorithmMismatch is returned when a call names a hash algorithm
+	// other than the one the given hash walker compresses with, and when a
+	// type that offers only an argument-less HashTreeRoot(), which hashes
+	// with SHA256, is hashed by a walker of another hash.
+	ErrHashAlgorithmMismatch = fmt.Errorf("hash walker compresses with another hash algorithm")
+
 	// ErrBitlistNotTerminated is an alias for ErrInvalidValueRange,
 	// retained for backward compatibility. New code should use
 	// ErrInvalidValueRange with a descriptive message instead.
