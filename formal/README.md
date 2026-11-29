@@ -299,7 +299,9 @@ copy of the tree and requires the links to kill it.
   every intended refusal). The certified types at full check counts under
   all four algorithms: inline 31,954 values rooted, 142,341 branches,
   22,140 multiproofs; spec link 12,600 vectors × 4; in-house link 14,227
-  vectors × 4. Zero divergences; no defect of #288 found.
+  vectors × 4; random shapes from eight seeds (2–9) under each algorithm,
+  ~2,300 values and ~15,000 branches per job, values beyond 256 KiB held to
+  the engines alone. Zero divergences; no defect of #288 found.
 
 ## Findings
 
