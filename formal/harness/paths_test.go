@@ -434,7 +434,9 @@ func (e *engineSet) decodePaths(fail pathFailure, newFn func() any, raw []byte) 
 				}{
 					{"buffer", func() sszutils.Decoder { return sszutils.NewBufferDecoder(raw) }, false},
 					{"stream", func() sszutils.Decoder { return sszutils.NewStreamDecoder(bytes.NewReader(raw), len(raw), 64) }, false},
-					{"stream-unknown", func() sszutils.Decoder { return sszutils.NewUnknownStreamDecoder(bytes.NewReader(raw), 64, unknownBound) }, len(raw) > unknownBound},
+					{"stream-unknown", func() sszutils.Decoder {
+						return sszutils.NewUnknownStreamDecoder(bytes.NewReader(raw), 64, unknownBound)
+					}, len(raw) > unknownBound},
 				}
 				for _, d := range decoders {
 					v := newFn()
