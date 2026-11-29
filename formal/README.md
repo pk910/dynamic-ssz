@@ -322,7 +322,7 @@ copy of the tree and requires the links to kill it.
   The link is run against freshly generated spectests code
   (`tests/spectests/codegen/generate.sh`), as CI does.
 * **Generated and reflection code pad a short slice-vector of optionals
-  differently (L10).** A slice-backed vector shorter than declared is
+  differently (L10; fixed by #291).** A slice-backed vector shorter than declared is
   zero-padded; for optional (and optional-list) elements the generated code
   pads with absent optionals, reflection with present zero values, so one
   value has two encodings. Found by the corpus misuse stage; gated.
