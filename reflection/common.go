@@ -119,11 +119,15 @@ func NewReflectionCtx(ds sszutils.DynamicSpecs, logCb func(format string, args .
 }
 
 // newZeroElem constructs the zero element used when a vector's Go value is
-// shorter than its declared length. Pointer elements need an allocated
-// (non-nil) value so the padding element is sized, serialized, and hashed as
-// a present zero element by every engine pass; a nil pointer would be treated
-// as an absent optional and give the passes different byte layouts.
+// shorter than its declared length. An optional or optional-list element pads
+// as its zero value, the nil pointer, which every engine pass sizes, serializes
+// and hashes as an absent optional. Any other pointer element gets an allocated
+// zero value.
 func newZeroElem(fieldType *ssztypes.TypeDescriptor) reflect.Value {
+	if fieldType.SszType == ssztypes.SszOptionalType || fieldType.SszType == ssztypes.SszOptionalListType {
+		return reflect.Zero(fieldType.Type)
+	}
+
 	if fieldType.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 {
 		return reflect.New(fieldType.Type.Elem())
 	}
