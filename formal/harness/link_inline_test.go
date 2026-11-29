@@ -59,8 +59,9 @@ func TestSpecLinkInline(t *testing.T) {
 			}
 			declaredHere++
 			t.Run(a.name+"/inline/"+name, func(t *testing.T) {
+				parent := o.t
 				o.t = t
-				defer func() { o.t = t }()
+				defer func() { o.t = parent }()
 				rapid.Check(t, func(rt *rapid.T) {
 					v := sub.genValue(t, rt, eng)
 					enc, ok := eng.encodePaths(failer(t, "inline/"+name), v)

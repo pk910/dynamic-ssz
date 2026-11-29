@@ -53,8 +53,9 @@ func TestCorpusViews(t *testing.T) {
 				}
 			}
 			t.Run("views/"+name, func(t *testing.T) {
+				parentO, parentC := o.t, c.t
 				o.t, c.t = t, t
-				defer func() { o.t, c.t = t, t }()
+				defer func() { o.t, c.t = parentO, parentC }()
 				opt := dynssz.WithViewDescriptor(view.New())
 				rapid.Check(t, func(rt *rapid.T) {
 					v := subject{name: e.Name, newFn: e.New}.genValue(t, rt, eng)

@@ -360,8 +360,9 @@ func TestSpecLink(t *testing.T) {
 		o.algorithm(a.name)
 		eng := base.under(a)
 		t.Run(a.name, func(t *testing.T) {
+			parent := o.t
 			o.t = t
-			defer func() { o.t = t }()
+			defer func() { o.t = parent }()
 			rng := rand.New(rand.NewSource(20261106))
 			st := &specStats{}
 			checked := 0
