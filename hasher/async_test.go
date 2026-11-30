@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	hashtree "github.com/pk910/hashtree-bindings"
 
@@ -1488,5 +1489,87 @@ func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest //
 			}
 			async.Reset()
 		}
+	}
+}
+
+// A run handed to a job leaves with the array it was written in: the hasher
+// goes on in another one, so the two share no memory while the job runs, and
+// the root is the synchronous one. A run with more in front of it than in it
+// is copied instead, and the hasher keeps its array.
+func TestAsyncRunLeavesWithItsArray(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	const elemChunks = 8
+	capElems := lazyFlushChunks / elemChunks
+
+	for _, tc := range []struct {
+		name     string
+		leading  int // chunks of the enclosing container in front of the list
+		handOver bool
+	}{
+		{"little in front of the run", 3, true},
+		{"more in front of the run than in it", lazyFlushChunks + 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var arrays []*byte // the hasher's array after each element that filled a run
+			var jobIn []*byte  // the input of the job that run went to
+			drive := func(hh *Hasher, n int, record bool) [32]byte {
+				outer := hh.StartTree(sszutils.TreeTypeNone)
+				for i := 0; i < tc.leading; i++ {
+					hh.PutUint64(uint64(i))
+				}
+				idx := hh.StartTree(sszutils.TreeTypeBinary)
+				for i := 0; i < n; i++ {
+					ci := hh.StartTree(sszutils.TreeTypeNone)
+					hh.PutBytes(smallValue(i, 0, 48))
+					for c := 1; c < elemChunks; c++ {
+						hh.PutUint64(uint64(i*elemChunks + c))
+					}
+					// The element that fills a run sends it off, either when it
+					// closes or with the collapse hint behind it.
+					before := &hh.buf[:1][0]
+					hh.Merkleize(ci)
+					if (i+1)%256 == 0 {
+						hh.Collapse()
+						if record && (i+1)%capElems == 0 && hh.jobCount > 0 {
+							arrays = append(arrays, before, &hh.buf[:1][0])
+							newest := &hh.jobRing[(hh.jobHead+hh.jobCount-1)%len(hh.jobRing)]
+							jobIn = append(jobIn, &newest.in[:1][0])
+						}
+					}
+				}
+				hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+				hh.Merkleize(outer)
+				root, err := hh.HashRoot()
+				if err != nil {
+					t.Fatalf("HashRoot: %v", err)
+				}
+				return root
+			}
+
+			n := 3*capElems + 100
+			want := drive(NewHasher(), n, false)
+
+			hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+			hh.SetAsyncHashing(true)
+			if got := drive(hh, n, true); got != want {
+				t.Fatalf("async root %x, want %x", got, want)
+			}
+			if len(jobIn) == 0 {
+				t.Fatalf("no run went to a job")
+			}
+			for i := range jobIn {
+				before, after := arrays[2*i], arrays[2*i+1]
+				if handedOver := before != after; handedOver != tc.handOver {
+					t.Errorf("run %d: array handed over = %v, want %v", i, handedOver, tc.handOver)
+				}
+				// The job never reduces inside the array the hasher holds.
+				start := uintptr(unsafe.Pointer(after))
+				if in := uintptr(unsafe.Pointer(jobIn[i])); in >= start && in < start+uintptr(cap(hh.buf)) {
+					t.Errorf("run %d: the job's input lies in the hasher's array", i)
+				}
+			}
+		})
 	}
 }

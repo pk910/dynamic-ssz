@@ -58,6 +58,13 @@ const (
 	// size ever needs allocating: wider regions reduce as a sequence of
 	// cap-sized jobs whose remainder carries over to the next round.
 	asyncBufSize = lazyFlushChunks * 32
+	// asyncSpareSize is the capacity job buffers are made with. A run
+	// handed to a job leaves with the array it was written in, and a job
+	// buffer becomes the hasher's (see enqueue): beyond the run itself it
+	// has room for an eighth of a run in front of the next one, which is
+	// the roots and holes a walk has there. A run with more in front of it
+	// is copied.
+	asyncSpareSize = asyncBufSize + asyncBufSize/8
 
 	// asyncCapDepth is the subtree depth a full cap-sized reduction
 	// produces: a lazyFlushChunks-wide run of leaves becomes one node at
@@ -120,7 +127,8 @@ func ensureAsyncRunner(st *asyncShared) {
 // whose hash function is safe for concurrent use (hashers created via
 // NewHasherWithHashFn, including the FastHasherPool). At most workers
 // reductions run concurrently, and job input memory is bounded by twice
-// workers pre-sized buffers. workers <= 0 disables async hashing.
+// workers pre-sized buffers of asyncSpareSize bytes. workers <= 0 disables
+// async hashing.
 //
 // Roots are unaffected: async and synchronous hashing produce identical
 // results. Peak buffer usage grows by up to a few megabytes per hasher
@@ -169,6 +177,11 @@ type asyncJob struct {
 	dstOff  int
 	outLen  int
 	tokened bool
+	// token is the buffer that goes back to the free list when the job is
+	// drained: the job's own input buffer, or, for a run that left with the
+	// hasher's array, that array when it is large enough to serve again and
+	// nil otherwise.
+	token []byte
 	// small holds the queued small reductions whose holes lie in the job's
 	// region, which began at buffer offset smallBase: the runner reduces
 	// them and writes their roots into in before it reduces the region. The
@@ -193,19 +206,40 @@ type asyncJob struct {
 // the semaphore admits no more jobs than there are runners.
 var asyncHandoff = make(chan *asyncJob, 64)
 
-// enqueueReduce copies buf[start:start+width*32] into an input buffer and
-// spawns a runner goroutine that reduces it pairwise, level by level, down
-// to outChunks chunks. The claimed job-ring slot records where drainJobs
-// must copy the result. width and outChunks must be powers of two with
+// enqueueReduce hands buf[start:start+width*32] to a runner goroutine that
+// reduces it pairwise, level by level, down to outChunks chunks, which
+// drainJobs copies to dstOff. The region is copied into an input buffer and
+// stays in place. width and outChunks must be powers of two with
 // outChunks < width. Blocks while all worker slots are busy.
 func (h *Hasher) enqueueReduce(st *asyncShared, start, width, outChunks, dstOff int) {
+	h.enqueue(st, start, width, outChunks, dstOff, false)
+}
+
+// enqueueRun hands the run buf[start:start+width*32] to a runner goroutine
+// that reduces it to outChunks chunks, and shrinks the buffer to a hole of
+// that size for the result, with whatever follows the run moved down behind
+// it.
+func (h *Hasher) enqueueRun(st *asyncShared, start, width, outChunks int) {
+	h.enqueue(st, start, width, outChunks, start, true)
+}
+
+// enqueue is the work of enqueueReduce and enqueueRun. A run normally ends the
+// buffer and has little in front of it, so it is not copied: the job takes
+// the array the run was written in, and the hasher goes on in the job buffer
+// it drew, with what preceded and followed the run copied over. The two never
+// share an array, so nothing the walk appends, moves or reallocates reaches
+// the bytes being reduced, and the result returns by offset when the job is
+// drained. A run with more around it than in it, and one drawn against a
+// buffer too small to continue in, is copied into the job buffer instead.
+func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, run bool) {
 	st.sem <- struct{}{}
 
 	// Getting a buffer or ring slot can drain an earlier job and re-raise its
-	// hash function's panic. The worker slot and the buffer token are shared
-	// by all hashers, so both are returned unless the job reached a runner.
+	// hash function's panic, and settling the small reductions can hash. The
+	// worker slot and the buffer token are shared by all hashers, so both are
+	// returned unless the job reached a runner.
 	var (
-		in        []byte
+		spare     []byte
 		tokened   bool
 		handedOff bool
 	)
@@ -213,24 +247,51 @@ func (h *Hasher) enqueueReduce(st *asyncShared, start, width, outChunks, dstOff 
 		if !handedOff {
 			<-st.sem
 			if tokened {
-				st.bufs <- in[:0]
+				st.bufs <- spare[:0]
 			}
 		}
 	}()
 
 	need := width * 32
-	in, tokened = h.getJobBuf(st, need)
-	in = in[:need]
-	copy(in, h.buf[start:start+need])
+	end := start + need
+	spare, tokened = h.getJobBuf(st, need)
+	h.settleSmallAcross(start, end)
 
+	// Nothing below hashes or drains, so the claimed slot always reaches a
+	// runner and the region is taken as the calls above left it.
 	slot := h.claimJobSlot(st)
 	slot.st = st
 	slot.fn = h.hash
-	slot.in = in
 	slot.dstOff = dstOff
 	slot.outLen = outChunks * 32
 	slot.tokened = tokened
-	h.carrySmall(slot, start, start+need)
+	h.carrySmall(slot, start, end)
+
+	switch holeEnd, tail := start+outChunks*32, max(len(h.buf)-end, 0); {
+	case !run:
+		slot.in = spare[:need]
+		slot.token = spare[:0]
+		copy(slot.in, h.buf[start:end])
+	case tokened && start+tail < need && cap(spare) >= holeEnd+tail+need:
+		h.shiftSmall(end, end-holeEnd)
+		old := h.buf
+		spare = spare[:holeEnd+tail]
+		copy(spare, old[:start])
+		copy(spare[holeEnd:], old[end:])
+		h.buf = spare
+		slot.in = old[start:end:end]
+		slot.token = nil
+		if cap(old) >= asyncSpareSize {
+			slot.token = old[:0]
+		}
+	default:
+		h.shiftSmall(end, end-holeEnd)
+		slot.in = spare[:need]
+		slot.token = spare[:0]
+		copy(slot.in, h.buf[start:end])
+		copy(h.buf[holeEnd:], h.buf[end:])
+		h.buf = h.buf[:holeEnd+tail]
+	}
 
 	if end := dstOff + outChunks*32; end > h.jobMaxEnd {
 		h.jobMaxEnd = end
@@ -293,13 +354,31 @@ func reduceAsyncJob(slot *asyncJob) {
 	}
 }
 
+// settleSmallAcross hashes everything queued when the hole of a small
+// reduction reaches across either end of buf[start:end]: such a hole belongs
+// neither to the region nor to what surrounds it. Holes are whole chunks of
+// the scope they sit in, so only a value put inside a packed scope does that.
+func (h *Hasher) settleSmallAcross(start, end int) {
+	if h.smallEnd <= start {
+		return
+	}
+	for class := range h.small {
+		off := h.small[class].off
+		lo := sort.SearchInts(off, start)
+		hi := sort.SearchInts(off, end)
+		if (lo > 0 && off[lo-1]+32 > start) || (hi > lo && off[hi-1]+32 > end) {
+			h.flushSmall()
+			return
+		}
+	}
+}
+
 // carrySmall hands the queued small reductions whose holes lie in
 // buf[start:end] to the job that reduces that region, so the runner hashes
 // them and the walk never does. A queue that lies in the region as a whole,
 // which is what a run of elements leaves, is swapped for the slot's empty one;
 // only a queue that also holds entries outside the region is split by copying.
-// A hole that reaches across either end of the region belongs to neither side,
-// so everything queued is hashed here instead and the job carries nothing.
+// No hole reaches across an end of the region (settleSmallAcross).
 func (h *Hasher) carrySmall(slot *asyncJob, start, end int) {
 	slot.smallBase = start
 	for class := range slot.small {
@@ -310,24 +389,16 @@ func (h *Hasher) carrySmall(slot *asyncJob, start, end int) {
 		return
 	}
 
-	var lo, hi [len(h.small)]int
-	for class := range h.small {
-		off := h.small[class].off
-		lo[class] = sort.SearchInts(off, start)
-		hi[class] = sort.SearchInts(off, end)
-		if (lo[class] > 0 && off[lo[class]-1]+32 > start) || (hi[class] > lo[class] && off[hi[class]-1]+32 > end) {
-			h.flushSmall()
-			return
-		}
-	}
-
 	h.smallEnd = 0
 	for class := range h.small {
 		q := &h.small[class]
 		c := &slot.small[class]
-		switch size := 64 << class; {
-		case hi[class] == lo[class]:
-		case lo[class] == 0 && hi[class] == len(q.off):
+		size := 64 << class
+		lo := sort.SearchInts(q.off, start)
+		hi := sort.SearchInts(q.off, end)
+		switch {
+		case hi == lo:
+		case lo == 0 && hi == len(q.off):
 			if cap(c.off) < cap(q.off) {
 				// The queue the hasher gets back holds what this one grew to,
 				// so it does not grow step by step again.
@@ -336,15 +407,30 @@ func (h *Hasher) carrySmall(slot *asyncJob, start, end int) {
 			}
 			*q, *c = *c, *q
 		default:
-			c.in = append(c.in, q.in[lo[class]*size:hi[class]*size]...)
-			c.off = append(c.off, q.off[lo[class]:hi[class]]...)
-			q.in = append(q.in[:lo[class]*size], q.in[hi[class]*size:]...)
-			q.off = append(q.off[:lo[class]], q.off[hi[class]:]...)
+			c.in = append(c.in, q.in[lo*size:hi*size]...)
+			c.off = append(c.off, q.off[lo:hi]...)
+			q.in = append(q.in[:lo*size], q.in[hi*size:]...)
+			q.off = append(q.off[:lo], q.off[hi:]...)
 		}
 		if n := len(q.off); n > 0 && q.off[n-1]+32 > h.smallEnd {
 			h.smallEnd = q.off[n-1] + 32
 		}
 	}
+}
+
+// shiftSmall moves the holes of the small reductions queued at or behind from
+// down by shift bytes, with the buffer bytes they lie in.
+func (h *Hasher) shiftSmall(from, shift int) {
+	if h.smallEnd <= from {
+		return
+	}
+	for class := range h.small {
+		off := h.small[class].off
+		for i := sort.SearchInts(off, from); i < len(off); i++ {
+			off[i] -= shift
+		}
+	}
+	h.smallEnd -= shift
 }
 
 // getJobBuf obtains a job input buffer of at least need bytes. It never
@@ -363,7 +449,7 @@ func (h *Hasher) getJobBuf(st *asyncShared, need int) ([]byte, bool) {
 			}
 			// Unmaterialized token: allocate the pre-sized buffer so it
 			// joins the reuse cycle at drain.
-			return make([]byte, asyncBufSize), true
+			return make([]byte, max(asyncSpareSize, need)), true
 		default:
 		}
 		if h.jobCount == 0 {
@@ -417,14 +503,12 @@ func (h *Hasher) finishOldestJob(copyResult bool) {
 		copy(h.buf[slot.dstOff:end], slot.in[:slot.outLen])
 	}
 	if slot.tokened {
-		// Tokened buffers always carry the pre-sized capacity: jobs are
-		// capped at the buffer size and tokens materialize at exactly that
-		// size, so the buffer itself is the token.
-		slot.st.bufs <- slot.in[:0]
+		slot.st.bufs <- slot.token
 	}
 	slot.st = nil
 	slot.fn = nil
 	slot.in = nil
+	slot.token = nil
 	h.jobHead = (h.jobHead + 1) % len(h.jobRing)
 	h.jobCount--
 	if copyResult {
@@ -539,15 +623,13 @@ func (h *Hasher) flushPendingAsync(st *asyncShared, layer *treeLayer) bool {
 		// A progressive layer gets element roots; a subtree node would be
 		// taken for a leaf by its close.
 		if layer.progressive {
-			h.enqueueReduce(st, start, lazyFlushChunks, batchElems, start)
-			h.compactAsyncRun(start, lazyFlushChunks, batchElems)
+			h.enqueueRun(st, start, lazyFlushChunks, batchElems)
 			layer.pendStart = start + batchElems*32
 		} else {
 			if !h.asyncRootCompatible(layer, start, nodeDepth) {
 				break
 			}
-			h.enqueueReduce(st, start, lazyFlushChunks, 1, start)
-			h.compactAsyncRun(start, lazyFlushChunks, 1)
+			h.enqueueRun(st, start, lazyFlushChunks, 1)
 			if !layer.collapsed {
 				layer.collapsed = true
 				layer.counts = [maxTreeDepth]uint32{}
@@ -603,8 +685,7 @@ func (h *Hasher) precollapseCapRun(st *asyncShared, layer *treeLayer) bool {
 	emitted := false
 	runStart := h.binaryRegionStart(layer) + int(layer.counts[asyncCapDepth])*32
 	for layer.counts[0] >= lazyFlushChunks {
-		h.enqueueReduce(st, runStart, lazyFlushChunks, 1, runStart)
-		h.compactAsyncRun(runStart, lazyFlushChunks, 1)
+		h.enqueueRun(st, runStart, lazyFlushChunks, 1)
 		layer.counts[0] -= lazyFlushChunks
 		layer.counts[asyncCapDepth]++
 		if asyncCapDepth > layer.maxDepth {
@@ -615,29 +696,4 @@ func (h *Hasher) precollapseCapRun(st *asyncShared, layer *treeLayer) bool {
 		emitted = true
 	}
 	return emitted
-}
-
-// compactAsyncRun shrinks a width-chunk run at start down to outChunks hole
-// chunks, moving any bytes appended after the run down to stay contiguous.
-func (h *Hasher) compactAsyncRun(start, width, outChunks int) {
-	runEnd := start + width*32
-	holeEnd := start + outChunks*32
-	if h.smallEnd > runEnd {
-		// Holes of small reductions still queued behind the run move with
-		// the bytes they lie in.
-		shift := runEnd - holeEnd
-		for class := range h.small {
-			off := h.small[class].off
-			for i := sort.SearchInts(off, runEnd); i < len(off); i++ {
-				off[i] -= shift
-			}
-		}
-		h.smallEnd -= shift
-	}
-	if tail := len(h.buf) - runEnd; tail > 0 {
-		copy(h.buf[holeEnd:], h.buf[runEnd:])
-		h.buf = h.buf[:holeEnd+tail]
-	} else {
-		h.buf = h.buf[:holeEnd]
-	}
 }
