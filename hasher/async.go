@@ -84,7 +84,17 @@ const (
 // strictly bounded.
 type asyncShared struct {
 	sem  chan struct{}
-	bufs chan []byte
+	bufs chan asyncSpare
+}
+
+// asyncSpare is a token of the free list: a job input buffer, nil before it
+// is first materialized, and the queues of small reductions the last job it
+// served carried, empty again. A hasher that hands its queues to a job goes
+// on with the ones of the token it drew, so the queues circulate with the
+// buffers and a hasher new to async hashing takes over grown ones.
+type asyncSpare struct {
+	buf   []byte
+	small [2]smallQueue
 }
 
 // asyncState points to the current shared state; nil means async hashing is
@@ -140,10 +150,10 @@ func EnableAsyncHashing(workers int) {
 	}
 	st := &asyncShared{
 		sem:  make(chan struct{}, workers),
-		bufs: make(chan []byte, 2*workers),
+		bufs: make(chan asyncSpare, 2*workers),
 	}
 	for range cap(st.bufs) {
-		st.bufs <- nil
+		st.bufs <- asyncSpare{}
 	}
 	asyncState.Store(st)
 	ensureAsyncRunner(st)
@@ -185,8 +195,9 @@ type asyncJob struct {
 	// small holds the queued small reductions whose holes lie in the job's
 	// region, which began at buffer offset smallBase: the runner reduces
 	// them and writes their roots into in before it reduces the region. The
-	// queues are the hasher's own, swapped for the ones the slot held, so a
-	// run's entries change hands without being copied.
+	// queues are the hasher's own, swapped for the ones of the token the job
+	// drew, so a run's entries change hands without being copied; they go
+	// back to the free list with the token.
 	small     [2]smallQueue
 	smallBase int
 	// panicked carries a panic raised by fn inside the runner to the hasher
@@ -230,7 +241,10 @@ func (h *Hasher) enqueueRun(st *asyncShared, start, width, outChunks int) {
 // share an array, so nothing the walk appends, moves or reallocates reaches
 // the bytes being reduced, and the result returns by offset when the job is
 // drained. A run with more around it than in it, and one drawn against a
-// buffer too small to continue in, is copied into the job buffer instead.
+// buffer too small to continue in, is copied into the job buffer instead. So
+// is a run in an array much larger than a job buffer: a walk that appended a
+// large value whole keeps the array it grew for it, where handing it over
+// would have it grow one again for the next such value.
 func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, run bool) {
 	st.sem <- struct{}{}
 
@@ -239,7 +253,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	// worker slot and the buffer token are shared by all hashers, so both are
 	// returned unless the job reached a runner.
 	var (
-		spare     []byte
+		spare     asyncSpare
 		tokened   bool
 		handedOff bool
 	)
@@ -247,7 +261,8 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 		if !handedOff {
 			<-st.sem
 			if tokened {
-				st.bufs <- spare[:0]
+				spare.buf = spare.buf[:0]
+				st.bufs <- spare
 			}
 		}
 	}()
@@ -265,20 +280,21 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	slot.dstOff = dstOff
 	slot.outLen = outChunks * 32
 	slot.tokened = tokened
-	h.carrySmall(slot, start, end)
+	h.carrySmall(slot, &spare.small, start, end)
 
+	buf := spare.buf
 	switch holeEnd, tail := start+outChunks*32, max(len(h.buf)-end, 0); {
 	case !run:
-		slot.in = spare[:need]
-		slot.token = spare[:0]
+		slot.in = buf[:need]
+		slot.token = buf[:0]
 		copy(slot.in, h.buf[start:end])
-	case tokened && start+tail < need && cap(spare) >= holeEnd+tail+need:
+	case tokened && start+tail < need && cap(buf) >= holeEnd+tail+need && cap(h.buf) <= 2*asyncSpareSize:
 		h.shiftSmall(end, end-holeEnd)
 		old := h.buf
-		spare = spare[:holeEnd+tail]
-		copy(spare, old[:start])
-		copy(spare[holeEnd:], old[end:])
-		h.buf = spare
+		buf = buf[:holeEnd+tail]
+		copy(buf, old[:start])
+		copy(buf[holeEnd:], old[end:])
+		h.buf = buf
 		slot.in = old[start:end:end]
 		slot.token = nil
 		if cap(old) >= asyncSpareSize {
@@ -286,8 +302,8 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 		}
 	default:
 		h.shiftSmall(end, end-holeEnd)
-		slot.in = spare[:need]
-		slot.token = spare[:0]
+		slot.in = buf[:need]
+		slot.token = buf[:0]
 		copy(slot.in, h.buf[start:end])
 		copy(h.buf[holeEnd:], h.buf[end:])
 		h.buf = h.buf[:holeEnd+tail]
@@ -375,16 +391,17 @@ func (h *Hasher) settleSmallAcross(start, end int) {
 
 // carrySmall hands the queued small reductions whose holes lie in
 // buf[start:end] to the job that reduces that region, so the runner hashes
-// them and the walk never does. A queue that lies in the region as a whole,
-// which is what a run of elements leaves, is swapped for the slot's empty one;
-// only a queue that also holds entries outside the region is split by copying.
-// No hole reaches across an end of the region (settleSmallAcross).
-func (h *Hasher) carrySmall(slot *asyncJob, start, end int) {
+// them and the walk never does. spare holds the empty queues of the token the
+// job drew. A queue that lies in the region as a whole, which is what a run of
+// elements leaves, goes to the job as it is and the hasher takes the spare
+// one in its place; a queue that also holds entries outside the region keeps
+// them, and the entries of the region are copied into the spare one. Either
+// way the job ends up with the token's queue or the hasher's, and returns it
+// with the token. No hole reaches across an end of the region
+// (settleSmallAcross).
+func (h *Hasher) carrySmall(slot *asyncJob, spare *[2]smallQueue, start, end int) {
 	slot.smallBase = start
-	for class := range slot.small {
-		slot.small[class].in = slot.small[class].in[:0]
-		slot.small[class].off = slot.small[class].off[:0]
-	}
+	slot.small = *spare
 	if h.smallEnd <= start {
 		return
 	}
@@ -399,12 +416,6 @@ func (h *Hasher) carrySmall(slot *asyncJob, start, end int) {
 		switch {
 		case hi == lo:
 		case lo == 0 && hi == len(q.off):
-			if cap(c.off) < cap(q.off) {
-				// The queue the hasher gets back holds what this one grew to,
-				// so it does not grow step by step again.
-				c.in = make([]byte, 0, cap(q.in))
-				c.off = make([]int, 0, cap(q.off))
-			}
 			*q, *c = *c, *q
 		default:
 			c.in = append(c.in, q.in[lo*size:hi*size]...)
@@ -440,20 +451,20 @@ func (h *Hasher) shiftSmall(from, shift int) {
 // a last resort (all tokens held by other hashers) takes an untracked
 // one-off buffer. An undersized token (oversized job) is also swapped for a
 // one-off, with the token restored as nil at drain.
-func (h *Hasher) getJobBuf(st *asyncShared, need int) ([]byte, bool) {
+func (h *Hasher) getJobBuf(st *asyncShared, need int) (asyncSpare, bool) {
 	for {
 		select {
-		case in := <-st.bufs:
-			if cap(in) >= need {
-				return in, true
+		case spare := <-st.bufs:
+			if cap(spare.buf) < need {
+				// Unmaterialized token: allocate the pre-sized buffer so it
+				// joins the reuse cycle at drain.
+				spare.buf = make([]byte, max(asyncSpareSize, need))
 			}
-			// Unmaterialized token: allocate the pre-sized buffer so it
-			// joins the reuse cycle at drain.
-			return make([]byte, max(asyncSpareSize, need)), true
+			return spare, true
 		default:
 		}
 		if h.jobCount == 0 {
-			return make([]byte, need), false
+			return asyncSpare{buf: make([]byte, need)}, false
 		}
 		h.drainOldestJob()
 	}
@@ -503,12 +514,18 @@ func (h *Hasher) finishOldestJob(copyResult bool) {
 		copy(h.buf[slot.dstOff:end], slot.in[:slot.outLen])
 	}
 	if slot.tokened {
-		slot.st.bufs <- slot.token
+		spare := asyncSpare{buf: slot.token, small: slot.small}
+		for class := range spare.small {
+			spare.small[class].in = spare.small[class].in[:0]
+			spare.small[class].off = spare.small[class].off[:0]
+		}
+		slot.st.bufs <- spare
 	}
 	slot.st = nil
 	slot.fn = nil
 	slot.in = nil
 	slot.token = nil
+	slot.small = [2]smallQueue{}
 	h.jobHead = (h.jobHead + 1) % len(h.jobRing)
 	h.jobCount--
 	if copyResult {

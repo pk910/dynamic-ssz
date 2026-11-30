@@ -1495,7 +1495,8 @@ func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest //
 // A run handed to a job leaves with the array it was written in: the hasher
 // goes on in another one, so the two share no memory while the job runs, and
 // the root is the synchronous one. A run with more in front of it than in it
-// is copied instead, and the hasher keeps its array.
+// is copied instead, and so is a run in an array much larger than a job
+// buffer; the hasher keeps its array then.
 func TestAsyncRunLeavesWithItsArray(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(2)
 	defer DisableAsyncHashing()
@@ -1506,10 +1507,12 @@ func TestAsyncRunLeavesWithItsArray(t *testing.T) { //nolint:paralleltest // asy
 	for _, tc := range []struct {
 		name     string
 		leading  int // chunks of the enclosing container in front of the list
+		grown    int // capacity the hasher's array has before the walk
 		handOver bool
 	}{
-		{"little in front of the run", 3, true},
-		{"more in front of the run than in it", lazyFlushChunks + 5, false},
+		{"little in front of the run", 3, 0, true},
+		{"more in front of the run than in it", lazyFlushChunks + 5, 0, false},
+		{"array much larger than a job buffer", 3, 8 * asyncSpareSize, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var arrays []*byte // the hasher's array after each element that filled a run
@@ -1552,6 +1555,9 @@ func TestAsyncRunLeavesWithItsArray(t *testing.T) { //nolint:paralleltest // asy
 			want := drive(NewHasher(), n, false)
 
 			hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+			if tc.grown > 0 {
+				hh.buf = make([]byte, 0, tc.grown)
+			}
 			hh.SetAsyncHashing(true)
 			if got := drive(hh, n, true); got != want {
 				t.Fatalf("async root %x, want %x", got, want)
@@ -1563,6 +1569,9 @@ func TestAsyncRunLeavesWithItsArray(t *testing.T) { //nolint:paralleltest // asy
 				before, after := arrays[2*i], arrays[2*i+1]
 				if handedOver := before != after; handedOver != tc.handOver {
 					t.Errorf("run %d: array handed over = %v, want %v", i, handedOver, tc.handOver)
+				}
+				if tc.grown > 0 && cap(hh.buf) != tc.grown {
+					t.Errorf("run %d: the hasher's array holds %d bytes, want the %d it had", i, cap(hh.buf), tc.grown)
 				}
 				// The job never reduces inside the array the hasher holds.
 				start := uintptr(unsafe.Pointer(after))

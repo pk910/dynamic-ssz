@@ -59,12 +59,34 @@ func NextPowerOfTwo(v uint64) uint64 {
 	return v
 }
 
-// HashUint64Slice appends the little-endian encoding of a uint64 slice directly
-// to a HashWalker's buffer. On little-endian architectures (x86, ARM64) this is
-// a single bulk memory copy, avoiding per-element AppendUint64 overhead.
-// Big-endian architectures append each element individually to keep the hashed
-// representation little-endian.
+// hashUint64Step is the number of values HashUint64Slice appends between two
+// collapse hints: a megabyte, which is the run a walker that reduces in the
+// background hands to one job.
+const hashUint64Step = 1 << 17
+
+// HashUint64Slice appends the little-endian encoding of a uint64 slice to the
+// scope the HashWalker has open for it. On little-endian architectures (x86,
+// ARM64) the values are copied as memory, avoiding per-element AppendUint64
+// overhead; big-endian architectures append each element individually to keep
+// the hashed representation little-endian.
+//
+// A slice longer than a megabyte is appended a megabyte at a time with a
+// collapse hint behind each piece. The walker then never holds more than a
+// piece of it unreduced, and one that reduces in the background hands every
+// piece to a job instead of reducing the slice itself when the scope closes.
+// The hint acts on the innermost open scope, so the slice has to be content
+// of that scope, as the elements of a list are.
 func HashUint64Slice[T ~uint64](hh HashWalker, s []T) {
+	for len(s) > hashUint64Step {
+		appendUint64Slice(hh, s[:hashUint64Step])
+		hh.Collapse()
+		s = s[hashUint64Step:]
+	}
+	appendUint64Slice(hh, s)
+}
+
+// appendUint64Slice appends the little-endian encoding of s in one piece.
+func appendUint64Slice[T ~uint64](hh HashWalker, s []T) {
 	if len(s) == 0 {
 		return
 	}

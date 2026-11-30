@@ -2756,3 +2756,72 @@ func TestHasherSmallReductionErrorOrder(t *testing.T) {
 		t.Fatalf("HashRoot err = %v, want %v", err, errSmall)
 	}
 }
+
+// A uint64 list longer than a piece, which HashUint64Slice appends with a
+// collapse hint behind each piece, has the root of the list appended whole,
+// with and without async hashing, on both sides of a piece boundary. The
+// hasher's array stays the size of a job buffer.
+func TestHasherUint64SlicePieces(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	const step = 1 << 17
+	for _, n := range []int{0, 1, 1000, step - 1, step, step + 1, 3*step + 12345} {
+		values := make([]uint64, n)
+		for i := range values {
+			values[i] = uint64(i)*0x9e3779b97f4a7c15 + 1
+		}
+		root := func(hh *Hasher, pieces bool) [32]byte {
+			outer := hh.StartTree(sszutils.TreeTypeNone)
+			hh.PutUint64(7)
+			idx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+			if pieces {
+				sszutils.HashUint64Slice(hh, values)
+			} else {
+				hh.Append(sszutils.MarshalUint64Slice(nil, values))
+			}
+			hh.MerkleizeWithMixin(idx, uint64(n), sszutils.CalculateLimit(1<<30, uint64(n), 8))
+			hh.Merkleize(outer)
+			got, err := hh.HashRoot()
+			if err != nil {
+				t.Fatalf("%d values: HashRoot: %v", n, err)
+			}
+			return got
+		}
+
+		want := root(NewHasher(), false)
+		if got := root(NewHasher(), true); got != want {
+			t.Errorf("%d values: root in pieces %x, want %x", n, got, want)
+		}
+		async := NewHasherWithHashFn(hashtree.HashByteSlice)
+		async.SetAsyncHashing(true)
+		if got := root(async, true); got != want {
+			t.Errorf("%d values: async root in pieces %x, want %x", n, got, want)
+		}
+		if n > step && cap(async.buf) > 2*asyncSpareSize {
+			t.Errorf("%d values: the hasher's array grew to %d bytes", n, cap(async.buf))
+		}
+
+		// PutUint64Array reduces the values where they are appended, inside
+		// whatever scope is open: no hint reaches that scope.
+		list := NewHasher()
+		outer := list.StartTree(sszutils.TreeTypeBinary)
+		list.PutUint64(7)
+		list.PutUint64Array(values, 1<<30)
+		list.Merkleize(outer)
+		got, err := list.HashRoot()
+		if err != nil {
+			t.Fatalf("%d values: PutUint64Array: %v", n, err)
+		}
+		ref := NewHasher()
+		outer = ref.StartTree(sszutils.TreeTypeBinary)
+		ref.PutUint64(7)
+		idx := ref.Index()
+		ref.Append(sszutils.MarshalUint64Slice(nil, values))
+		ref.MerkleizeWithMixin(idx, uint64(n), sszutils.CalculateLimit(1<<30, uint64(n), 8))
+		ref.Merkleize(outer)
+		if wantArr, _ := ref.HashRoot(); got != wantArr {
+			t.Errorf("%d values: PutUint64Array root %x, want %x", n, got, wantArr)
+		}
+	}
+}

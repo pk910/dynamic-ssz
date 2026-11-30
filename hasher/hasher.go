@@ -524,8 +524,11 @@ func (h *Hasher) PutRootVector(b [][]byte, maxCapacity ...uint64) error {
 // PutUint64Array appends an array of uint64 values and merkleizes them. If
 // maxCapacity is provided, the result includes a length mixin.
 func (h *Hasher) PutUint64Array(b []uint64, maxCapacity ...uint64) {
+	// The values are reduced right here, outside any scope of their own, so
+	// they are appended without the collapse hints HashUint64Slice gives the
+	// scope it appends to.
 	indx := len(h.buf)
-	sszutils.HashUint64Slice(h, b)
+	h.buf = sszutils.MarshalUint64Slice(h.buf, b)
 
 	if len(maxCapacity) == 0 {
 		h.internalMerkleize(indx)
@@ -679,11 +682,16 @@ func (h *Hasher) deferSmall(b []byte) {
 		class = 1
 	}
 	q := &h.small[class]
-	if q.off == nil {
-		// Room for one synchronous flush, so a hasher's first walk does not
-		// grow the queue step by step.
-		q.in = make([]byte, 0, smallFlushCount*(64<<class))
-		q.off = make([]int, 0, smallFlushCount)
+	if len(q.off) == cap(q.off) {
+		// A queue grows in two steps and not entry by entry: to one
+		// synchronous flush first, and with async hashing, where it holds
+		// the entries of a whole run, to a run of eight-chunk elements.
+		grown := smallFlushCount
+		if cap(q.off) >= grown {
+			grown = max(2*cap(q.off), lazyFlushChunks/8)
+		}
+		q.in = append(make([]byte, 0, grown*(64<<class)), q.in...)
+		q.off = append(make([]int, 0, grown), q.off...)
 	}
 	q.in = append(q.in, b...)
 	q.in = append(q.in, zeroBytes[:64<<class-len(b)]...)
