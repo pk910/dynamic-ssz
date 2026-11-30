@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1295,6 +1296,197 @@ func TestAsyncCollapseHintOnUndeclaredScope(t *testing.T) {
 		hh.SetAsyncHashing(true)
 		if got := walk(hh, n, true); got != want {
 			t.Errorf("%d elements: async root with hints %x != sync root %x", n, got, want)
+		}
+	}
+}
+
+// With async hashing the small values of a deferred run are reduced by the
+// background job that reduces the run: the walk hands them over with the
+// region and hashes none of them itself. Entries queued behind a handed-off
+// run keep pointing at their holes when the run shrinks.
+func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	const elemChunks = 8
+	capElems := lazyFlushChunks / elemChunks
+
+	drive := func(hh *Hasher, n, cadence int, put func(hh *Hasher, b []byte), check func(i int)) [32]byte {
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		for i := 0; i < n; i++ {
+			ci := hh.StartTree(sszutils.TreeTypeNone)
+			put(hh, smallValue(i, 0, 48))
+			put(hh, smallValue(i, 1, 96))
+			for c := 2; c < elemChunks; c++ {
+				hh.PutUint64(uint64(i*elemChunks + c))
+			}
+			hh.Merkleize(ci)
+			if (i+1)%cadence == 0 {
+				hh.Collapse()
+				if check != nil {
+					check(i + 1)
+				}
+			}
+		}
+		hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+		root, err := hh.HashRoot()
+		if err != nil {
+			t.Fatalf("HashRoot: %v", err)
+		}
+		return root
+	}
+
+	for _, tc := range []struct {
+		name       string
+		n, cadence int
+	}{
+		{"run of exactly one job", capElems, 256},
+		{"entries queued behind the job", 2*capElems + 1500, 1000},
+		{"several jobs and a remainder", 3*capElems + 77, 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := drive(NewHasher(), tc.n, tc.cadence,
+				func(hh *Hasher, b []byte) { hh.PutBytes(smallValueRoot(b)) }, nil)
+
+			// narrow counts the hash calls of one or two pairs made on the
+			// goroutine of the walk while the list is open.
+			var walking atomic.Bool
+			var narrow atomic.Int64
+			walker := curGoroutine()
+			hh := NewHasherWithHashFn(func(dst, src []byte) error {
+				if walking.Load() && len(src) <= 128 && curGoroutine() == walker {
+					narrow.Add(1)
+				}
+				return hashtree.HashByteSlice(dst, src)
+			})
+			hh.SetAsyncHashing(true)
+
+			handedOff := false
+			walking.Store(true)
+			got := drive(hh, tc.n, tc.cadence, func(hh *Hasher, b []byte) { hh.PutBytes(b) }, func(done int) {
+				if done%capElems == 0 {
+					// The whole run went to jobs, and its entries with it.
+					if hh.jobCount == 0 {
+						t.Errorf("no job outstanding after %d elements", done)
+					}
+					if queued := len(hh.small[0].off) + len(hh.small[1].off); queued != 0 {
+						t.Errorf("%d small reductions still queued after %d elements", queued, done)
+					}
+					handedOff = true
+				}
+				if done == tc.n-tc.n%tc.cadence {
+					walking.Store(false)
+				}
+			})
+			walking.Store(false)
+
+			if got != want {
+				t.Fatalf("root %x != root of the reduced values %x", got, want)
+			}
+			if tc.cadence == 256 && !handedOff {
+				t.Fatalf("the sequence never handed a full run to a job")
+			}
+			if n := narrow.Load(); n != 0 {
+				t.Errorf("the walk made %d narrow hash calls, want none", n)
+			}
+		})
+	}
+}
+
+// curGoroutine names the calling goroutine by the header line of its stack.
+func curGoroutine() string {
+	var buf [64]byte
+	header := buf[:runtime.Stack(buf[:], false)]
+	if end := bytes.IndexByte(header, '['); end > 0 {
+		header = header[:end]
+	}
+	return string(header)
+}
+
+// Random lists around the job size, of containers and of plain values, behind
+// a few small values of the enclosing container: with async hashing the root
+// is the one of the same walk with every small value put as its root, whether
+// its reduction went to a job whole, was split off the queue, stayed queued
+// behind a job or was hashed by the walk.
+func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(3)
+	defer DisableAsyncHashing()
+
+	sizes := []int{48, 96, 33, 64, 65, 128}
+	cadences := []int{1, 7, 256, 1000, 1 << 30}
+
+	for seed := int64(0); seed < 48; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		progressive := rng.Intn(3) == 0
+		leading := rng.Intn(4)
+		elemChunks := []int{0, 2, 4, 8, 16}[rng.Intn(5)]
+		fields := make([]int, elemChunks) // 0: uint64, otherwise a small value's size
+		for i := range fields {
+			if rng.Intn(3) != 0 {
+				fields[i] = sizes[rng.Intn(len(sizes))]
+			}
+		}
+		perJob := lazyFlushChunks
+		if elemChunks > 0 {
+			perJob /= elemChunks
+		}
+		n := perJob*(1+rng.Intn(3)) + rng.Intn(600) - 300
+		cadence := cadences[rng.Intn(len(cadences))]
+		name := fmt.Sprintf("seed%d/progressive=%v/leading=%d/elem=%v/n=%d/cadence=%d", seed, progressive, leading, fields, n, cadence)
+
+		drive := func(hh *Hasher, put func(hh *Hasher, b []byte)) [32]byte {
+			outer := hh.StartTree(sszutils.TreeTypeNone)
+			for i := 0; i < leading; i++ {
+				put(hh, smallValue(i, 99, sizes[i%len(sizes)]))
+			}
+			shape := sszutils.TreeTypeBinary
+			if progressive {
+				shape = sszutils.TreeTypeProgressive
+			}
+			idx := hh.StartTree(shape)
+			for i := 0; i < n; i++ {
+				if elemChunks == 0 {
+					put(hh, smallValue(i, 0, sizes[i%len(sizes)]))
+				} else {
+					ci := hh.StartTree(sszutils.TreeTypeNone)
+					for f, size := range fields {
+						if size == 0 {
+							hh.PutUint64(uint64(i*31 + f))
+						} else {
+							put(hh, smallValue(i, f, size))
+						}
+					}
+					hh.Merkleize(ci)
+				}
+				if (i+1)%cadence == 0 {
+					hh.Collapse()
+				}
+			}
+			if progressive {
+				hh.MerkleizeProgressiveWithMixin(idx, uint64(n))
+			} else {
+				hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+			}
+			hh.PutUint64(uint64(n))
+			hh.Merkleize(outer)
+			root, err := hh.HashRoot()
+			if err != nil {
+				t.Fatalf("%s: HashRoot: %v", name, err)
+			}
+			return root
+		}
+
+		want := drive(NewHasher(), func(hh *Hasher, b []byte) { hh.PutBytes(smallValueRoot(b)) })
+		if got := drive(NewHasher(), func(hh *Hasher, b []byte) { hh.PutBytes(b) }); got != want {
+			t.Fatalf("%s: synchronous root %x, want %x", name, got, want)
+		}
+		async := NewHasherWithHashFn(hashtree.HashByteSlice)
+		for round := 0; round < 2; round++ {
+			async.SetAsyncHashing(true)
+			if got := drive(async, func(hh *Hasher, b []byte) { hh.PutBytes(b) }); got != want {
+				t.Fatalf("%s: async root %x in round %d, want %x", name, got, round, want)
+			}
+			async.Reset()
 		}
 	}
 }

@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	hashtree "github.com/pk910/hashtree-bindings"
+
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
@@ -2507,5 +2509,250 @@ func TestHasherOfAFunctionThatFailedAtFirst(t *testing.T) {
 	}
 	if !hh.Algorithm().Compatible(SHA256) {
 		t.Error("the hasher is not one of a SHA256 function")
+	}
+}
+
+// smallValueRoot is the root of a byte value of two to four chunks, computed
+// with one SHA256 call per node.
+func smallValueRoot(b []byte) []byte {
+	if len(b) <= 64 {
+		var in [64]byte
+		copy(in[:], b)
+		root := sha256.Sum256(in[:])
+		return root[:]
+	}
+	var in [128]byte
+	copy(in[:], b)
+	left, right := sha256.Sum256(in[:64]), sha256.Sum256(in[64:])
+	root := sha256.Sum256(append(left[:], right[:]...))
+	return root[:]
+}
+
+// smallValue returns a value of size bytes that differs per element and field.
+func smallValue(elem, field, size int) []byte {
+	b := make([]byte, size)
+	for i := range b {
+		b[i] = byte(elem*31 + field*7 + i)
+	}
+	return b
+}
+
+// Values of two to four chunks are reduced through the queue of small
+// reductions. A walk that puts them has the root of the same walk putting
+// their roots as plain chunks, whatever closes the scope they sit in and
+// however many are queued when it does.
+func TestHasherSmallReductions(t *testing.T) {
+	sizes := []int{48, 96, 33, 64, 65, 128}
+
+	// walk drives one sequence; put appends a small value either as its
+	// bytes or as its root.
+	type walk func(hh *Hasher, n int, put func(hh *Hasher, b []byte))
+	walks := map[string]walk{
+		"list of containers": func(hh *Hasher, n int, put func(*Hasher, []byte)) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			for i := 0; i < n; i++ {
+				ci := hh.StartTree(sszutils.TreeTypeNone)
+				put(hh, smallValue(i, 0, 48))
+				put(hh, smallValue(i, 1, 96))
+				hh.PutUint64(uint64(i))
+				put(hh, smallValue(i, 2, sizes[i%len(sizes)]))
+				hh.Merkleize(ci)
+				if (i+1)%256 == 0 {
+					hh.Collapse()
+				}
+			}
+			hh.MerkleizeWithMixin(idx, uint64(n), 1<<20)
+		},
+		"list of values": func(hh *Hasher, n int, put func(*Hasher, []byte)) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			for i := 0; i < n; i++ {
+				put(hh, smallValue(i, 0, sizes[i%len(sizes)]))
+				if (i+1)%256 == 0 {
+					hh.Collapse()
+				}
+			}
+			hh.MerkleizeWithMixin(idx, uint64(n), 1<<20)
+		},
+		"progressive list of values": func(hh *Hasher, n int, put func(*Hasher, []byte)) {
+			idx := hh.StartTree(sszutils.TreeTypeProgressive)
+			for i := 0; i < n; i++ {
+				put(hh, smallValue(i, 0, sizes[i%len(sizes)]))
+				if (i+1)%256 == 0 {
+					hh.Collapse()
+				}
+			}
+			hh.MerkleizeProgressiveWithMixin(idx, uint64(n))
+		},
+		"legacy scopes": func(hh *Hasher, n int, put func(*Hasher, []byte)) {
+			idx := hh.Index()
+			for i := 0; i < n; i++ {
+				ci := hh.Index()
+				put(hh, smallValue(i, 0, 48))
+				hh.PutUint64(uint64(i))
+				put(hh, smallValue(i, 1, 96))
+				hh.Merkleize(ci)
+			}
+			hh.Merkleize(idx)
+		},
+		"container": func(hh *Hasher, n int, put func(*Hasher, []byte)) {
+			idx := hh.StartTree(sszutils.TreeTypeNone)
+			for i := 0; i < n; i++ {
+				put(hh, smallValue(i, 0, sizes[i%len(sizes)]))
+				hh.PutUint64(uint64(i))
+			}
+			hh.Merkleize(idx)
+		},
+	}
+
+	for name, drive := range walks {
+		for _, n := range []int{1, 3, 255, 256, 257, 1000} {
+			t.Run(fmt.Sprintf("%s/%d", name, n), func(t *testing.T) {
+				want := NewHasher()
+				drive(want, n, func(hh *Hasher, b []byte) { hh.PutBytes(smallValueRoot(b)) })
+				wantRoot, err := want.HashRoot()
+				if err != nil {
+					t.Fatalf("roots as chunks: %v", err)
+				}
+
+				got := NewHasher()
+				drive(got, n, func(hh *Hasher, b []byte) { hh.PutBytes(b) })
+				gotRoot, err := got.HashRoot()
+				if err != nil {
+					t.Fatalf("values: %v", err)
+				}
+				if gotRoot != wantRoot {
+					t.Fatalf("root %x != root of the reduced values %x", gotRoot, wantRoot)
+				}
+				if got.smallEnd != 0 || len(got.small[0].off)+len(got.small[1].off) != 0 {
+					t.Fatalf("small reductions left queued after HashRoot")
+				}
+			})
+		}
+	}
+}
+
+// Hash hands out the root of a small value put last: its hole is filled
+// before the tail of the buffer is read.
+func TestHasherSmallReductionReadByHash(t *testing.T) {
+	for _, size := range []int{48, 96} {
+		hh := NewHasher()
+		hh.PutUint64(7)
+		value := smallValue(1, 0, size)
+		hh.PutBytes(value)
+		if got, want := hh.Hash(), smallValueRoot(value); !bytes.Equal(got, want) {
+			t.Errorf("%d bytes: Hash %x, want %x", size, got, want)
+		}
+	}
+}
+
+// A hash function that fails while the queued small values are reduced is
+// reported by HashRoot, and Reset drops what was queued.
+func TestHasherSmallReductionHashError(t *testing.T) {
+	errBackend := errors.New("hash backend unavailable")
+	fail := true
+	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		if fail {
+			return errBackend
+		}
+		return defaultHash(dst, src)
+	})
+
+	idx := hh.StartTree(sszutils.TreeTypeNone)
+	hh.PutBytes(smallValue(0, 0, 48))
+	hh.PutBytes(smallValue(0, 1, 96))
+	hh.Merkleize(idx)
+	if _, err := hh.HashRoot(); !errors.Is(err, errBackend) {
+		t.Fatalf("HashRoot err = %v, want %v", err, errBackend)
+	}
+
+	hh.Reset()
+	hh.PutBytes(smallValue(0, 0, 48))
+	fail = false
+	hh.Reset()
+	if hh.smallEnd != 0 || len(hh.small[0].off) != 0 {
+		t.Fatalf("Reset left a small reduction queued")
+	}
+
+	value := smallValue(2, 0, 48)
+	hh.PutBytes(value)
+	root, err := hh.HashRoot()
+	if err != nil {
+		t.Fatalf("HashRoot after Reset: %v", err)
+	}
+	if !bytes.Equal(root[:], smallValueRoot(value)) {
+		t.Fatalf("root after Reset %x, want %x", root, smallValueRoot(value))
+	}
+}
+
+// A hasher that has walked a value once walks it again without allocating:
+// the queues of small reductions keep their memory across Reset.
+func TestHasherSmallReductionsAllocFree(t *testing.T) {
+	var pubkey [48]byte
+	var signature [96]byte
+	drive := func(hh *Hasher) {
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		for i := 0; i < 2000; i++ {
+			pubkey[0], signature[0] = byte(i), byte(i>>8)
+			ci := hh.StartTree(sszutils.TreeTypeNone)
+			hh.PutBytes(pubkey[:])
+			hh.PutBytes(signature[:])
+			hh.PutUint64(uint64(i))
+			hh.PutUint64(uint64(i))
+			hh.Merkleize(ci)
+			if (i+1)%256 == 0 {
+				hh.Collapse()
+			}
+		}
+		hh.MerkleizeWithMixin(idx, 2000, 1<<20)
+		if _, err := hh.HashRoot(); err != nil {
+			t.Fatalf("HashRoot: %v", err)
+		}
+		hh.Reset()
+	}
+
+	// The hash function is one that keeps no pool of its own, so every
+	// allocation counted is the hasher's.
+	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+	drive(hh)
+	if allocs := testing.AllocsPerRun(10, func() { drive(hh) }); allocs != 0 {
+		t.Errorf("a warm hasher allocated %v times per walk, want 0", allocs)
+	}
+}
+
+// A failure of a queued small value is the first of the walk when a later
+// reduction fails too, and HashErr reports it although nothing has read the
+// value's root yet.
+func TestHasherSmallReductionErrorOrder(t *testing.T) {
+	errSmall, errLater := errors.New("small value failed"), errors.New("later reduction failed")
+	value := smallValue(0, 0, 48)
+	newHasher := func() *Hasher {
+		ready := false
+		hh := NewHasherWithHashFn(func(dst, src []byte) error {
+			switch {
+			case !ready:
+				return defaultHash(dst, src)
+			case len(src) == 64 && bytes.Equal(src[:48], value):
+				return errSmall
+			default:
+				return errLater
+			}
+		})
+		ready = true
+		return hh
+	}
+
+	hh := newHasher()
+	hh.PutBytes(value)
+	if err := hh.HashErr(); !errors.Is(err, errSmall) {
+		t.Fatalf("HashErr = %v, want %v", err, errSmall)
+	}
+
+	hh = newHasher()
+	idx := hh.StartTree(sszutils.TreeTypeNone)
+	hh.PutBytes(value)
+	hh.PutBytes(make([]byte, 200))
+	hh.Merkleize(idx)
+	if _, err := hh.HashRoot(); !errors.Is(err, errSmall) {
+		t.Fatalf("HashRoot err = %v, want %v", err, errSmall)
 	}
 }

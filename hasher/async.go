@@ -4,6 +4,7 @@
 package hasher
 
 import (
+	"sort"
 	"sync/atomic"
 )
 
@@ -168,6 +169,13 @@ type asyncJob struct {
 	dstOff  int
 	outLen  int
 	tokened bool
+	// small holds the queued small reductions whose holes lie in the job's
+	// region, which began at buffer offset smallBase: the runner reduces
+	// them and writes their roots into in before it reduces the region. The
+	// queues are the hasher's own, swapped for the ones the slot held, so a
+	// run's entries change hands without being copied.
+	small     [2]smallQueue
+	smallBase int
 	// panicked carries a panic raised by fn inside the runner to the hasher
 	// that drains the job, where it is raised again on the caller's
 	// goroutine as a synchronous reduction would have raised it.
@@ -222,6 +230,7 @@ func (h *Hasher) enqueueReduce(st *asyncShared, start, width, outChunks, dstOff 
 	slot.dstOff = dstOff
 	slot.outLen = outChunks * 32
 	slot.tokened = tokened
+	h.carrySmall(slot, start, start+need)
 
 	if end := dstOff + outChunks*32; end > h.jobMaxEnd {
 		h.jobMaxEnd = end
@@ -261,11 +270,79 @@ func reduceAsyncJob(slot *asyncJob) {
 		}
 	}()
 	in := slot.in
+	for class := range slot.small {
+		c := &slot.small[class]
+		if len(c.off) == 0 {
+			continue
+		}
+		if err := reduceSmall(slot.fn, c.in, len(c.off), 64<<class); err != nil {
+			slot.err = err
+			return
+		}
+		for i, off := range c.off {
+			off -= slot.smallBase
+			copy(in[off:off+32], c.in[i*32:])
+		}
+	}
 	outChunks := slot.outLen / 32
 	for w := len(in) / 32; w > outChunks; w /= 2 {
 		if err := slot.fn(in[:w/2*32], in[:w*32]); err != nil {
 			slot.err = err
 			return
+		}
+	}
+}
+
+// carrySmall hands the queued small reductions whose holes lie in
+// buf[start:end] to the job that reduces that region, so the runner hashes
+// them and the walk never does. A queue that lies in the region as a whole,
+// which is what a run of elements leaves, is swapped for the slot's empty one;
+// only a queue that also holds entries outside the region is split by copying.
+// A hole that reaches across either end of the region belongs to neither side,
+// so everything queued is hashed here instead and the job carries nothing.
+func (h *Hasher) carrySmall(slot *asyncJob, start, end int) {
+	slot.smallBase = start
+	for class := range slot.small {
+		slot.small[class].in = slot.small[class].in[:0]
+		slot.small[class].off = slot.small[class].off[:0]
+	}
+	if h.smallEnd <= start {
+		return
+	}
+
+	var lo, hi [len(h.small)]int
+	for class := range h.small {
+		off := h.small[class].off
+		lo[class] = sort.SearchInts(off, start)
+		hi[class] = sort.SearchInts(off, end)
+		if (lo[class] > 0 && off[lo[class]-1]+32 > start) || (hi[class] > lo[class] && off[hi[class]-1]+32 > end) {
+			h.flushSmall()
+			return
+		}
+	}
+
+	h.smallEnd = 0
+	for class := range h.small {
+		q := &h.small[class]
+		c := &slot.small[class]
+		switch size := 64 << class; {
+		case hi[class] == lo[class]:
+		case lo[class] == 0 && hi[class] == len(q.off):
+			if cap(c.off) < cap(q.off) {
+				// The queue the hasher gets back holds what this one grew to,
+				// so it does not grow step by step again.
+				c.in = make([]byte, 0, cap(q.in))
+				c.off = make([]int, 0, cap(q.off))
+			}
+			*q, *c = *c, *q
+		default:
+			c.in = append(c.in, q.in[lo[class]*size:hi[class]*size]...)
+			c.off = append(c.off, q.off[lo[class]:hi[class]]...)
+			q.in = append(q.in[:lo[class]*size], q.in[hi[class]*size:]...)
+			q.off = append(q.off[:lo[class]], q.off[hi[class]:]...)
+		}
+		if n := len(q.off); n > 0 && q.off[n-1]+32 > h.smallEnd {
+			h.smallEnd = q.off[n-1] + 32
 		}
 	}
 }
@@ -331,9 +408,6 @@ func (h *Hasher) finishOldestJob(copyResult bool) {
 	slot.panicked = nil
 	jobErr := slot.err
 	slot.err = nil
-	if copyResult {
-		h.setHashErr(jobErr)
-	}
 	if copyResult && panicked == nil {
 		// The destination is expected to exist: every path that shrinks the
 		// buffer below a hole drains or discards first, so an out-of-range
@@ -353,6 +427,12 @@ func (h *Hasher) finishOldestJob(copyResult bool) {
 	slot.in = nil
 	h.jobHead = (h.jobHead + 1) % len(h.jobRing)
 	h.jobCount--
+	if copyResult {
+		// Recorded once the slot is released: recording hashes the queued
+		// small reductions, and a panic there must not leave the ring
+		// half-updated.
+		h.setHashErr(jobErr)
+	}
 	if panicked != nil && copyResult {
 		panic(panicked)
 	}
@@ -368,6 +448,7 @@ func (h *Hasher) drainOldestJob() {
 // into the holes they were carved from. Must run before anything reads or
 // restructures a buffer region that may contain holes.
 func (h *Hasher) drainJobs() {
+	h.flushSmall()
 	for h.jobCount > 0 {
 		h.drainOldestJob()
 	}
@@ -394,7 +475,7 @@ func (h *Hasher) discardJobs() {
 // The overlap test is split out to keep this inlinable: it runs at every scope
 // boundary, and a hash that never went async has no jobs to wait for.
 func (h *Hasher) drainJobsFor(indx int) {
-	if h.jobCount > 0 {
+	if h.jobCount > 0 || h.smallEnd > 0 {
 		h.drainJobsOverlapping(indx)
 	}
 }
@@ -404,6 +485,9 @@ func (h *Hasher) drainJobsFor(indx int) {
 //
 //go:noinline
 func (h *Hasher) drainJobsOverlapping(indx int) {
+	if indx < h.smallEnd {
+		h.flushSmall()
+	}
 	if indx < h.jobMaxEnd {
 		h.drainJobs()
 	}
@@ -538,6 +622,18 @@ func (h *Hasher) precollapseCapRun(st *asyncShared, layer *treeLayer) bool {
 func (h *Hasher) compactAsyncRun(start, width, outChunks int) {
 	runEnd := start + width*32
 	holeEnd := start + outChunks*32
+	if h.smallEnd > runEnd {
+		// Holes of small reductions still queued behind the run move with
+		// the bytes they lie in.
+		shift := runEnd - holeEnd
+		for class := range h.small {
+			off := h.small[class].off
+			for i := sort.SearchInts(off, runEnd); i < len(off); i++ {
+				off[i] -= shift
+			}
+		}
+		h.smallEnd -= shift
+	}
 	if tail := len(h.buf) - runEnd; tail > 0 {
 		copy(h.buf[holeEnd:], h.buf[runEnd:])
 		h.buf = h.buf[:holeEnd+tail]

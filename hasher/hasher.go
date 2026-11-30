@@ -27,6 +27,10 @@ var _ sszutils.HashWalker = (*Hasher)(nil)
 // 256 chunks = 128 pairs per hash call, fits in L1 cache, good cgo amortization.
 const incrementalBatchSize = 256
 
+// smallFlushCount is the number of queued small reductions of one width that
+// are hashed together when nothing else flushes them first.
+const smallFlushCount = 256
+
 // maxTreeDepth is the maximum supported tree depth for incremental hashing.
 // 40 levels covers trees up to 2^40 ≈ 1 trillion leaves.
 const maxTreeDepth = 40
@@ -78,6 +82,19 @@ type treeLayer struct {
 	pendStart      int // byte offset of the first deferred subtree in the buffer
 }
 
+// smallQueue holds the deferred reductions of byte values of one width: 64
+// bytes per entry for the two-chunk queue, 128 for the four-chunk one. A
+// value appended through PutBytes leaves a one-chunk hole in the buffer and
+// its zero-padded bytes here; a flush reduces every queued entry level by
+// level, one hash call per level, and writes the roots into the holes. The
+// holes are filled before anything reads or moves the buffer region they lie
+// in (drainJobsFor, drainJobs, flushPending), or travel with the background
+// job that reduces that region (enqueueReduce).
+type smallQueue struct {
+	in  []byte // the entries, zero padded to the queue's width
+	off []int  // buffer offset of each entry's hole, ascending
+}
+
 // Hasher is a utility tool to hash SSZ structs
 type Hasher struct {
 	// buffer array to store hashing values
@@ -100,6 +117,13 @@ type Hasher struct {
 	// reports it instead of a root the walk did not properly produce.
 	// Cleared on Reset.
 	hashErr error
+
+	// small queues the reductions of byte values of two chunks (index 0) and
+	// of three or four chunks (index 1), so they are hashed many at a time
+	// instead of one pair per value (see smallQueue). smallEnd is the end of
+	// the highest hole a queued value left in buf, 0 when nothing is queued.
+	small    [2]smallQueue
+	smallEnd int
 
 	// layers is the stack of open SSZ object scopes. StartTree() pushes,
 	// Merkleize*() pops. The slice only grows; layerCount tracks the
@@ -247,6 +271,18 @@ func (h *Hasher) WithTemp(fn func(tmp []byte) []byte) {
 // after it ran over bytes it never properly produced.
 func (h *Hasher) setHashErr(err error) {
 	if err != nil && h.hashErr == nil {
+		h.firstHashErr(err)
+	}
+}
+
+// firstHashErr records err after the queued small reductions are hashed: they
+// come earlier in the walk, so a failure among them stays the first one. It
+// is kept out of line so that setHashErr inlines.
+//
+//go:noinline
+func (h *Hasher) firstHashErr(err error) {
+	h.flushSmall()
+	if h.hashErr == nil {
 		h.hashErr = err
 	}
 }
@@ -255,6 +291,11 @@ func (h *Hasher) setHashErr(err error) {
 // Outstanding background reductions are awaited and their results discarded.
 func (h *Hasher) Reset() {
 	h.buf = h.buf[:0]
+	for class := range h.small {
+		h.small[class].in = h.small[class].in[:0]
+		h.small[class].off = h.small[class].off[:0]
+	}
+	h.smallEnd = 0
 	h.hashErr = nil
 	if h.alg != nil && h.alg.family.failure != nil {
 		// The function failed while its hash was identified: ask it again.
@@ -394,8 +435,9 @@ func (h *Hasher) PutUint8(i uint8) {
 }
 
 // PutBytes appends b as a 32-byte chunk, or as its raw bytes inside a packed
-// scope. If b exceeds 32 bytes, the content is merkleized in-place to a single
-// root without interacting with the layer stack.
+// scope. If b exceeds 32 bytes, the content is merkleized to a single root
+// without interacting with the layer stack: a value of up to four chunks
+// through the queue of small reductions, a longer one in place.
 func (h *Hasher) PutBytes(b []byte) {
 	if blen := len(b); blen <= 32 {
 		if blen == 32 || h.inPackedScope() {
@@ -407,17 +449,16 @@ func (h *Hasher) PutBytes(b []byte) {
 		return
 	}
 
-	indx := len(h.buf)
-	h.AppendBytes32(b)
-
-	// Fast path for two-chunk fields (33..64 bytes, e.g. a 48-byte BLS pubkey):
-	// a single hash, skipping merkleizeImpl's general depth loop. These dominate
-	// validator hashing, so the per-call saving adds up over large lists.
-	if len(b) <= 64 {
-		h.setHashErr(h.hash(h.buf[indx:indx+32], h.buf[indx:indx+64]))
-		h.buf = h.buf[:indx+32]
+	// Values of two to four chunks (a 48-byte BLS pubkey, a 96-byte
+	// signature) dominate the narrow hash calls of validator and deposit
+	// lists, so their reductions are queued and hashed together.
+	if len(b) <= 128 {
+		h.deferSmall(b)
 		return
 	}
+
+	indx := len(h.buf)
+	h.AppendBytes32(b)
 
 	// Longer content: merkleize in place. Use merkleizeImpl directly to avoid
 	// interacting with the layer stack (PutBytes is an internal operation, not an
@@ -601,6 +642,9 @@ func (h *Hasher) flushPending(layer *treeLayer, allowAsync bool) {
 			return
 		}
 	}
+	// The run is reduced and what follows it is moved here, so the holes of
+	// queued small reductions are filled first.
+	h.flushSmall()
 	count := layer.pendCount
 	start := layer.pendStart
 	layer.pendCount = 0
@@ -624,6 +668,74 @@ func (h *Hasher) flushPending(layer *treeLayer, allowAsync bool) {
 		h.buf = h.buf[:rootsEnd+tail]
 	} else {
 		h.buf = h.buf[:rootsEnd]
+	}
+}
+
+// deferSmall queues the reduction of a value of 33 to 128 bytes and appends
+// the hole its root is written to.
+func (h *Hasher) deferSmall(b []byte) {
+	class := 0
+	if len(b) > 64 {
+		class = 1
+	}
+	q := &h.small[class]
+	if q.off == nil {
+		// Room for one synchronous flush, so a hasher's first walk does not
+		// grow the queue step by step.
+		q.in = make([]byte, 0, smallFlushCount*(64<<class))
+		q.off = make([]int, 0, smallFlushCount)
+	}
+	q.in = append(q.in, b...)
+	q.in = append(q.in, zeroBytes[:64<<class-len(b)]...)
+	q.off = append(q.off, len(h.buf))
+	h.buf = append(h.buf, zeroBytes[:32]...)
+	h.smallEnd = len(h.buf)
+
+	// With async hashing the queue keeps growing with the pending run or
+	// chunk run it belongs to, so the background job that reduces the run
+	// takes the entries with it.
+	if len(q.off) >= smallFlushCount && (len(q.off) >= lazyFlushChunks || h.asyncShared() == nil) {
+		h.flushSmall()
+	}
+}
+
+// reduceSmall reduces n entries of size bytes each to their roots, which land
+// at the front of in, one hash call per tree level.
+func reduceSmall(fn HashFn, in []byte, n, size int) error {
+	for w := size; w > 32; w /= 2 {
+		if err := fn(in[:n*w/2], in[:n*w]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// flushSmall reduces every queued small value and writes the roots into
+// their holes. The queues are empty before a failure is recorded, so
+// recording it does not come back here.
+func (h *Hasher) flushSmall() {
+	if h.smallEnd == 0 {
+		return
+	}
+	var err error
+	for class := range h.small {
+		q := &h.small[class]
+		if len(q.off) == 0 {
+			continue
+		}
+		if e := reduceSmall(h.hash, q.in, len(q.off), 64<<class); err == nil {
+			err = e
+		}
+		for i, off := range q.off {
+			copy(h.buf[off:off+32], q.in[i*32:])
+		}
+		q.in = q.in[:0]
+		q.off = q.off[:0]
+	}
+	h.smallEnd = 0
+	if err != nil && h.hashErr == nil {
+		h.hashErr = err
 	}
 }
 
@@ -1074,6 +1186,19 @@ func (h *Hasher) collapseAllDepths(layer *treeLayer, indx, bufEnd int, limit uin
 	}
 
 	h.syncCollapseStateWithEnd(layer, bufEnd)
+
+	// The nodes are read back from bufEnd, which for a scope closed out of
+	// order can reach below indx, so a hole of a small reduction there is
+	// filled first.
+	if h.smallEnd > 0 {
+		from := bufEnd
+		for d := 0; d <= layer.maxDepth; d++ {
+			from -= int(layer.counts[d]) * 32
+		}
+		if from < h.smallEnd {
+			h.flushSmall()
+		}
+	}
 
 	// A limit below the chunks the scope holds is what merkleizeImpl reports
 	// for a scope that was never collapsed. A node tracked at depth d stands
@@ -1777,7 +1902,9 @@ func (h *Hasher) HashRoot() (res [32]byte, err error) {
 // nil. A failed hash leaves the bytes it would have written untouched, so a
 // caller reading the buffer -- through Hash, or by caching a scope root -- takes
 // a value that was never produced. HashRoot reports the same error, but a walk
-// that ends without asking for the root has nothing else to consult.
+// that ends without asking for the root has nothing else to consult. Queued
+// small reductions come earlier in the walk, so they are hashed first.
 func (h *Hasher) HashErr() error {
+	h.flushSmall()
 	return h.hashErr
 }
