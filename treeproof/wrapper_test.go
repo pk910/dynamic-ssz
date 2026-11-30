@@ -2208,3 +2208,47 @@ func TestUndeclaredScopeClosedProgressiveStillWorks(t *testing.T) {
 		}
 	}
 }
+
+// PutChunks lays its chunks out as hasher.Hasher does: a container filled
+// through it has the hasher's root and one leaf per chunk.
+func TestWrapperPutChunks(t *testing.T) {
+	const n = 6
+
+	hh := hasher.NewHasher()
+	idx := hh.StartTree(sszutils.TreeTypeNone)
+	for i := 0; i < n; i++ {
+		hh.PutUint64(uint64(i) + 1)
+	}
+	hh.Merkleize(idx)
+	want, err := hh.HashRoot()
+	if err != nil {
+		t.Fatalf("hasher: %v", err)
+	}
+
+	w := NewWrapper()
+	idx = w.StartTree(sszutils.TreeTypeNone)
+	c := w.PutChunks(n)
+	if len(c) != n*32 {
+		t.Fatalf("PutChunks(%d) returned %d bytes", n, len(c))
+	}
+	for i := 0; i < n; i++ {
+		binary.LittleEndian.PutUint64(c[i*32:], uint64(i)+1)
+	}
+	w.Merkleize(idx)
+	got, err := w.HashRoot()
+	if err != nil {
+		t.Fatalf("wrapper: %v", err)
+	}
+	if got != want {
+		t.Fatalf("wrapper root %x != hasher root %x", got, want)
+	}
+
+	// Leaf 3 of the 8-leaf tree is the fourth field.
+	leaf, err := w.Node().Get(8 + 3)
+	if err != nil {
+		t.Fatalf("leaf: %v", err)
+	}
+	if v := binary.LittleEndian.Uint64(leaf.Hash()); v != 4 {
+		t.Fatalf("leaf holds %d, want 4", v)
+	}
+}

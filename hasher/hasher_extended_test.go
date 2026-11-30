@@ -1157,6 +1157,7 @@ func (m *mockHashWalker) AppendUint32(_ uint32)                                {
 func (m *mockHashWalker) AppendUint64(_ uint64)                                {}
 func (m *mockHashWalker) AppendBytes32(_ []byte)                               {}
 func (m *mockHashWalker) PutUint64Array(_ []uint64, _ ...uint64)               {}
+func (m *mockHashWalker) PutChunks(n int) []byte                               { return make([]byte, n*32) }
 func (m *mockHashWalker) PutUint64(_ uint64)                                   {}
 func (m *mockHashWalker) PutUint32(_ uint32)                                   {}
 func (m *mockHashWalker) PutUint16(_ uint16)                                   {}

@@ -250,6 +250,16 @@ func (w *Wrapper) putChunk(size int, write func(chunk []byte)) {
 	write(w.buf[n : n+size])
 }
 
+// PutChunks appends n zeroed chunks and returns them for the caller to fill in
+// place, as hasher.Hasher does. The returned slice is valid until the next
+// call to the wrapper.
+func (w *Wrapper) PutChunks(n int) []byte {
+	l := len(w.buf)
+	w.buf = sszutils.AppendZeroPadding(w.buf, n*32)
+
+	return w.buf[l:]
+}
+
 // PutBool adds a boolean as a chunk of its own, or its packed byte inside a
 // packed scope.
 func (w *Wrapper) PutBool(b bool) {

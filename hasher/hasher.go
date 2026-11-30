@@ -357,6 +357,17 @@ func (h *Hasher) PutUint64(i uint64) {
 	binary.LittleEndian.PutUint64(h.buf[n:], i)
 }
 
+// PutChunks appends n zeroed 32-byte chunks and returns them for the caller to
+// fill in place: one chunk per basic value, as the Put* methods lay them out
+// outside a packed scope. The returned slice is valid until the next call to
+// the hasher.
+func (h *Hasher) PutChunks(n int) []byte {
+	l := len(h.buf)
+	h.buf = sszutils.AppendZeroPadding(h.buf, n*32)
+
+	return h.buf[l:]
+}
+
 // PutUint32 appends a little-endian uint32 as a 32-byte zero-padded chunk, or
 // as its 4 packed bytes inside a packed scope.
 func (h *Hasher) PutUint32(i uint32) {

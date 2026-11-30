@@ -2509,3 +2509,46 @@ func TestHasherOfAFunctionThatFailedAtFirst(t *testing.T) {
 		t.Error("the hasher is not one of a SHA256 function")
 	}
 }
+
+// PutChunks reserves the chunks the Put* methods would append one by one: a
+// container filled through it has the root of the same container filled field
+// by field, for a run longer than the shared zero buffer too.
+func TestHasherPutChunks(t *testing.T) {
+	for _, n := range []int{1, 6, 40} {
+		t.Run(fmt.Sprintf("chunks-%d", n), func(t *testing.T) {
+			want := NewHasher()
+			idx := want.StartTree(sszutils.TreeTypeNone)
+			for i := 0; i < n; i++ {
+				want.PutUint64(uint64(i) + 1)
+			}
+			want.Merkleize(idx)
+			wantRoot, err := want.HashRoot()
+			if err != nil {
+				t.Fatalf("field by field: %v", err)
+			}
+
+			got := NewHasher()
+			// Stale bytes behind the buffer's length must not reach the chunks.
+			got.buf = append(got.buf, bytes.Repeat([]byte{0xff}, n*32)...)[:0]
+			idx = got.StartTree(sszutils.TreeTypeNone)
+			c := got.PutChunks(n)
+			if len(c) != n*32 {
+				t.Fatalf("PutChunks(%d) returned %d bytes", n, len(c))
+			}
+			if !bytes.Equal(c, make([]byte, n*32)) {
+				t.Fatalf("PutChunks(%d) returned non-zero chunks", n)
+			}
+			for i := 0; i < n; i++ {
+				binary.LittleEndian.PutUint64(c[i*32:], uint64(i)+1)
+			}
+			got.Merkleize(idx)
+			gotRoot, err := got.HashRoot()
+			if err != nil {
+				t.Fatalf("chunks: %v", err)
+			}
+			if gotRoot != wantRoot {
+				t.Fatalf("root %x != field by field root %x", gotRoot, wantRoot)
+			}
+		})
+	}
+}

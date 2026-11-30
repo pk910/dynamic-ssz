@@ -66,6 +66,7 @@ var hashWalkerMethods = map[string]string{
 	"PutBitlist":                           "func([]uint8,uint64)()",
 	"PutBool":                              "func(bool)()",
 	"PutBytes":                             "func([]uint8)()",
+	"PutChunks":                            "func(int)([]uint8)",
 	"PutProgressiveBitlist":                "func([]uint8)()",
 	"PutUint16":                            "func(uint16)()",
 	"PutUint32":                            "func(uint32)()",

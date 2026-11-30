@@ -668,8 +668,73 @@ func (ctx *hashTreeRootContext) hashContainer(desc *ssztypes.TypeDescriptor, var
 	ctx.appendCode(indent, "idx := hh.StartTree(sszutils.TreeTypeNone)\n")
 
 	// Hash each field
-	for idx, field := range desc.ContainerDesc.Fields {
-		ctx.appendCode(indent, "{ // Field #%d '%s'\n", idx, field.Name)
+	slots := make([]hashSlot, len(desc.ContainerDesc.Fields))
+	for idx := range desc.ContainerDesc.Fields {
+		slots[idx] = hashSlot{field: &desc.ContainerDesc.Fields[idx], index: idx}
+	}
+	if err := ctx.hashSlots(slots, varName, typePath, indent); err != nil {
+		return err
+	}
+
+	// Finalize container
+	ctx.appendCode(indent, "hh.Merkleize(idx)\n")
+
+	return nil
+}
+
+// hashSlot is one chunk position of a container: a field with its position
+// among the fields, or an index of a progressive container that no field
+// takes.
+type hashSlot struct {
+	field *ssztypes.FieldDescriptor
+	index int
+}
+
+// hashSlots generates the hashing of a container's chunk positions in order.
+// A run of positions that are one plain chunk each -- a basic field, a byte
+// vector of up to 32 bytes or an empty index -- is reserved in one call and
+// every value is stored at its own offset; any other field is hashed on its
+// own.
+func (ctx *hashTreeRootContext) hashSlots(slots []hashSlot, varName string, typePath typePathList, indent int) error {
+	for pos := 0; pos < len(slots); pos++ {
+		run, stored := 0, false
+		for pos+run < len(slots) {
+			field := slots[pos+run].field
+			if field != nil && !ctx.isChunkStored(field.Type) {
+				break
+			}
+			stored = stored || field != nil
+			run++
+		}
+		if run > 1 {
+			ctx.appendCode(indent, "{ // Chunks #%d to #%d\n", pos, pos+run-1)
+			if stored {
+				ctx.appendCode(indent+1, "c := hh.PutChunks(%d)\n", run)
+			} else {
+				ctx.appendCode(indent+1, "hh.PutChunks(%d)\n", run)
+			}
+			for i, slot := range slots[pos : pos+run] {
+				if slot.field == nil {
+					ctx.appendCode(indent+1, "// Inactive field #%d\n", slot.index)
+					continue
+				}
+				ctx.appendCode(indent+1, "// Field #%d '%s'\n", slot.index, slot.field.Name)
+				ctx.appendCode(indent+1, "%s", ctx.chunkStore(slot.field.Type, fmt.Sprintf("%s.%s", varName, slot.field.Name), typePath.append(slot.field.Name), i*32))
+			}
+			ctx.appendCode(indent, "}\n")
+			pos += run - 1
+			continue
+		}
+
+		slot := slots[pos]
+		if slot.field == nil {
+			ctx.appendCode(indent, "// Inactive field #%d\n", slot.index)
+			ctx.appendCode(indent, "hh.PutUint8(0)\n")
+			continue
+		}
+
+		field := slot.field
+		ctx.appendCode(indent, "{ // Field #%d '%s'\n", slot.index, field.Name)
 		valVar := "t"
 		if ctx.isInlineable(field.Type) {
 			valVar = fmt.Sprintf("%s.%s", varName, field.Name)
@@ -682,10 +747,81 @@ func (ctx *hashTreeRootContext) hashContainer(desc *ssztypes.TypeDescriptor, var
 		ctx.appendCode(indent, "}\n")
 	}
 
-	// Finalize container
-	ctx.appendCode(indent, "hh.Merkleize(idx)\n")
-
 	return nil
+}
+
+// isChunkStored reports whether a container field is a value that hashType
+// hashes as one chunk of its bytes: a basic value, or a byte vector of a
+// static size of up to 32 bytes, with no pointer to fill in, no method of its
+// own to delegate to and no depth to charge.
+func (ctx *hashTreeRootContext) isChunkStored(desc *ssztypes.TypeDescriptor) bool {
+	if desc.GoTypeFlags&(ssztypes.GoTypeFlagIsPointer|ssztypes.GoTypeFlagIsTime|ssztypes.GoTypeFlagIsView) != 0 {
+		return false
+	}
+	if desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicViewHashRoot|ssztypes.SszCompatFlagDynamicHashRoot|
+		ssztypes.SszCompatFlagFastsszHashRoot|ssztypes.SszCompatFlagFastsszHashRootWith) != 0 {
+		return false
+	}
+	if ctx.depthAware && ctx.recursion.countsLevel(desc) {
+		return false
+	}
+
+	switch desc.SszType {
+	case ssztypes.SszBoolType,
+		ssztypes.SszUint8Type, ssztypes.SszUint16Type, ssztypes.SszUint32Type, ssztypes.SszUint64Type,
+		ssztypes.SszInt8Type, ssztypes.SszInt16Type, ssztypes.SszInt32Type, ssztypes.SszInt64Type,
+		ssztypes.SszFloat32Type, ssztypes.SszFloat64Type:
+		return true
+	case ssztypes.SszVectorType:
+		if desc.GoTypeFlags&ssztypes.GoTypeFlagIsByteArray == 0 || desc.GoTypeFlags&ssztypes.GoTypeFlagIsString != 0 {
+			return false
+		}
+		if desc.SszTypeFlags&ssztypes.SszTypeFlagHasBitSize != 0 {
+			return false
+		}
+		if desc.SizeExpression != nil && !ctx.options.WithoutDynamicExpressions {
+			return false
+		}
+		return desc.Len > 0 && desc.Len <= 32
+	default:
+		return false
+	}
+}
+
+// chunkStore returns the statements that store a value at offset off of the
+// chunks c reserved through PutChunks, in the layout the Put* method of its
+// type gives the chunk. A byte slice shorter than its vector leaves the rest
+// of the chunk zero, and a longer one is refused.
+func (ctx *hashTreeRootContext) chunkStore(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, off int) string {
+	switch desc.SszType {
+	case ssztypes.SszVectorType:
+		if desc.Kind == reflect.Array {
+			return fmt.Sprintf("copy(c[%d:], %s[:])\n", off, varName)
+		}
+		errCode := fmt.Sprintf("sszutils.ErrVectorLengthFn(len(%s), %d)", varName, desc.Len)
+		return fmt.Sprintf("if len(%s) > %d {\n\treturn %s\n}\ncopy(c[%d:], %s)\n", varName, desc.Len, typePath.getErrorWith(errCode), off, varName)
+	case ssztypes.SszBoolType:
+		return fmt.Sprintf("if %s {\n\tc[%d] = 1\n}\n", ctx.getValueVar(desc, varName, "bool"), off)
+	case ssztypes.SszUint8Type, ssztypes.SszInt8Type:
+		return fmt.Sprintf("c[%d] = %s\n", off, ctx.getValueVar(desc, varName, "uint8"))
+	case ssztypes.SszUint16Type, ssztypes.SszInt16Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		return fmt.Sprintf("%s.LittleEndian.PutUint16(c[%d:], %s)\n", binaryImport, off, ctx.getValueVar(desc, varName, "uint16"))
+	case ssztypes.SszUint32Type, ssztypes.SszInt32Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		return fmt.Sprintf("%s.LittleEndian.PutUint32(c[%d:], %s)\n", binaryImport, off, ctx.getValueVar(desc, varName, "uint32"))
+	case ssztypes.SszFloat32Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		mathImport := ctx.typePrinter.AddImport("math", "math")
+		return fmt.Sprintf("%s.LittleEndian.PutUint32(c[%d:], %s.Float32bits(%s))\n", binaryImport, off, mathImport, ctx.getValueVar(desc, varName, "float32"))
+	case ssztypes.SszFloat64Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		mathImport := ctx.typePrinter.AddImport("math", "math")
+		return fmt.Sprintf("%s.LittleEndian.PutUint64(c[%d:], %s.Float64bits(%s))\n", binaryImport, off, mathImport, ctx.getValueVar(desc, varName, "float64"))
+	default:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		return fmt.Sprintf("%s.LittleEndian.PutUint64(c[%d:], %s)\n", binaryImport, off, ctx.getValueVar(desc, varName, "uint64"))
+	}
 }
 
 // hashProgressiveContainer generates hash tree root code for progressive container types.
@@ -693,33 +829,17 @@ func (ctx *hashTreeRootContext) hashProgressiveContainer(desc *ssztypes.TypeDesc
 	// Start container merkleization
 	ctx.appendCode(indent, "idx := hh.StartTree(sszutils.TreeTypeNone)\n")
 
-	// Hash each field
-	lastActiveField := -1
-
-	for i := 0; i < len(desc.ContainerDesc.Fields); i++ {
-		field := desc.ContainerDesc.Fields[i]
-
-		if int(field.SszIndex) > lastActiveField+1 {
-			// fill the gap with empty fields
-			for j := lastActiveField + 1; j < int(field.SszIndex); j++ {
-				ctx.appendCode(indent, "// Inactive field #%d\n", j)
-				ctx.appendCode(indent, "hh.PutUint8(0)\n")
-			}
+	// Hash each field, with an empty chunk for every index no field takes
+	slots := make([]hashSlot, 0, len(desc.ContainerDesc.Fields))
+	for idx := range desc.ContainerDesc.Fields {
+		field := &desc.ContainerDesc.Fields[idx]
+		for len(slots) < int(field.SszIndex) {
+			slots = append(slots, hashSlot{index: len(slots)})
 		}
-
-		lastActiveField = int(field.SszIndex)
-
-		ctx.appendCode(indent, "{ // Field #%d '%s'\n", i, field.Name)
-		valVar := "t"
-		if ctx.isInlineable(field.Type) {
-			valVar = fmt.Sprintf("%s.%s", varName, field.Name)
-		} else {
-			ctx.appendCode(indent, "\tt := %s%s.%s\n", ctx.getPtrPrefix(field.Type, "&"), varName, field.Name)
-		}
-		if err := ctx.hashType(field.Type, valVar, typePath.append(field.Name), indent+1, false, false); err != nil {
-			return err
-		}
-		ctx.appendCode(indent, "}\n")
+		slots = append(slots, hashSlot{field: field, index: idx})
+	}
+	if err := ctx.hashSlots(slots, varName, typePath, indent); err != nil {
+		return err
 	}
 
 	activeFields := ctx.getActiveFieldsHex(desc)

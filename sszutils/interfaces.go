@@ -196,6 +196,7 @@ type HashWalker interface {
 	PutProgressiveBitlist(bb []byte)
 	PutBool(b bool)
 	PutBytes(b []byte)
+	PutChunks(n int) []byte // appends n zeroed chunks for the caller to fill before its next call to the walker
 
 	// Buffer manipulation methods
 	FillUpTo32()

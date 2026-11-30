@@ -7494,3 +7494,31 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 		}
 	}
 }
+
+// A byte vector held in a slice longer than the vector is refused by the
+// generated hasher where the field is stored into reserved chunks, as the
+// reflection engine refuses it.
+func TestCodegenHashRefusesLongByteVectorSlice(t *testing.T) {
+	if _, generated := any(&AliasedVecPair{}).(sszutils.DynamicHashRoot); !generated {
+		t.Skip("no generated code present")
+	}
+	for _, tc := range []struct {
+		name string
+		opts []dynssz.DynSszOption
+	}{
+		{"generated", nil},
+		{"reflection", []dynssz.DynSszOption{dynssz.WithNoFastSsz(), dynssz.WithNoDelegation()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := dynssz.NewDynSsz(nil, tc.opts...)
+			for _, long := range []*AliasedVecPair{
+				{V: bytes.Repeat([]byte{1}, 9), W: []byte{1}},
+				{V: []byte{1}, W: bytes.Repeat([]byte{1}, 9)},
+			} {
+				if _, err := ds.HashTreeRoot(long); !errors.Is(err, sszutils.ErrVectorLength) {
+					t.Errorf("err = %v, want ErrVectorLength", err)
+				}
+			}
+		})
+	}
+}
