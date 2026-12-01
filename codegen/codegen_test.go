@@ -191,6 +191,43 @@ func TestReflectFrontendBulkByteElems(t *testing.T) {
 	}
 }
 
+type storedBytesHolder struct {
+	A [32]byte
+	B [64]byte
+	C [96]byte
+	D [8]byte `ssz-size:"4"`
+	E *[48]byte
+	F [32]byte `ssz-type:"uint256"`
+	G [8]byte  `ssz-type:"bitvector"`
+}
+
+// A byte vector of its encoded length up to maxStoredByteVector is stored as
+// one value; a longer one, one longer than its encoding, one behind a pointer
+// and byte arrays of other SSZ types are appended.
+func TestGenerateStoredByteArrays(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[storedBytesHolder]()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	for _, want := range []string{
+		"*(*[32]byte)(dst[len(dst)-32:]) = t.A\n",
+		"*(*[64]byte)(dst[len(dst)-64:]) = t.B\n",
+		"dst = append(dst, t.C[:96]...)",
+		"dst = append(dst, t.D[:4]...)",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code lacks %q", want)
+		}
+	}
+	if n := strings.Count(code, "sszutils.ExtendBytes(dst, "); n != 2 {
+		t.Errorf("emitted %d stores, want 2 (A and B)", n)
+	}
+}
+
 func TestGenerateLimitlessListRoot(t *testing.T) {
 	t.Run("HashRefused", func(t *testing.T) {
 		cg := NewCodeGenerator(nil)
