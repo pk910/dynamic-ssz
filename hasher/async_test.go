@@ -369,8 +369,9 @@ func TestAsyncPanicReleasesWorkerSlot(t *testing.T) {
 	}
 }
 
-// The same panic met while draining for ring space, after a buffer token was
-// already taken, must leave the worker slot and every token for reuse.
+// The same panic, whether it is met in a job drained for ring space or for
+// its buffer token or in a run the walk reduces itself, must leave every
+// worker slot, admission and token for reuse.
 func TestAsyncPanicReturnsSharedState(t *testing.T) {
 	EnableAsyncHashing(1) // ring and token count: 2
 	defer DisableAsyncHashing()
@@ -387,26 +388,44 @@ func TestAsyncPanicReturnsSharedState(t *testing.T) {
 	})
 	failing.SetAsyncHashing(true)
 
-	// parker holds both tokens, so failing's first job is tokenless; a token
-	// freed after it fills failing's ring with a tokened job.
+	// flush drives failing through count flushes and reports whether the hash
+	// function's panic came out of them: from a run the walk reduced itself,
+	// or from an earlier job drained on the way.
+	flush := func(count int) (raised bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				if r != "hash function failed" {
+					t.Fatalf("got %v, want the hash function's panic", r)
+				}
+				raised = true
+			}
+		}()
+		driveFlushes(failing, rng, count)
+		return false
+	}
+
+	// parker holds both tokens, so a job of failing is tokenless; a token
+	// freed after it lets failing take a tokened one next. Whichever of its
+	// runs meets the panic first -- in a job that is drained for ring space
+	// or for its token, or in the walk when no runner is free -- the shared
+	// state comes back whole.
 	parker.StartTree(sszutils.TreeTypeBinary)
 	driveFlushes(parker, rng, 2)
 	failing.StartTree(sszutils.TreeTypeBinary)
-	driveFlushes(failing, rng, 1)
+	raised := flush(1)
 	parker.drainOldestJob()
-	driveFlushes(failing, rng, 1)
+	raised = raised || flush(1)
 	parker.drainOldestJob()
-
-	// The next enqueue takes the free token, then drains the tokenless job
-	// for ring space and meets its panic.
-	func() {
-		defer func() {
-			if r := recover(); r != "hash function failed" {
-				t.Fatalf("got %v, want the hash function's panic", r)
-			}
+	raised = raised || flush(1)
+	if !raised {
+		func() {
+			defer func() { raised = recover() == "hash function failed" }()
+			failing.drainJobs()
 		}()
-		driveFlushes(failing, rng, 1)
-	}()
+	}
+	if !raised {
+		t.Fatal("the hash function's panic never reached the walk")
+	}
 	failing.Reset()
 	parker.Reset()
 
