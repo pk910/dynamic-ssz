@@ -4,7 +4,6 @@
 package hasher
 
 import (
-	"sort"
 	"sync/atomic"
 )
 
@@ -88,13 +87,13 @@ type asyncShared struct {
 }
 
 // asyncSpare is a token of the free list: a job input buffer, nil before it
-// is first materialized, and the queues of small reductions the last job it
+// is first materialized, and the queues of deferred entries the last job it
 // served carried, empty again. A hasher that hands its queues to a job goes
 // on with the ones of the token it drew, so the queues circulate with the
 // buffers and a hasher new to async hashing takes over grown ones.
 type asyncSpare struct {
-	buf   []byte
-	small [2]smallQueue
+	buf    []byte
+	queued deferred
 }
 
 // asyncState points to the current shared state; nil means async hashing is
@@ -192,14 +191,16 @@ type asyncJob struct {
 	// hasher's array, that array when it is large enough to serve again and
 	// nil otherwise.
 	token []byte
-	// small holds the queued small reductions whose holes lie in the job's
-	// region, which began at buffer offset smallBase: the runner reduces
-	// them and writes their roots into in before it reduces the region. The
-	// queues are the hasher's own, swapped for the ones of the token the job
-	// drew, so a run's entries change hands without being copied; they go
-	// back to the free list with the token.
-	small     [2]smallQueue
-	smallBase int
+	// queued holds the entries the walk had put off whose holes lie in the
+	// job's region, which began at buffer offset queuedBase: the runner
+	// reduces them and writes their roots into in before it reduces the
+	// region, with zero as the table the list climbs go through. The queues
+	// are the hasher's own, swapped for the ones of the token the job drew,
+	// so a run's entries change hands without being copied; they go back to
+	// the free list with the token.
+	queued     deferred
+	queuedBase int
+	zero       *zeroTable
 	// panicked carries a panic raised by fn inside the runner to the hasher
 	// that drains the job, where it is raised again on the caller's
 	// goroutine as a synchronous reduction would have raised it.
@@ -249,7 +250,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	st.sem <- struct{}{}
 
 	// Getting a buffer or ring slot can drain an earlier job and re-raise its
-	// hash function's panic, and settling the small reductions can hash. The
+	// hash function's panic, and flushing what is queued can hash. The
 	// worker slot and the buffer token are shared by all hashers, so both are
 	// returned unless the job reached a runner.
 	var (
@@ -270,7 +271,11 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	need := width * 32
 	end := start + need
 	spare, tokened = h.getJobBuf(st, need)
-	h.settleSmallAcross(start, end)
+	if h.queuedEnd > start && h.queued.across(start, end) {
+		// The hole belongs to neither side: everything queued is hashed
+		// here, and the job carries nothing.
+		h.flushQueued()
+	}
 
 	// Nothing below hashes or drains, so the claimed slot always reaches a
 	// runner and the region is taken as the calls above left it.
@@ -280,7 +285,12 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	slot.dstOff = dstOff
 	slot.outLen = outChunks * 32
 	slot.tokened = tokened
-	h.carrySmall(slot, &spare.small, start, end)
+	slot.zero = h.zero
+	slot.queuedBase = start
+	slot.queued = spare.queued
+	if h.queuedEnd > start {
+		h.queuedEnd = h.queued.carry(&slot.queued, start, end)
+	}
 
 	buf := spare.buf
 	switch holeEnd, tail := start+outChunks*32, max(len(h.buf)-end, 0); {
@@ -289,7 +299,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 		slot.token = buf[:0]
 		copy(slot.in, h.buf[start:end])
 	case tokened && start+tail < need && cap(buf) >= holeEnd+tail+need && cap(h.buf) <= 2*asyncSpareSize:
-		h.shiftSmall(end, end-holeEnd)
+		h.shiftQueued(end, end-holeEnd)
 		old := h.buf
 		buf = buf[:holeEnd+tail]
 		copy(buf, old[:start])
@@ -301,7 +311,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 			slot.token = old[:0]
 		}
 	default:
-		h.shiftSmall(end, end-holeEnd)
+		h.shiftQueued(end, end-holeEnd)
 		slot.in = buf[:need]
 		slot.token = buf[:0]
 		copy(slot.in, h.buf[start:end])
@@ -347,20 +357,11 @@ func reduceAsyncJob(slot *asyncJob) {
 		}
 	}()
 	in := slot.in
-	for class := range slot.small {
-		c := &slot.small[class]
-		if len(c.off) == 0 {
-			continue
-		}
-		if err := reduceSmall(slot.fn, c.in, len(c.off), 64<<class); err != nil {
-			slot.err = err
-			return
-		}
-		for i, off := range c.off {
-			off -= slot.smallBase
-			copy(in[off:off+32], c.in[i*32:])
-		}
+	if err := slot.queued.reduce(slot.fn, slot.zero); err != nil {
+		slot.err = err
+		return
 	}
+	slot.queued.fill(in, slot.queuedBase)
 	outChunks := slot.outLen / 32
 	for w := len(in) / 32; w > outChunks; w /= 2 {
 		if err := slot.fn(in[:w/2*32], in[:w*32]); err != nil {
@@ -370,78 +371,14 @@ func reduceAsyncJob(slot *asyncJob) {
 	}
 }
 
-// settleSmallAcross hashes everything queued when the hole of a small
-// reduction reaches across either end of buf[start:end]: such a hole belongs
-// neither to the region nor to what surrounds it. Holes are whole chunks of
-// the scope they sit in, so only a value put inside a packed scope does that.
-func (h *Hasher) settleSmallAcross(start, end int) {
-	if h.smallEnd <= start {
+// shiftQueued moves the holes queued at or behind from down by shift bytes,
+// with the buffer bytes they lie in.
+func (h *Hasher) shiftQueued(from, shift int) {
+	if h.queuedEnd <= from {
 		return
 	}
-	for class := range h.small {
-		off := h.small[class].off
-		lo := sort.SearchInts(off, start)
-		hi := sort.SearchInts(off, end)
-		if (lo > 0 && off[lo-1]+32 > start) || (hi > lo && off[hi-1]+32 > end) {
-			h.flushSmall()
-			return
-		}
-	}
-}
-
-// carrySmall hands the queued small reductions whose holes lie in
-// buf[start:end] to the job that reduces that region, so the runner hashes
-// them and the walk never does. spare holds the empty queues of the token the
-// job drew. A queue that lies in the region as a whole, which is what a run of
-// elements leaves, goes to the job as it is and the hasher takes the spare
-// one in its place; a queue that also holds entries outside the region keeps
-// them, and the entries of the region are copied into the spare one. Either
-// way the job ends up with the token's queue or the hasher's, and returns it
-// with the token. No hole reaches across an end of the region
-// (settleSmallAcross).
-func (h *Hasher) carrySmall(slot *asyncJob, spare *[2]smallQueue, start, end int) {
-	slot.smallBase = start
-	slot.small = *spare
-	if h.smallEnd <= start {
-		return
-	}
-
-	h.smallEnd = 0
-	for class := range h.small {
-		q := &h.small[class]
-		c := &slot.small[class]
-		size := 64 << class
-		lo := sort.SearchInts(q.off, start)
-		hi := sort.SearchInts(q.off, end)
-		switch {
-		case hi == lo:
-		case lo == 0 && hi == len(q.off):
-			*q, *c = *c, *q
-		default:
-			c.in = append(c.in, q.in[lo*size:hi*size]...)
-			c.off = append(c.off, q.off[lo:hi]...)
-			q.in = append(q.in[:lo*size], q.in[hi*size:]...)
-			q.off = append(q.off[:lo], q.off[hi:]...)
-		}
-		if n := len(q.off); n > 0 && q.off[n-1]+32 > h.smallEnd {
-			h.smallEnd = q.off[n-1] + 32
-		}
-	}
-}
-
-// shiftSmall moves the holes of the small reductions queued at or behind from
-// down by shift bytes, with the buffer bytes they lie in.
-func (h *Hasher) shiftSmall(from, shift int) {
-	if h.smallEnd <= from {
-		return
-	}
-	for class := range h.small {
-		off := h.small[class].off
-		for i := sort.SearchInts(off, from); i < len(off); i++ {
-			off[i] -= shift
-		}
-	}
-	h.smallEnd -= shift
+	h.queued.shift(from, shift)
+	h.queuedEnd -= shift
 }
 
 // getJobBuf obtains a job input buffer of at least need bytes. It never
@@ -514,24 +451,21 @@ func (h *Hasher) finishOldestJob(copyResult bool) {
 		copy(h.buf[slot.dstOff:end], slot.in[:slot.outLen])
 	}
 	if slot.tokened {
-		spare := asyncSpare{buf: slot.token, small: slot.small}
-		for class := range spare.small {
-			spare.small[class].in = spare.small[class].in[:0]
-			spare.small[class].off = spare.small[class].off[:0]
-		}
+		spare := asyncSpare{buf: slot.token, queued: slot.queued}
+		spare.queued.reset()
 		slot.st.bufs <- spare
 	}
 	slot.st = nil
 	slot.fn = nil
 	slot.in = nil
 	slot.token = nil
-	slot.small = [2]smallQueue{}
+	slot.queued = deferred{}
+	slot.zero = nil
 	h.jobHead = (h.jobHead + 1) % len(h.jobRing)
 	h.jobCount--
 	if copyResult {
-		// Recorded once the slot is released: recording hashes the queued
-		// small reductions, and a panic there must not leave the ring
-		// half-updated.
+		// Recorded once the slot is released: recording hashes what is
+		// queued, and a panic there must not leave the ring half-updated.
 		h.setHashErr(jobErr)
 	}
 	if panicked != nil && copyResult {
@@ -549,7 +483,7 @@ func (h *Hasher) drainOldestJob() {
 // into the holes they were carved from. Must run before anything reads or
 // restructures a buffer region that may contain holes.
 func (h *Hasher) drainJobs() {
-	h.flushSmall()
+	h.flushQueued()
 	for h.jobCount > 0 {
 		h.drainOldestJob()
 	}
@@ -576,7 +510,7 @@ func (h *Hasher) discardJobs() {
 // The overlap test is split out to keep this inlinable: it runs at every scope
 // boundary, and a hash that never went async has no jobs to wait for.
 func (h *Hasher) drainJobsFor(indx int) {
-	if h.jobCount > 0 || h.smallEnd > 0 {
+	if h.jobCount > 0 || h.queuedEnd > 0 {
 		h.drainJobsOverlapping(indx)
 	}
 }
@@ -586,8 +520,8 @@ func (h *Hasher) drainJobsFor(indx int) {
 //
 //go:noinline
 func (h *Hasher) drainJobsOverlapping(indx int) {
-	if indx < h.smallEnd {
-		h.flushSmall()
+	if indx < h.queuedEnd {
+		h.flushQueued()
 	}
 	if indx < h.jobMaxEnd {
 		h.drainJobs()

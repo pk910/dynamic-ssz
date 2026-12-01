@@ -2623,7 +2623,7 @@ func TestHasherSmallReductions(t *testing.T) {
 				if gotRoot != wantRoot {
 					t.Fatalf("root %x != root of the reduced values %x", gotRoot, wantRoot)
 				}
-				if got.smallEnd != 0 || len(got.small[0].off)+len(got.small[1].off) != 0 {
+				if got.queuedEnd != 0 || len(got.queued.small[0].off)+len(got.queued.small[1].off) != 0 {
 					t.Fatalf("small reductions left queued after HashRoot")
 				}
 			})
@@ -2669,7 +2669,7 @@ func TestHasherSmallReductionHashError(t *testing.T) {
 	hh.PutBytes(smallValue(0, 0, 48))
 	fail = false
 	hh.Reset()
-	if hh.smallEnd != 0 || len(hh.small[0].off) != 0 {
+	if hh.queuedEnd != 0 || len(hh.queued.small[0].off) != 0 {
 		t.Fatalf("Reset left a small reduction queued")
 	}
 
@@ -2823,5 +2823,230 @@ func TestHasherUint64SlicePieces(t *testing.T) { //nolint:paralleltest // async 
 		if wantArr, _ := ref.HashRoot(); got != wantArr {
 			t.Errorf("%d values: PutUint64Array root %x, want %x", n, got, wantArr)
 		}
+	}
+}
+
+// refListRoot is the root of a list of chunks under a limit of limit chunks
+// with num mixed in, computed with one SHA256 call per node.
+func refListRoot(chunks [][32]byte, limit, num uint64) [32]byte {
+	depth := 0
+	for uint64(1)<<depth < limit {
+		depth++
+	}
+	zero := [32]byte{}
+	layer := chunks
+	for level := 0; level < depth; level++ {
+		if len(layer) == 0 {
+			layer = [][32]byte{zero}
+		}
+		if len(layer)%2 == 1 {
+			layer = append(layer[:len(layer):len(layer)], zero)
+		}
+		next := make([][32]byte, len(layer)/2)
+		for i := range next {
+			next[i] = sha256.Sum256(append(layer[2*i][:], layer[2*i+1][:]...))
+		}
+		layer = next
+		zero = sha256.Sum256(append(zero[:], zero[:]...))
+	}
+	root := zero
+	if len(layer) > 0 {
+		root = layer[0]
+	}
+	var length [32]byte
+	binary.LittleEndian.PutUint64(length[:], num)
+	return sha256.Sum256(append(root[:], length[:]...))
+}
+
+// The climb of a closed list to the depth of its limit and its length mixin
+// are queued, and sibling lists make them together. Whatever the lists of a
+// run look like -- empty, one chunk, many, at one limit or at several -- and
+// whatever closes the scope around them, each has the root a list hashed on
+// its own has, and the walk makes no hash call of a single pair for them.
+func TestHasherListClimbs(t *testing.T) {
+	limits := []uint64{1 << 20, 1 << 5, 1 << 20, 4, 1 << 20, 1 << 36}
+	listOf := func(i int, mixed bool) (chunks [][32]byte, limit uint64) {
+		limit = 1 << 20
+		n := i % 2 // empty lists and lists of one chunk: nothing to reduce but the climb
+		if mixed {
+			limit = limits[i%len(limits)]
+			n = []int{0, 1, 2, 3, 5, 8, 13, 1, 1, 4}[i%10]
+		}
+		n = min(n, int(limit))
+		chunks = make([][32]byte, n)
+		for c := range chunks {
+			binary.LittleEndian.PutUint64(chunks[c][:], uint64(i*1000+c+1))
+		}
+		return chunks, limit
+	}
+
+	for _, mixed := range []bool{false, true} {
+		for _, count := range []int{1, 2, 7, 255, 256, 257, 700} {
+			t.Run(fmt.Sprintf("mixed=%v/lists=%d", mixed, count), func(t *testing.T) {
+				// The same walk, with every inner list put either as a scope
+				// of its own or as the root computed for it alone.
+				walk := func(hh *Hasher, lists bool) [32]byte {
+					outer := hh.StartTree(sszutils.TreeTypeNone)
+					hh.PutUint64(uint64(count))
+					idx := hh.StartTree(sszutils.TreeTypeBinary)
+					for i := 0; i < count; i++ {
+						chunks, limit := listOf(i, mixed)
+						if lists {
+							li := hh.StartTree(sszutils.TreeTypeBinary)
+							for c := range chunks {
+								hh.PutBytes(chunks[c][:])
+							}
+							hh.MerkleizeWithMixin(li, uint64(len(chunks)), limit)
+						} else {
+							root := refListRoot(chunks, limit, uint64(len(chunks)))
+							hh.PutBytes(root[:])
+						}
+						if (i+1)%256 == 0 {
+							hh.Collapse()
+						}
+					}
+					hh.MerkleizeWithMixin(idx, uint64(count), 1<<20)
+					hh.PutUint64(1)
+					hh.Merkleize(outer)
+					root, err := hh.HashRoot()
+					if err != nil {
+						t.Fatalf("HashRoot: %v", err)
+					}
+					return root
+				}
+
+				want := walk(NewHasher(), false)
+
+				var lone, calls int
+				counting := NewHasherWithHashFn(func(dst, src []byte) error {
+					calls++
+					if len(src) == 64 {
+						lone++
+					}
+					return hashtree.HashByteSlice(dst, src)
+				})
+				if got := walk(counting, true); got != want {
+					t.Fatalf("root %x, want %x", got, want)
+				}
+				if counting.queuedEnd != 0 || len(counting.queued.climbs.off) != 0 {
+					t.Fatalf("climbs left queued after HashRoot")
+				}
+				// With lists that have no chunks of their own to reduce, what
+				// is left of single pairs is the top of each batch's tree and
+				// the outer scopes, not a climb per list.
+				if !mixed && count >= 255 && lone > 64 {
+					t.Errorf("%d of %d hash calls took a single pair", lone, calls)
+				}
+			})
+		}
+	}
+}
+
+// Bitlists, uint64 arrays with a capacity and progressive lists queue their
+// climb or their length the same way, and legacy scopes read a list's root
+// back right after it closes.
+func TestHasherListClimbsOtherForms(t *testing.T) {
+	bits := []byte{0xff, 0x0f, 0x01}
+	values := []uint64{1, 2, 3, 4, 5}
+	one := func(put func(hh *Hasher)) [32]byte {
+		hh := NewHasher()
+		put(hh)
+		root, err := hh.HashRoot()
+		if err != nil {
+			t.Fatalf("HashRoot: %v", err)
+		}
+		return root
+	}
+	forms := []func(hh *Hasher){
+		func(hh *Hasher) { hh.PutBitlist(bits, 2048) },
+		func(hh *Hasher) { hh.PutUint64Array(values, 1<<16) },
+		func(hh *Hasher) {
+			idx := hh.StartTree(sszutils.TreeTypeProgressive)
+			for i := 0; i < 9; i++ {
+				hh.PutUint64(uint64(i))
+			}
+			hh.MerkleizeProgressiveWithMixin(idx, 9)
+		},
+		func(hh *Hasher) {
+			idx := hh.Index()
+			hh.PutUint64(11)
+			hh.PutUint64(12)
+			hh.MerkleizeWithMixin(idx, 2, 1<<10)
+		},
+	}
+
+	// Each form alone, read back through Hash right away.
+	roots := make([][32]byte, len(forms))
+	for i, put := range forms {
+		roots[i] = one(put)
+		hh := NewHasher()
+		put(hh)
+		if got := hh.Hash(); !bytes.Equal(got, roots[i][:]) {
+			t.Errorf("form %d: Hash %x right after the list, want %x", i, got, roots[i])
+		}
+	}
+
+	// All of them as fields of one container, several times over.
+	want := one(func(hh *Hasher) {
+		idx := hh.StartTree(sszutils.TreeTypeNone)
+		for r := 0; r < 40; r++ {
+			for i := range forms {
+				hh.PutBytes(roots[i][:])
+			}
+		}
+		hh.Merkleize(idx)
+	})
+	got := one(func(hh *Hasher) {
+		idx := hh.StartTree(sszutils.TreeTypeNone)
+		for r := 0; r < 40; r++ {
+			for _, put := range forms {
+				put(hh)
+			}
+		}
+		hh.Merkleize(idx)
+	})
+	if got != want {
+		t.Fatalf("container of lists: root %x, want %x", got, want)
+	}
+}
+
+// A hash function that fails while queued lists climb is reported by
+// HashRoot, and a walk of lists allocates nothing once the hasher is warm.
+func TestHasherListClimbsErrorAndAllocs(t *testing.T) {
+	errBackend := errors.New("hash backend unavailable")
+	fail := false
+	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		if fail && len(src) > 64 {
+			return errBackend
+		}
+		return hashtree.HashByteSlice(dst, src)
+	})
+	var chunk [32]byte
+	drive := func() error {
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		for i := 0; i < 600; i++ {
+			li := hh.StartTree(sszutils.TreeTypeBinary)
+			chunk[0] = byte(i)
+			hh.PutBytes(chunk[:])
+			hh.MerkleizeWithMixin(li, 1, 1<<20)
+			if (i+1)%256 == 0 {
+				hh.Collapse()
+			}
+		}
+		hh.MerkleizeWithMixin(idx, 600, 1<<20)
+		_, err := hh.HashRoot()
+		hh.Reset()
+		return err
+	}
+
+	if err := drive(); err != nil {
+		t.Fatalf("HashRoot: %v", err)
+	}
+	if allocs := testing.AllocsPerRun(10, func() { _ = drive() }); allocs != 0 {
+		t.Errorf("a warm hasher allocated %v times per walk, want 0", allocs)
+	}
+	fail = true
+	if err := drive(); !errors.Is(err, errBackend) {
+		t.Fatalf("HashRoot err = %v, want %v", err, errBackend)
 	}
 }

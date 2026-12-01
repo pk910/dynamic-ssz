@@ -1370,7 +1370,7 @@ func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest
 					if hh.jobCount == 0 {
 						t.Errorf("no job outstanding after %d elements", done)
 					}
-					if queued := len(hh.small[0].off) + len(hh.small[1].off); queued != 0 {
+					if queued := len(hh.queued.small[0].off) + len(hh.queued.small[1].off); queued != 0 {
 						t.Errorf("%d small reductions still queued after %d elements", queued, done)
 					}
 					handedOff = true
@@ -1581,4 +1581,79 @@ func TestAsyncRunLeavesWithItsArray(t *testing.T) { //nolint:paralleltest // asy
 			}
 		})
 	}
+}
+
+// With async hashing the climbs of a run of sibling lists go to the job that
+// reduces the run: more inner lists than a job holds have the root of the
+// synchronous walk, and the walk makes no single-pair hash call while the
+// outer list is open.
+func TestAsyncListClimbsTravelWithJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	n := 2*lazyFlushChunks + 777
+	var chunk [32]byte
+	drive := func(hh *Hasher, opened func()) [32]byte {
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		for i := 0; i < n; i++ {
+			li := hh.StartTree(sszutils.TreeTypeBinary)
+			for c := 0; c <= i%3; c++ {
+				for b := range chunk {
+					chunk[b] = byte(i*7 + c*3 + b + 1)
+				}
+				chunk[31] |= 1
+				hh.PutBytes(chunk[:])
+			}
+			hh.MerkleizeWithMixin(li, uint64(i%3+1), 1<<20)
+			if (i+1)%256 == 0 {
+				hh.Collapse()
+			}
+		}
+		if opened != nil {
+			opened()
+		}
+		hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+		root, err := hh.HashRoot()
+		if err != nil {
+			t.Fatalf("HashRoot: %v", err)
+		}
+		return root
+	}
+
+	want := drive(NewHasher(), nil)
+
+	var walking atomic.Bool
+	var lone atomic.Int64
+	walker := curGoroutine()
+	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		// A list of two chunks is one pair of its own; only the first step
+		// of a climb and the lengths count here, which hash a node with the
+		// zero chunk or with a length.
+		if walking.Load() && len(src) == 64 && curGoroutine() == walker && isZeroTail(src[40:]) {
+			lone.Add(1)
+		}
+		return hashtree.HashByteSlice(dst, src)
+	})
+	hh.SetAsyncHashing(true)
+	walking.Store(true)
+	got := drive(hh, func() { walking.Store(false) })
+	if got != want {
+		t.Fatalf("async root %x, want %x", got, want)
+	}
+	// The lists behind the last full run are flushed by the walk in batches;
+	// none of them climbs alone.
+	if c := lone.Load(); c > 8 {
+		t.Errorf("the walk made %d single-pair length or climb calls, want next to none", c)
+	}
+}
+
+// isZeroTail reports whether b holds only zero bytes, as the upper part of a
+// length chunk does.
+func isZeroTail(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }
