@@ -413,6 +413,9 @@ func TestAsyncPanicReturnsSharedState(t *testing.T) {
 	if n := len(st.sem); n != 0 {
 		t.Errorf("%d worker slots still held", n)
 	}
+	if n := len(st.admit); n != 0 {
+		t.Errorf("%d admissions still held", n)
+	}
 	if n := len(st.bufs); n != cap(st.bufs) {
 		t.Errorf("%d of %d buffer tokens returned", n, cap(st.bufs))
 	}
@@ -494,7 +497,7 @@ func TestAsyncEnableDisable(t *testing.T) {
 	st := asyncState.Load()
 	jobs := make([]*asyncJob, 0, asyncRunners.Load())
 	for int64(len(jobs)) < asyncRunners.Load() {
-		st.sem <- struct{}{}
+		st.admit <- struct{}{}
 		job := &asyncJob{st: st, fn: blockFn, in: make([]byte, 64), outLen: 32,
 			done: make(chan struct{}, 1)}
 		asyncHandoff <- job
@@ -1729,5 +1732,298 @@ func TestAsyncQueuedHashErrorReachesCaller(t *testing.T) { //nolint:paralleltest
 	}
 	if failed.Load() == 0 {
 		t.Fatal("no job hashed; the sequence did not reach a runner")
+	}
+}
+
+// gatedHash returns a hash function for the calling goroutine's hasher that
+// holds every other goroutine at gate before it hashes, and reports each
+// call the calling goroutine makes to onWalker first.
+func gatedHash(gate <-chan struct{}, onWalker func(src []byte) error) HashFn {
+	walker := curGoroutine()
+	return func(dst, src []byte) error {
+		if curGoroutine() != walker {
+			<-gate
+		} else if err := onWalker(src); err != nil {
+			return err
+		}
+		return hashtree.HashByteSlice(dst, src)
+	}
+}
+
+// driveBusyList walks a list of n elements of elemChunks chunks each: small
+// values, a short list and plain numbers in a container, or plain chunks for
+// elemChunks 1. It calls appended once every element is in, before the list
+// is closed.
+func driveBusyList(
+	t *testing.T, hh *Hasher, n, elemChunks, cadence int, progressive bool,
+	put func(hh *Hasher, b []byte), appended func(),
+) [32]byte {
+	t.Helper()
+	outer := hh.StartTree(sszutils.TreeTypeNone)
+	put(hh, smallValue(0, 99, 96))
+	shape := sszutils.TreeTypeBinary
+	if progressive {
+		shape = sszutils.TreeTypeProgressive
+	}
+	idx := hh.StartTree(shape)
+	for i := 0; i < n; i++ {
+		if elemChunks == 1 {
+			hh.PutUint64(uint64(i))
+		} else {
+			ci := hh.StartTree(sszutils.TreeTypeNone)
+			put(hh, smallValue(i, 0, 48))
+			put(hh, smallValue(i, 1, 96))
+			li := hh.StartTree(sszutils.TreeTypeBinary)
+			hh.PutUint64(uint64(i))
+			hh.MerkleizeWithMixin(li, 1, 1<<20)
+			for c := 3; c < elemChunks; c++ {
+				hh.PutUint64(uint64(i*elemChunks + c))
+			}
+			hh.Merkleize(ci)
+		}
+		if (i+1)%cadence == 0 {
+			hh.Collapse()
+		}
+	}
+	if appended != nil {
+		appended()
+	}
+	if progressive {
+		hh.MerkleizeProgressiveWithMixin(idx, uint64(n))
+	} else {
+		hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+	}
+	hh.PutUint64(uint64(n))
+	hh.Merkleize(outer)
+	root, err := hh.HashRoot()
+	if err != nil {
+		t.Fatalf("HashRoot: %v", err)
+	}
+	return root
+}
+
+// A walk never waits for a runner: with every runner held in its hash
+// function, the walk appends the whole list, reducing the runs no runner
+// takes on its own goroutine, and the root is the synchronous one.
+func TestAsyncWalkReducesBehindBusyRunners(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	defer DisableAsyncHashing()
+
+	rootPut := func(hh *Hasher, b []byte) { hh.PutBytes(smallValueRoot(b)) }
+	bytesPut := func(hh *Hasher, b []byte) { hh.PutBytes(b) }
+
+	for _, tc := range []struct {
+		name        string
+		workers     int
+		elemChunks  int
+		cadence     int
+		progressive bool
+	}{
+		{"containers, one worker", 1, 8, 256, false},
+		{"containers, three workers", 3, 8, 1000, false},
+		{"containers closed without hints", 1, 8, 1 << 30, false},
+		{"progressive containers", 2, 8, 256, true},
+		{"sixteen-chunk containers, every element hinted", 1, 16, 1, false},
+		{"plain chunks", 1, 1, 4096, false},
+		{"progressive plain chunks", 2, 1, 1 << 30, true},
+	} {
+		EnableAsyncHashing(tc.workers)
+		st := asyncState.Load()
+		n := lazyFlushChunks/tc.elemChunks*(2*tc.workers+6) + 317
+
+		want := driveBusyList(t, NewHasher(), n, tc.elemChunks, tc.cadence, tc.progressive, rootPut, nil)
+
+		gate := make(chan struct{})
+		var (
+			inline int
+			stuck  atomic.Bool
+		)
+		hh := NewHasherWithHashFn(gatedHash(gate, func(src []byte) error {
+			if len(src) == lazyFlushChunks*32 {
+				inline++
+			}
+			return nil
+		}))
+		watchdog := time.AfterFunc(30*time.Second, func() {
+			stuck.Store(true)
+			close(gate)
+		})
+		for round := 0; round < 2; round++ {
+			hh.SetAsyncHashing(true)
+			got := driveBusyList(t, hh, n, tc.elemChunks, tc.cadence, tc.progressive, bytesPut, func() {
+				if round == 0 && watchdog.Stop() {
+					close(gate)
+				}
+			})
+			if stuck.Load() {
+				t.Fatalf("%s: the walk waited for a held runner", tc.name)
+			}
+			if got != want {
+				t.Fatalf("%s: async root %x in round %d, want %x", tc.name, got, round, want)
+			}
+			if round == 0 && inline == 0 {
+				t.Fatalf("%s: the walk reduced no run itself", tc.name)
+			}
+			hh.Reset()
+		}
+		if len(st.admit) != 0 || len(st.sem) != 0 || len(st.bufs) != cap(st.bufs) {
+			t.Fatalf("%s: %d admissions and %d worker slots held, %d of %d buffer tokens returned",
+				tc.name, len(st.admit), len(st.sem), len(st.bufs), cap(st.bufs))
+		}
+	}
+}
+
+// A progressive group that would go to a runner is reduced by the walk too
+// when other hashers hold every admission, and its root lands in the group's
+// slot.
+func TestAsyncWalkReducesGroupBehindOtherHashers(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(1)
+	defer DisableAsyncHashing()
+	st := asyncState.Load()
+
+	gate := make(chan struct{})
+	parker := NewHasherWithHashFn(gatedHash(gate, func([]byte) error { return nil }))
+	parker.SetAsyncHashing(true)
+	parker.StartTree(sszutils.TreeTypeBinary)
+	driveFlushes(parker, rand.New(rand.NewSource(3)), cap(st.admit))
+	if len(st.admit) != cap(st.admit) {
+		t.Fatalf("%d of %d admissions held by the parked hasher", len(st.admit), cap(st.admit))
+	}
+
+	// Raw chunks with frequent hints: the groups are finalized from plain
+	// leaves once enough of them are in, the one of a job's size as a job.
+	const groupChunks = 16384
+	seq := asyncSequence{progressive: true, n: 200000, cadence: 64, limit: 1 << 40}
+	want := runAsyncSequence(t, NewHasher(), seq, 5, false)
+
+	groups := 0
+	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		if len(src) == groupChunks*32 {
+			groups++
+		}
+		return hashtree.HashByteSlice(dst, src)
+	})
+	if got := runAsyncSequence(t, hh, seq, 5, true); got != want {
+		t.Errorf("root %x, want %x", got, want)
+	}
+	if groups == 0 {
+		t.Error("the walk did not reduce the group itself")
+	}
+
+	close(gate)
+	parker.Reset()
+	if len(st.admit) != 0 || len(st.bufs) != cap(st.bufs) {
+		t.Errorf("%d admissions held, %d of %d buffer tokens returned",
+			len(st.admit), len(st.bufs), cap(st.bufs))
+	}
+}
+
+// A hash error and a panic met while the walk reduces a run itself reach the
+// caller as they do from any other hash call of the walk, and leave nothing
+// of the shared state held.
+func TestAsyncWalkReductionFailure(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(1)
+	defer DisableAsyncHashing()
+	st := asyncState.Load()
+
+	errBackend := errors.New("hash function failed")
+	bytesPut := func(hh *Hasher, b []byte) { hh.PutBytes(b) }
+	n := lazyFlushChunks / 8 * 8
+
+	for _, panics := range []bool{false, true} {
+		gate := make(chan struct{})
+		hh := NewHasherWithHashFn(gatedHash(gate, func(src []byte) error {
+			if len(src) != lazyFlushChunks*32 {
+				return nil
+			}
+			if panics {
+				panic(errBackend)
+			}
+			return errBackend
+		}))
+		hh.SetAsyncHashing(true)
+
+		var (
+			raised any
+			err    error
+		)
+		func() {
+			defer func() {
+				raised = recover()
+				if raised != nil {
+					close(gate)
+				}
+			}()
+			outer := hh.StartTree(sszutils.TreeTypeNone)
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			for i := 0; i < n; i++ {
+				ci := hh.StartTree(sszutils.TreeTypeNone)
+				bytesPut(hh, smallValue(i, 0, 48))
+				for c := 1; c < 8; c++ {
+					hh.PutUint64(uint64(i*8 + c))
+				}
+				hh.Merkleize(ci)
+				if (i+1)%256 == 0 {
+					hh.Collapse()
+				}
+			}
+			close(gate)
+			hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+			hh.Merkleize(outer)
+			_, err = hh.HashRoot()
+		}()
+		if panics {
+			if raised != errBackend {
+				t.Fatalf("recovered %v, want the hash function's panic", raised)
+			}
+		} else if !errors.Is(err, errBackend) {
+			t.Fatalf("HashRoot err = %v, want %v", err, errBackend)
+		}
+		hh.Reset()
+		if len(st.admit) != 0 || len(st.sem) != 0 || len(st.bufs) != cap(st.bufs) {
+			t.Fatalf("panics=%v: %d admissions and %d worker slots held, %d of %d buffer tokens returned",
+				panics, len(st.admit), len(st.sem), len(st.bufs), cap(st.bufs))
+		}
+	}
+
+	want := driveBusyList(t, NewHasher(), 5000, 8, 256, false, bytesPut, nil)
+	healthy := NewHasherWithHashFn(hashtree.HashByteSlice)
+	healthy.SetAsyncHashing(true)
+	if got := driveBusyList(t, healthy, 5000, 8, 256, false, bytesPut, nil); got != want {
+		t.Fatalf("root %x after the failures, want %x", got, want)
+	}
+}
+
+// A warm walk that outruns its single runner, and so reduces runs itself,
+// allocates nothing.
+func TestAsyncWalkReductionAllocFree(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(1)
+	defer DisableAsyncHashing()
+
+	values := [][]byte{smallValue(1, 0, 48), smallValue(2, 1, 96)}
+	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+	n := lazyFlushChunks / 8 * 12
+	walk := func() {
+		hh.SetAsyncHashing(true)
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		for i := 0; i < n; i++ {
+			ci := hh.StartTree(sszutils.TreeTypeNone)
+			hh.PutBytes(values[0])
+			hh.PutBytes(values[1])
+			for c := 2; c < 8; c++ {
+				hh.PutUint64(uint64(i*8 + c))
+			}
+			hh.Merkleize(ci)
+		}
+		hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+		if _, err := hh.HashRoot(); err != nil {
+			t.Fatalf("HashRoot: %v", err)
+		}
+		hh.Reset()
+	}
+	for i := 0; i < 4; i++ {
+		walk()
+	}
+	if allocs := testing.AllocsPerRun(5, walk); allocs != 0 {
+		t.Errorf("%v allocations per warm walk, want 0", allocs)
 	}
 }

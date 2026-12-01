@@ -76,14 +76,18 @@ const (
 )
 
 // asyncShared is the process-wide async hashing state. sem bounds concurrent
-// reductions; a slot is held from before the job input is copied until the
-// reduction finishes. bufs is a token free list with one token per job-ring
-// slot (twice the worker count): a token is either a reusable input buffer
-// or nil before the buffer is first materialized, so job input memory is
-// strictly bounded.
+// reductions: a runner holds a slot while it reduces a job. admit bounds the
+// jobs handed to runners and not yet reduced, running or waiting, to twice
+// the worker count, so a runner that finishes a job finds the next one
+// waiting; a walk that finds it full reduces its run itself instead of
+// waiting for a runner (see enqueue). bufs is a token free list with one
+// token per job-ring slot (twice the worker count): a token is either a
+// reusable input buffer or nil before the buffer is first materialized, so
+// job input memory is strictly bounded.
 type asyncShared struct {
-	sem  chan struct{}
-	bufs chan asyncSpare
+	sem   chan struct{}
+	admit chan struct{}
+	bufs  chan asyncSpare
 }
 
 // asyncSpare is a token of the free list: a job input buffer, nil before it
@@ -148,8 +152,9 @@ func EnableAsyncHashing(workers int) {
 		return
 	}
 	st := &asyncShared{
-		sem:  make(chan struct{}, workers),
-		bufs: make(chan asyncSpare, 2*workers),
+		sem:   make(chan struct{}, workers),
+		admit: make(chan struct{}, 2*workers),
+		bufs:  make(chan asyncSpare, 2*workers),
 	}
 	for range cap(st.bufs) {
 		st.bufs <- asyncSpare{}
@@ -222,7 +227,7 @@ var asyncHandoff = make(chan *asyncJob, 64)
 // reduces it pairwise, level by level, down to outChunks chunks, which
 // drainJobs copies to dstOff. The region is copied into an input buffer and
 // stays in place. width and outChunks must be powers of two with
-// outChunks < width. Blocks while all worker slots are busy.
+// outChunks < width.
 func (h *Hasher) enqueueReduce(st *asyncShared, start, width, outChunks, dstOff int) {
 	h.enqueue(st, start, width, outChunks, dstOff, false)
 }
@@ -247,7 +252,22 @@ func (h *Hasher) enqueueRun(st *asyncShared, start, width, outChunks int) {
 // large value whole keeps the array it grew for it, where handing it over
 // would have it grow one again for the next such value.
 func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, run bool) {
-	st.sem <- struct{}{}
+	// The walk never waits for a runner. With every admission taken, the ring
+	// full of jobs still running or no job buffer free, it reduces the run
+	// here, as a job would, and goes on.
+	for h.jobCount >= len(h.jobRing) && h.jobCount > 0 && len(h.jobRing[h.jobHead].done) > 0 {
+		h.drainOldestJob()
+	}
+	if h.jobCount >= len(h.jobRing) && h.jobCount > 0 {
+		h.reduceInline(start, width, outChunks, dstOff, run)
+		return
+	}
+	select {
+	case st.admit <- struct{}{}:
+	default:
+		h.reduceInline(start, width, outChunks, dstOff, run)
+		return
+	}
 
 	// Getting a buffer or ring slot can drain an earlier job and re-raise its
 	// hash function's panic, and flushing what is queued can hash. The
@@ -260,7 +280,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	)
 	defer func() {
 		if !handedOff {
-			<-st.sem
+			<-st.admit
 			if tokened {
 				spare.buf = spare.buf[:0]
 				st.bufs <- spare
@@ -270,7 +290,11 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 
 	need := width * 32
 	end := start + need
-	spare, tokened = h.getJobBuf(st, need)
+	var ok bool
+	if spare, tokened, ok = h.getJobBuf(st, need); !ok {
+		h.reduceInline(start, width, outChunks, dstOff, run)
+		return
+	}
 	if h.queuedEnd > start && h.queued.across(start, end) {
 		// The hole belongs to neither side: everything queued is hashed
 		// here, and the job carries nothing.
@@ -339,8 +363,11 @@ func asyncJobRunner() {
 		slot := <-asyncHandoff
 		asyncIdle.Add(-1)
 
+		st := slot.st
+		st.sem <- struct{}{}
 		reduceAsyncJob(slot)
-		<-slot.st.sem
+		<-st.sem
+		<-st.admit
 		slot.done <- struct{}{}
 	}
 }
@@ -384,11 +411,13 @@ func (h *Hasher) shiftQueued(from, shift int) {
 // getJobBuf obtains a job input buffer of at least need bytes. It never
 // blocks on the free list — hashers share it, and blocking while every
 // hasher's tokens sit in completed-but-undrained jobs would deadlock.
-// Instead it drains this hasher's own oldest job to recover a token, and as
-// a last resort (all tokens held by other hashers) takes an untracked
-// one-off buffer. An undersized token (oversized job) is also swapped for a
-// one-off, with the token restored as nil at drain.
-func (h *Hasher) getJobBuf(st *asyncShared, need int) (asyncSpare, bool) {
+// Instead it drains this hasher's own oldest job to recover a token once that
+// job is reduced, and reports ok false while it is still running: the caller
+// reduces its run itself. As a last resort (all tokens held by other
+// hashers) it takes an untracked one-off buffer. An undersized token
+// (oversized job) is also swapped for a one-off, with the token restored as
+// nil at drain.
+func (h *Hasher) getJobBuf(st *asyncShared, need int) (spare asyncSpare, tokened, ok bool) {
 	for {
 		select {
 		case spare := <-st.bufs:
@@ -397,14 +426,39 @@ func (h *Hasher) getJobBuf(st *asyncShared, need int) (asyncSpare, bool) {
 				// joins the reuse cycle at drain.
 				spare.buf = make([]byte, max(asyncSpareSize, need))
 			}
-			return spare, true
+			return spare, true, true
 		default:
 		}
 		if h.jobCount == 0 {
-			return asyncSpare{buf: make([]byte, need)}, false
+			return asyncSpare{buf: make([]byte, need)}, false, true
+		}
+		if len(h.jobRing[h.jobHead].done) == 0 {
+			// The tokens sit in jobs that are still running.
+			return asyncSpare{}, false, false
 		}
 		h.drainOldestJob()
 	}
+}
+
+// reduceInline does a job's work on the walking goroutine: it reduces
+// buf[start:start+width*32] in place to outChunks chunks, level by level, and
+// leaves them where the job's result would have been written.
+func (h *Hasher) reduceInline(start, width, outChunks, dstOff int, run bool) {
+	h.flushQueued()
+	end := start + width*32
+	for w := width; w > outChunks; w /= 2 {
+		h.setHashErr(h.hash(h.buf[start:start+w/2*32], h.buf[start:start+w*32]))
+	}
+	if !run {
+		if dstOff != start {
+			copy(h.buf[dstOff:dstOff+outChunks*32], h.buf[start:start+outChunks*32])
+		}
+		return
+	}
+	holeEnd := start + outChunks*32
+	tail := max(len(h.buf)-end, 0)
+	copy(h.buf[holeEnd:], h.buf[end:])
+	h.buf = h.buf[:holeEnd+tail]
 }
 
 // claimJobSlot returns the next free ring slot, draining the oldest job
