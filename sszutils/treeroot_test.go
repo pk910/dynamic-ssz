@@ -6,6 +6,7 @@ package sszutils
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 )
 
@@ -19,6 +20,11 @@ type collapseCounter struct {
 
 func (c *collapseCounter) Append(b []byte) { c.data = append(c.data, b...) }
 func (c *collapseCounter) Collapse()       { c.hints = append(c.hints, len(c.data)) }
+
+// AppendUint64 is what a big-endian host appends the values through.
+func (c *collapseCounter) AppendUint64(v uint64) {
+	c.data = binary.LittleEndian.AppendUint64(c.data, v)
+}
 
 // HashUint64Slice appends the encoding MarshalUint64Slice gives, with a
 // collapse hint behind every full piece but the last.

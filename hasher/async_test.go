@@ -1657,3 +1657,77 @@ func isZeroTail(b []byte) bool {
 	}
 	return true
 }
+
+// A small value put inside a packed scope leaves its hole off the chunk grid.
+// Where that hole reaches across the end of a region that goes to a job, it
+// is filled before the region is taken, and the root is the synchronous one.
+func TestAsyncHoleAcrossRegionEnd(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	raw := make([]byte, asyncBufSize+1<<16)
+	for i := range raw {
+		raw[i] = byte(i*7 + 1)
+	}
+	drive := func(hh *Hasher) [32]byte {
+		idx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+		hh.Append(raw[:asyncBufSize-16])
+		hh.PutBytes(smallValue(5, 0, 48)) // its hole lies 16 bytes on either side of a megabyte
+		hh.Append(raw[asyncBufSize-16:])
+		hh.Collapse()
+		hh.Merkleize(idx)
+		root, err := hh.HashRoot()
+		if err != nil {
+			t.Fatalf("HashRoot: %v", err)
+		}
+		return root
+	}
+
+	want := drive(NewHasher())
+	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+	hh.SetAsyncHashing(true)
+	if got := drive(hh); got != want {
+		t.Fatalf("async root %x, want %x", got, want)
+	}
+}
+
+// A hash function that fails while a job reduces the queued values it took
+// with its run is reported by HashRoot.
+func TestAsyncQueuedHashErrorReachesCaller(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	errBackend := errors.New("hash backend unavailable")
+	walker := curGoroutine()
+	var failed atomic.Int64
+	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		if curGoroutine() != walker {
+			failed.Add(1)
+			return errBackend
+		}
+		return hashtree.HashByteSlice(dst, src)
+	})
+	hh.SetAsyncHashing(true)
+
+	const elemChunks = 8
+	n := lazyFlushChunks/elemChunks + 10
+	idx := hh.StartTree(sszutils.TreeTypeBinary)
+	for i := 0; i < n; i++ {
+		ci := hh.StartTree(sszutils.TreeTypeNone)
+		hh.PutBytes(smallValue(i, 0, 48))
+		for c := 1; c < elemChunks; c++ {
+			hh.PutUint64(uint64(i*elemChunks + c))
+		}
+		hh.Merkleize(ci)
+		if (i+1)%256 == 0 {
+			hh.Collapse()
+		}
+	}
+	hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+	if _, err := hh.HashRoot(); !errors.Is(err, errBackend) {
+		t.Fatalf("HashRoot err = %v, want %v", err, errBackend)
+	}
+	if failed.Load() == 0 {
+		t.Fatal("no job hashed; the sequence did not reach a runner")
+	}
+}

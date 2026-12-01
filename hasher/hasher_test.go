@@ -3050,3 +3050,141 @@ func TestHasherListClimbsErrorAndAllocs(t *testing.T) {
 		t.Fatalf("HashRoot err = %v, want %v", err, errBackend)
 	}
 }
+
+// The queues of a deferred answer for their holes on their own: whether one
+// reaches across the end of a region, which entries a region takes, and where
+// the holes behind a shrunk run end up.
+func TestDeferredHoles(t *testing.T) {
+	node := func(v byte) []byte { return bytes.Repeat([]byte{v}, 32) }
+
+	var small deferred
+	small.small[0].in = make([]byte, 64)
+	small.small[0].off = []int{16} // a hole at 16..48, as a value in a packed scope leaves
+	if !small.across(0, 32) {
+		t.Error("a small value's hole across the end of a region went unnoticed")
+	}
+	if small.across(64, 128) {
+		t.Error("a hole in front of a region counted as reaching across it")
+	}
+
+	var climbs deferred
+	climbs.climbs.node = node(1)
+	climbs.climbs.off = []int{16}
+	climbs.climbs.meta = []climbMeta{{num: 1}}
+	if !climbs.across(32, 64) {
+		t.Error("a list root's hole across the start of a region went unnoticed")
+	}
+
+	// Three list roots, of which a region takes the middle one.
+	var d, job deferred
+	for i, off := range []int{0, 64, 128} {
+		d.climbs.node = append(d.climbs.node, node(byte(i+1))...)
+		d.climbs.off = append(d.climbs.off, off)
+		d.climbs.meta = append(d.climbs.meta, climbMeta{num: uint64(i + 1), level: uint8(i), depth: 9})
+	}
+	if left := d.carry(&job, 64, 96); left != 160 {
+		t.Errorf("highest hole left ends at %d, want 160", left)
+	}
+	if len(job.climbs.off) != 1 || job.climbs.off[0] != 64 || job.climbs.meta[0].num != 2 || !bytes.Equal(job.climbs.node, node(2)) {
+		t.Errorf("the region took %v %v %x, want the entry at 64", job.climbs.off, job.climbs.meta, job.climbs.node)
+	}
+	if len(d.climbs.off) != 2 || d.climbs.off[0] != 0 || d.climbs.off[1] != 128 ||
+		d.climbs.meta[1].num != 3 || !bytes.Equal(d.climbs.node, append(node(1), node(3)...)) {
+		t.Errorf("left behind %v %v %x, want the entries at 0 and 128", d.climbs.off, d.climbs.meta, d.climbs.node)
+	}
+
+	d.shift(100, 32)
+	if d.climbs.off[0] != 0 || d.climbs.off[1] != 96 {
+		t.Errorf("holes after a shift at %v, want 0 and 96", d.climbs.off)
+	}
+
+	// A region that holds every list root takes the queue as it is.
+	var whole deferred
+	if left := d.carry(&whole, 0, 128); left != 0 {
+		t.Errorf("highest hole left ends at %d, want none", left)
+	}
+	if len(whole.climbs.off) != 2 || len(d.climbs.off) != 0 {
+		t.Errorf("the region took %v and left %v, want both entries taken", whole.climbs.off, d.climbs.off)
+	}
+}
+
+// A hash function that fails while lists climb is reported by the climb at
+// every step it can fail in: the length of a list on its own, a level of
+// lists that end at different depths, and the lengths of a run.
+func TestClimbQueueHashError(t *testing.T) {
+	errBackend := errors.New("hash backend unavailable")
+	fail := func(dst, src []byte) error { return errBackend }
+	zero := NewHasher().zero
+
+	queue := func(metas ...climbMeta) *climbQueue {
+		q := &climbQueue{}
+		for i, m := range metas {
+			q.node = append(q.node, bytes.Repeat([]byte{byte(i + 1)}, 32)...)
+			q.off = append(q.off, i*32)
+			q.meta = append(q.meta, m)
+		}
+		return q
+	}
+	for name, q := range map[string]*climbQueue{
+		"length of a list alone":     queue(climbMeta{num: 1, level: 3, depth: 3}),
+		"level of mixed depths":      queue(climbMeta{num: 1, level: 0, depth: 2}, climbMeta{num: 2, level: 0, depth: 5}),
+		"lengths of a run of lists":  queue(climbMeta{num: 1, level: 4, depth: 4}, climbMeta{num: 2, level: 4, depth: 4}),
+		"level of lists of one type": queue(climbMeta{num: 1, level: 0, depth: 4}, climbMeta{num: 2, level: 1, depth: 4}),
+	} {
+		if err := q.reduce(fail, zero); !errors.Is(err, errBackend) {
+			t.Errorf("%s: err = %v, want %v", name, err, errBackend)
+		}
+	}
+
+	// Lists that end at different depths climb to the roots they have alone.
+	mixed := queue(climbMeta{num: 7, level: 0, depth: 2}, climbMeta{num: 9, level: 1, depth: 5}, climbMeta{num: 4, level: 3, depth: 3})
+	want := make([][]byte, len(mixed.meta))
+	for i, m := range mixed.meta {
+		alone := queue(m)
+		copy(alone.node, mixed.node[i*32:i*32+32])
+		if err := alone.reduce(hashtree.HashByteSlice, zero); err != nil {
+			t.Fatalf("list %d alone: %v", i, err)
+		}
+		want[i] = alone.node
+	}
+	if err := mixed.reduce(hashtree.HashByteSlice, zero); err != nil {
+		t.Fatalf("mixed depths: %v", err)
+	}
+	for i := range want {
+		if !bytes.Equal(mixed.node[i*32:i*32+32], want[i]) {
+			t.Errorf("list %d of mixed depths: root %x, want %x", i, mixed.node[i*32:i*32+32], want[i])
+		}
+	}
+}
+
+// A collapsed scope whose chunks were reduced behind its back counts more
+// nodes than it holds, and its reduction reads below its own start. A hole
+// there is filled first: the walk has the root of the same walk with the
+// value put as its root.
+func TestHasherMisorderedCollapseFillsHoles(t *testing.T) {
+	value := smallValue(3, 0, 48)
+	walk := func(put []byte) ([32]byte, error) {
+		hh := NewHasher()
+		outer := hh.StartTree(sszutils.TreeTypeNone)
+		hh.PutBytes(put) // sits right in front of the list
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		for i := 0; i < 300; i++ {
+			hh.PutUint64(uint64(i + 1))
+		}
+		hh.Collapse()
+		// Two chunks of the list reduced outside any scope of their own.
+		hh.Merkleize(hh.CurrentIndex() - 64)
+		hh.MerkleizeWithMixin(idx, 299, 1<<20)
+		hh.Merkleize(outer)
+		return hh.HashRoot()
+	}
+
+	want, wantErr := walk(smallValueRoot(value))
+	got, gotErr := walk(value)
+	if (gotErr == nil) != (wantErr == nil) {
+		t.Fatalf("err = %v, want %v", gotErr, wantErr)
+	}
+	if got != want {
+		t.Fatalf("root %x, want %x", got, want)
+	}
+}
