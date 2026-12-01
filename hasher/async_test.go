@@ -671,14 +671,15 @@ func driveFlushes(hh *Hasher, rng *rand.Rand, count int) {
 	}
 }
 
-// TestAsyncRingOverflow drives a hasher into a full ring that still finds a
-// free token (possible when a tokenless job sits under tokened ones), so
-// claiming the next slot has to drain the oldest job for ring space rather
-// than for a token. The token distribution is orchestrated through a second
-// hasher that parks while holding tokens.
+// TestAsyncRingOverflow drives a hasher towards a full ring that still
+// finds a free token (possible when a tokenless job sits under tokened
+// ones): the next run leaves as a job once the oldest one is reduced, or is
+// reduced by the walk. The token distribution is orchestrated through a
+// second hasher that parks while holding tokens.
 func TestAsyncRingOverflow(t *testing.T) {
 	EnableAsyncHashing(8) // ring and token count: 16
 	defer DisableAsyncHashing()
+	st := asyncState.Load()
 
 	rng := rand.New(rand.NewSource(51))
 	parker := NewHasherWithHashFn(hashtree.HashByteSlice)
@@ -686,33 +687,38 @@ func TestAsyncRingOverflow(t *testing.T) {
 	worker := NewHasherWithHashFn(hashtree.HashByteSlice)
 	worker.SetAsyncHashing(true)
 
-	// parker takes all 16 tokens and parks.
+	// parker takes the tokens and parks.
 	parker.StartTree(sszutils.TreeTypeBinary)
 	driveFlushes(parker, rng, 16)
 
-	// worker's first job finds no token: tokenless path.
+	// worker's first job finds no token, or no admission.
 	worker.StartTree(sszutils.TreeTypeBinary)
 	driveFlushes(worker, rng, 1)
 
-	// 15 tokens come free; worker stacks 15 tokened jobs on the tokenless
-	// one, filling its ring.
-	for i := 0; i < 15; i++ {
+	// Tokens come free; worker stacks tokened jobs on the first one, up to
+	// a full ring.
+	for parker.jobCount > 1 {
 		parker.drainOldestJob()
 	}
 	driveFlushes(worker, rng, 15)
-	if worker.jobCount != 16 {
-		t.Fatalf("worker ring not full: %d", worker.jobCount)
+	if worker.jobCount > len(worker.jobRing) {
+		t.Fatalf("%d jobs in a ring of %d", worker.jobCount, len(worker.jobRing))
 	}
 
-	// One more free token: the next enqueue gets it on the first try with a
-	// full ring, forcing the ring-space drain in claimJobSlot.
-	parker.drainOldestJob()
+	// One more free token, and one more run against the ring as it stands.
+	for parker.jobCount > 0 {
+		parker.drainOldestJob()
+	}
 	driveFlushes(worker, rng, 1)
 
 	parker.Reset()
 	worker.Reset()
 	if parker.jobCount != 0 || worker.jobCount != 0 {
 		t.Fatalf("rings not drained: parker=%d worker=%d", parker.jobCount, worker.jobCount)
+	}
+	if len(st.admit) != 0 || len(st.sem) != 0 || len(st.bufs) != cap(st.bufs) {
+		t.Fatalf("%d admissions and %d worker slots held, %d of %d buffer tokens returned",
+			len(st.admit), len(st.sem), len(st.bufs), cap(st.bufs))
 	}
 }
 
@@ -1710,6 +1716,41 @@ func TestAsyncHoleAcrossRegionEnd(t *testing.T) { //nolint:paralleltest // async
 	hh.SetAsyncHashing(true)
 	if got := drive(hh); got != want {
 		t.Fatalf("async root %x, want %x", got, want)
+	}
+}
+
+// A hash function that panics while the hole across a region's end is filled,
+// after the buffer token for the region's job was drawn, leaves the token,
+// the admission and the worker slots for reuse.
+func TestAsyncHoleFillPanicReturnsSharedState(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+	st := asyncState.Load()
+
+	raw := make([]byte, asyncBufSize+1<<16)
+	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		if len(src) == 64 {
+			panic("hash function failed")
+		}
+		return hashtree.HashByteSlice(dst, src)
+	})
+	hh.SetAsyncHashing(true)
+	func() {
+		defer func() {
+			if r := recover(); r != "hash function failed" {
+				t.Fatalf("got %v, want the hash function's panic", r)
+			}
+		}()
+		hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+		hh.Append(raw[:asyncBufSize-16])
+		hh.PutBytes(smallValue(5, 0, 48))
+		hh.Append(raw[asyncBufSize-16:])
+		hh.Collapse()
+	}()
+	hh.Reset()
+	if len(st.admit) != 0 || len(st.sem) != 0 || len(st.bufs) != cap(st.bufs) {
+		t.Fatalf("%d admissions and %d worker slots held, %d of %d buffer tokens returned",
+			len(st.admit), len(st.sem), len(st.bufs), cap(st.bufs))
 	}
 }
 

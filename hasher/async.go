@@ -461,10 +461,10 @@ func (h *Hasher) reduceInline(start, width, outChunks, dstOff int, run bool) {
 	h.buf = h.buf[:holeEnd+tail]
 }
 
-// claimJobSlot returns the next free ring slot, draining the oldest job
-// first when the ring is full. The ring is sized to twice the worker count
-// and only (re)sized while empty, so slot pointers held by running jobs
-// stay valid.
+// claimJobSlot returns the next free ring slot; enqueue only asks for one
+// while the ring has room. The ring is sized to twice the worker count and
+// only (re)sized while empty, so slot pointers held by running jobs stay
+// valid.
 func (h *Hasher) claimJobSlot(st *asyncShared) *asyncJob {
 	if h.jobCount == 0 && len(h.jobRing) < cap(st.bufs) {
 		if size := cap(st.bufs); size <= asyncRingInline {
@@ -472,9 +472,6 @@ func (h *Hasher) claimJobSlot(st *asyncShared) *asyncJob {
 		} else {
 			h.jobRing = make([]asyncJob, size)
 		}
-	}
-	for h.jobCount >= len(h.jobRing) {
-		h.drainOldestJob()
 	}
 	slot := &h.jobRing[(h.jobHead+h.jobCount)%len(h.jobRing)]
 	h.jobCount++
