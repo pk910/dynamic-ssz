@@ -68,11 +68,11 @@ func (t *Validator) UnmarshalSSZ(buf []byte) (err error) {
 	}
 	{ // Field #0 'Pubkey' (static)
 		buf := buf[0:48]
-		copy(t.Pubkey[:], buf)
+		t.Pubkey = *(*[48]byte)(buf)
 	}
 	{ // Field #1 'WithdrawalCredentials' (static)
 		buf := buf[48:80]
-		copy(t.WithdrawalCredentials[:], buf)
+		t.WithdrawalCredentials = *(*[32]byte)(buf)
 	}
 	{ // Field #2 'EffectiveBalance' (static)
 		buf := buf[80:88]

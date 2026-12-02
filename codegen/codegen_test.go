@@ -201,9 +201,9 @@ type storedBytesHolder struct {
 	G [8]byte  `ssz-type:"bitvector"`
 }
 
-// A byte vector of its encoded length up to maxStoredByteVector is stored as
-// one value; a longer one, one longer than its encoding, one behind a pointer
-// and byte arrays of other SSZ types are appended.
+// A byte vector of its encoded length up to maxStoredByteVector is stored and
+// loaded as one value; a longer one, one longer than its encoding, one behind a
+// pointer and byte arrays of other SSZ types are appended and copied.
 func TestGenerateStoredByteArrays(t *testing.T) {
 	cg := NewCodeGenerator(nil)
 	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[storedBytesHolder]()))
@@ -218,6 +218,11 @@ func TestGenerateStoredByteArrays(t *testing.T) {
 		"*(*[64]byte)(dst[len(dst)-64:]) = t.B\n",
 		"dst = append(dst, t.C[:96]...)",
 		"dst = append(dst, t.D[:4]...)",
+		"t.A = *(*[32]byte)(buf)\n",
+		"t.B = *(*[64]byte)(buf)\n",
+		"copy(t.C[:], buf)",
+		"copy(t.D[:], buf)",
+		"copy((*t.E)[:], buf)",
 	} {
 		if !strings.Contains(code, want) {
 			t.Errorf("generated code lacks %q", want)
@@ -225,6 +230,9 @@ func TestGenerateStoredByteArrays(t *testing.T) {
 	}
 	if n := strings.Count(code, "sszutils.ExtendBytes(dst, "); n != 2 {
 		t.Errorf("emitted %d stores, want 2 (A and B)", n)
+	}
+	if n := strings.Count(code, " = *(*["); n != 2 {
+		t.Errorf("emitted %d loads, want 2 (A and B)", n)
 	}
 }
 

@@ -14,9 +14,10 @@ import (
 	"github.com/pk910/dynamic-ssz/ssztypes"
 )
 
-// maxStoredByteVector is the largest byte array that generated marshal code
-// stores as one value; up to this size the copy is inline moves on amd64 and
-// arm64 with every supported Go version, above it a runtime call as with append.
+// maxStoredByteVector is the largest byte array that generated marshal and
+// unmarshal code copies as one value; up to this size the copy is inline moves
+// on amd64 and arm64 with every supported Go version, while a larger one can be
+// a runtime call on older versions.
 const maxStoredByteVector = 64
 
 // marshalContext contains the state and utilities for generating marshal methods.
@@ -1100,9 +1101,10 @@ func (ctx *marshalContext) marshalUnion(desc *ssztypes.TypeDescriptor, varName s
 	return nil
 }
 
-// storesByteArray reports whether src, a short byte vector laid out as its
-// encoding, is stored as one array value: a dereferenced array (an optional's
-// (*t)) may overlap the destination, so the compiler copies it with memmove.
-func storesByteArray(desc *ssztypes.TypeDescriptor, src string) bool {
-	return desc.Len <= maxStoredByteVector && isBulkBytesElem(desc) && !strings.HasPrefix(src, "(*")
+// storesByteArray reports whether v, a short byte vector laid out as its
+// encoding, is copied to or from the buffer as one array value: a dereferenced
+// array such as (*t) may overlap the buffer, so the compiler copies it with
+// memmove either way.
+func storesByteArray(desc *ssztypes.TypeDescriptor, v string) bool {
+	return desc.Len <= maxStoredByteVector && isBulkBytesElem(desc) && !strings.HasPrefix(v, "(*")
 }
