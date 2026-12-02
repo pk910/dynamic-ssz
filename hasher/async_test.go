@@ -2208,3 +2208,66 @@ func TestAsyncHandoffFullWalkReducesJob(t *testing.T) { //nolint:paralleltest //
 			len(st.admit), len(st.sem), len(st.bufs), cap(st.bufs))
 	}
 }
+
+// A run of exactly as many queued entries as it has chunks goes to its job
+// with all of them: the walk does not hash the full queue itself one entry
+// before the run is handed over. Both queues are covered, the list climbs
+// with a list of single-chunk lists and the small values with a list of
+// 48-byte values.
+func TestAsyncFullQueueTravelsWithJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	const n = lazyFlushChunks
+	for _, tc := range []struct {
+		name string
+		put  func(hh *Hasher, i int)
+	}{
+		{"list climbs", func(hh *Hasher, i int) {
+			li := hh.StartTree(sszutils.TreeTypeBinary)
+			hh.PutUint64(uint64(i) + 1)
+			hh.MerkleizeWithMixin(li, 1, 1<<20)
+		}},
+		{"small values", func(hh *Hasher, i int) {
+			hh.PutBytes(smallValue(i, 0, 48))
+		}},
+	} {
+		drive := func(hh *Hasher) [32]byte {
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			for i := 0; i < n; i++ {
+				tc.put(hh, i)
+				if (i+1)%256 == 0 {
+					hh.Collapse()
+				}
+			}
+			hh.MerkleizeWithMixin(idx, n, 1<<40)
+			root, err := hh.HashRoot()
+			if err != nil {
+				t.Fatalf("%s: HashRoot: %v", tc.name, err)
+			}
+			return root
+		}
+		want := drive(NewHasher())
+
+		walker := curGoroutine()
+		var onWalker, onRunner atomic.Int64
+		hh := NewHasherWithHashFn(func(dst, src []byte) error {
+			if len(src) == n*64 {
+				if curGoroutine() == walker {
+					onWalker.Add(1)
+				} else {
+					onRunner.Add(1)
+				}
+			}
+			return hashtree.HashByteSlice(dst, src)
+		})
+		hh.SetAsyncHashing(true)
+		if got := drive(hh); got != want {
+			t.Errorf("%s: async root %x, want %x", tc.name, got, want)
+		}
+		if onWalker.Load() != 0 || onRunner.Load() == 0 {
+			t.Errorf("%s: %d full-queue hash calls on the walk and %d in a job, want all in a job",
+				tc.name, onWalker.Load(), onRunner.Load())
+		}
+	}
+}

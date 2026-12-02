@@ -336,7 +336,7 @@ func (h *Hasher) fillRegionUpTo32(indx int) {
 
 // Append appends raw bytes to the buffer without padding.
 func (h *Hasher) Append(i []byte) {
-	if len(i) > asyncBufSize && h.appendRuns(i) {
+	if len(i) >= asyncBufSize+32 && h.appendRuns(i) {
 		return
 	}
 	h.buf = append(h.buf, i...)
@@ -357,7 +357,9 @@ func (h *Hasher) appendRuns(b []byte) bool {
 	if !layer.incremental || !layer.packed || layer.bufIdx != len(h.buf) {
 		return false
 	}
-	for len(b) > asyncBufSize {
+	// The last 32 bytes are never collapsed here: they stay the tail of
+	// the buffer, which Hash returns.
+	for len(b) >= asyncBufSize+32 {
 		h.buf = append(h.buf, b[:asyncBufSize]...)
 		h.Collapse()
 		b = b[asyncBufSize:]
@@ -719,7 +721,7 @@ func (h *Hasher) deferSmall(b []byte) {
 	// With async hashing the queue keeps growing with the pending run or
 	// chunk run it belongs to, so the background job that reduces the run
 	// takes the entries with it.
-	if len(q.off) >= smallFlushCount && (len(q.off) >= lazyFlushChunks || h.asyncShared() == nil) {
+	if len(q.off) >= smallFlushCount && (len(q.off) > lazyFlushChunks || h.asyncShared() == nil) {
 		h.flushQueued()
 	}
 }
@@ -1059,7 +1061,7 @@ func (h *Hasher) deferClimb(indx int, level, depth uint8, num uint64) {
 	h.buf = h.buf[:indx+32]
 	h.queuedEnd = indx + 32
 
-	if len(q.off) >= smallFlushCount && (len(q.off) >= lazyFlushChunks || h.asyncShared() == nil) {
+	if len(q.off) >= smallFlushCount && (len(q.off) > lazyFlushChunks || h.asyncShared() == nil) {
 		h.flushQueued()
 	}
 }

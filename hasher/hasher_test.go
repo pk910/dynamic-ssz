@@ -2831,6 +2831,30 @@ func TestHasherUint64SlicePieces(t *testing.T) { //nolint:paralleltest // async 
 	}
 }
 
+// Hash returns the last 32 bytes appended, also behind content of more than a
+// megabyte that the hasher took in pieces, with and without async hashing.
+func TestHasherLargeAppendKeepsTail(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	for _, size := range []int{asyncBufSize + 8, asyncBufSize + 31, asyncBufSize + 32, 2*asyncBufSize + 8, 3 * asyncBufSize, 3*asyncBufSize + 40} {
+		content := make([]byte, size)
+		for i := range content {
+			content[i] = byte(i*13 + i>>9 + 1)
+		}
+		for _, async := range []bool{false, true} {
+			hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+			hh.SetAsyncHashing(async)
+			hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+			hh.Append(content)
+			if got := hh.Hash(); !bytes.Equal(got, content[size-32:]) {
+				t.Errorf("%d bytes, async %v: tail %x, want the last appended bytes %x", size, async, got, content[size-32:])
+			}
+			hh.Reset()
+		}
+	}
+}
+
 // Content of more than a megabyte appended behind a region that was opened
 // with Index and already reduced leaves that region alone: the caller can mix
 // the content into it and reduce it again, in any enclosing scope, and gets
