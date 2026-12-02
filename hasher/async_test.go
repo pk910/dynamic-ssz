@@ -1329,10 +1329,9 @@ func TestAsyncCollapseHintOnUndeclaredScope(t *testing.T) {
 	}
 }
 
-// With async hashing the small values of a deferred run are reduced by the
-// background job that reduces the run: the walk hands them over with the
-// region and hashes none of them itself. Entries queued behind a handed-off
-// run keep pointing at their holes when the run shrinks.
+// Whole batches of small values travel with their run. A batch that extends
+// beyond the run is settled before its trailing roots move. Both paths use
+// wide hash calls and produce the same root as an eager walk.
 func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(2)
 	defer DisableAsyncHashing()
@@ -1398,7 +1397,7 @@ func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest
 					if hh.jobCount == 0 {
 						t.Errorf("no job outstanding after %d elements", done)
 					}
-					if queued := len(hh.queued.small[0].off) + len(hh.queued.small[1].off); queued != 0 {
+					if queued := len(hh.queued.roots); queued != 0 {
 						t.Errorf("%d small reductions still queued after %d elements", queued, done)
 					}
 					handedOff = true
@@ -1435,8 +1434,7 @@ func curGoroutine() string {
 // Random lists around the job size, of containers and of plain values, behind
 // a few small values of the enclosing container: with async hashing the root
 // is the one of the same walk with every small value put as its root, whether
-// its reduction went to a job whole, was split off the queue, stayed queued
-// behind a job or was hashed by the walk.
+// a job took its batch whole or the walk settled a batch spanning the job boundary.
 func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(3)
 	defer DisableAsyncHashing()
@@ -1652,8 +1650,13 @@ func TestAsyncListClimbsTravelWithJob(t *testing.T) { //nolint:paralleltest // a
 
 	var walking atomic.Bool
 	var lone atomic.Int64
+	var fullBatchOnRunner atomic.Bool
 	walker := curGoroutine()
 	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		// At the exact job boundary the full batch travels with its holes.
+		if len(src) == lazyFlushChunks*64 && curGoroutine() != walker {
+			fullBatchOnRunner.Store(true)
+		}
 		// A list of two chunks is one pair of its own; only the first step
 		// of a climb and the lengths count here, which hash a node with the
 		// zero chunk or with a length.
@@ -1667,6 +1670,9 @@ func TestAsyncListClimbsTravelWithJob(t *testing.T) { //nolint:paralleltest // a
 	got := drive(hh, func() { walking.Store(false) })
 	if got != want {
 		t.Fatalf("async root %x, want %x", got, want)
+	}
+	if !fullBatchOnRunner.Load() {
+		t.Fatal("no runner received a full batch of list climbs")
 	}
 	// The lists behind the last full run are flushed by the walk in batches;
 	// none of them climbs alone.
@@ -1950,23 +1956,32 @@ func TestAsyncWalkReducesGroupBehindOtherHashers(t *testing.T) { //nolint:parall
 	}
 
 	// Raw chunks with frequent hints: the groups are finalized from plain
-	// leaves once enough of them are in, the one of a job's size as a job.
+	// leaves once enough of them are in, the one of a job's size as a job,
+	// the wider ones from megabyte runs reduced ahead of them. With no
+	// runner to take either, the walk reduces them and goes on to finalize
+	// the groups in the same round: the last sequence ends one chunk into
+	// the group behind a complete one.
 	const groupChunks = 16384
-	seq := asyncSequence{progressive: true, n: 200000, cadence: 64, limit: 1 << 40}
-	want := runAsyncSequence(t, NewHasher(), seq, 5, false)
+	for _, seq := range []asyncSequence{
+		{progressive: true, n: 200000, cadence: 64, limit: 1 << 40},
+		{progressive: true, n: 349525, cadence: 256, limit: 1 << 40},
+		{progressive: true, n: 349526, cadence: 256, limit: 1 << 40},
+	} {
+		want := runAsyncSequence(t, NewHasher(), seq, 5, false)
 
-	groups := 0
-	hh := NewHasherWithHashFn(func(dst, src []byte) error {
-		if len(src) == groupChunks*32 {
-			groups++
+		groups := 0
+		hh := NewHasherWithHashFn(func(dst, src []byte) error {
+			if len(src) == groupChunks*32 {
+				groups++
+			}
+			return hashtree.HashByteSlice(dst, src)
+		})
+		if got := runAsyncSequence(t, hh, seq, 5, true); got != want {
+			t.Errorf("%s: root %x, want %x", seq, got, want)
 		}
-		return hashtree.HashByteSlice(dst, src)
-	})
-	if got := runAsyncSequence(t, hh, seq, 5, true); got != want {
-		t.Errorf("root %x, want %x", got, want)
-	}
-	if groups == 0 {
-		t.Error("the walk did not reduce the group itself")
+		if groups == 0 {
+			t.Errorf("%s: the walk did not reduce the group itself", seq)
+		}
 	}
 
 	close(gate)
@@ -2085,5 +2100,108 @@ func TestAsyncWalkReductionAllocFree(t *testing.T) { //nolint:paralleltest // as
 	}
 	if allocs := testing.AllocsPerRun(5, walk); allocs != 0 {
 		t.Errorf("%v allocations per warm walk, want 0", allocs)
+	}
+}
+
+// HashErr reports the failure of a small value's reduction wherever that
+// reduction went: a value whose hash the backend refuses is reported while
+// its scope is still open, also when a job took it along with its run.
+func TestAsyncHashErrSettlesJobs(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+
+	errBackend := errors.New("hash backend unavailable")
+	const elemChunks = 8
+	n := lazyFlushChunks/elemChunks + 10
+	refused := smallValue(n-20, 0, 48) // among the last values of the run a job takes
+	hh := NewHasherWithHashFn(func(dst, src []byte) error {
+		if bytes.Contains(src, refused) {
+			return errBackend
+		}
+		return hashtree.HashByteSlice(dst, src)
+	})
+	hh.SetAsyncHashing(true)
+
+	idx := hh.StartTree(sszutils.TreeTypeBinary)
+	for i := 0; i < n; i++ {
+		ci := hh.StartTree(sszutils.TreeTypeNone)
+		hh.PutBytes(smallValue(i, 0, 48))
+		for c := 1; c < elemChunks; c++ {
+			hh.PutUint64(uint64(i*elemChunks + c))
+		}
+		hh.Merkleize(ci)
+	}
+	if err := hh.HashErr(); !errors.Is(err, errBackend) {
+		t.Fatalf("HashErr = %v with the list open, want %v", err, errBackend)
+	}
+	hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
+	if _, err := hh.HashRoot(); !errors.Is(err, errBackend) {
+		t.Fatalf("HashRoot err = %v, want %v", err, errBackend)
+	}
+}
+
+// With every runner busy and the handoff queue full, a run that was admitted
+// as a job is reduced by the walk in the runner's place: the walk does not
+// wait for room in the queue.
+func TestAsyncHandoffFullWalkReducesJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	defer DisableAsyncHashing()
+
+	// One runner per worker slot, and admissions for the queue's length on
+	// top of them.
+	workers := max(cap(asyncHandoff)+1, int(asyncRunners.Load()))
+	EnableAsyncHashing(workers)
+	st := asyncState.Load()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	jobs := make([]*asyncJob, 0, workers+cap(asyncHandoff))
+	hand := func(fn HashFn) {
+		st.admit <- struct{}{}
+		job := &asyncJob{st: st, fn: fn, in: make([]byte, 64), outLen: 32, done: make(chan struct{}, 1)}
+		ensureAsyncRunner(st)
+		asyncHandoff <- job
+		jobs = append(jobs, job)
+	}
+	for i := 0; i < workers; i++ {
+		hand(func([]byte, []byte) error {
+			started <- struct{}{}
+			<-release
+			return nil
+		})
+		<-started
+	}
+	for i := 0; i < cap(asyncHandoff); i++ {
+		hand(func([]byte, []byte) error {
+			<-release
+			return nil
+		})
+	}
+
+	bytesPut := func(hh *Hasher, b []byte) { hh.PutBytes(b) }
+	n := lazyFlushChunks/8*2 + 10
+	want := driveBusyList(t, NewHasher(), n, 8, 256, false, func(hh *Hasher, b []byte) { hh.PutBytes(smallValueRoot(b)) }, nil)
+
+	got := make(chan [32]byte, 1)
+	go func() {
+		hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+		hh.SetAsyncHashing(true)
+		got <- driveBusyList(t, hh, n, 8, 256, false, bytesPut, nil)
+	}()
+	select {
+	case root := <-got:
+		if root != want {
+			t.Errorf("root %x, want %x", root, want)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("the walk waited for room in the handoff queue")
+	}
+
+	close(release)
+	for _, job := range jobs {
+		<-job.done
+	}
+	if len(st.admit) != 0 || len(st.sem) != 0 || len(st.bufs) != cap(st.bufs) {
+		t.Errorf("%d admissions and %d worker slots held, %d of %d buffer tokens returned",
+			len(st.admit), len(st.sem), len(st.bufs), cap(st.bufs))
 	}
 }

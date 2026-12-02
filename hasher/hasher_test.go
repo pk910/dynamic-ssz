@@ -2623,7 +2623,7 @@ func TestHasherSmallReductions(t *testing.T) {
 				if gotRoot != wantRoot {
 					t.Fatalf("root %x != root of the reduced values %x", gotRoot, wantRoot)
 				}
-				if got.queuedEnd != 0 || len(got.queued.small[0].off)+len(got.queued.small[1].off) != 0 {
+				if got.queued.end != 0 || len(got.queued.roots) != 0 {
 					t.Fatalf("small reductions left queued after HashRoot")
 				}
 			})
@@ -2669,7 +2669,7 @@ func TestHasherSmallReductionHashError(t *testing.T) {
 	hh.PutBytes(smallValue(0, 0, 48))
 	fail = false
 	hh.Reset()
-	if hh.queuedEnd != 0 || len(hh.queued.small[0].off) != 0 {
+	if hh.queued.end != 0 || len(hh.queued.roots) != 0 {
 		t.Fatalf("Reset left a small reduction queued")
 	}
 
@@ -2928,7 +2928,7 @@ func TestHasherListClimbs(t *testing.T) {
 				if got := walk(counting, true); got != want {
 					t.Fatalf("root %x, want %x", got, want)
 				}
-				if counting.queuedEnd != 0 || len(counting.queued.climbs.off) != 0 {
+				if counting.queued.end != 0 || len(counting.queued.roots) != 0 {
 					t.Fatalf("climbs left queued after HashRoot")
 				}
 				// With lists that have no chunks of their own to reduce, what
@@ -3051,108 +3051,53 @@ func TestHasherListClimbsErrorAndAllocs(t *testing.T) {
 	}
 }
 
-// The queues of a deferred answer for their holes on their own: whether one
-// reaches across the end of a region, which entries a region takes, and where
-// the holes behind a shrunk run end up.
-func TestDeferredHoles(t *testing.T) {
-	node := func(v byte) []byte { return bytes.Repeat([]byte{v}, 32) }
-
-	var small deferred
-	small.small[0].in = make([]byte, 64)
-	small.small[0].off = []int{16} // a hole at 16..48, as a value in a packed scope leaves
-	if !small.across(0, 32) {
-		t.Error("a small value's hole across the end of a region went unnoticed")
-	}
-	if small.across(64, 128) {
-		t.Error("a hole in front of a region counted as reaching across it")
-	}
-
-	var climbs deferred
-	climbs.climbs.node = node(1)
-	climbs.climbs.off = []int{16}
-	climbs.climbs.meta = []climbMeta{{num: 1}}
-	if !climbs.across(32, 64) {
-		t.Error("a list root's hole across the start of a region went unnoticed")
-	}
-
-	// Three list roots, of which a region takes the middle one.
-	var d, job deferred
-	for i, off := range []int{0, 64, 128} {
-		d.climbs.node = append(d.climbs.node, node(byte(i+1))...)
-		d.climbs.off = append(d.climbs.off, off)
-		d.climbs.meta = append(d.climbs.meta, climbMeta{num: uint64(i + 1), level: uint8(i), depth: 9})
-	}
-	if left := d.carry(&job, 64, 96); left != 160 {
-		t.Errorf("highest hole left ends at %d, want 160", left)
-	}
-	if len(job.climbs.off) != 1 || job.climbs.off[0] != 64 || job.climbs.meta[0].num != 2 || !bytes.Equal(job.climbs.node, node(2)) {
-		t.Errorf("the region took %v %v %x, want the entry at 64", job.climbs.off, job.climbs.meta, job.climbs.node)
-	}
-	if len(d.climbs.off) != 2 || d.climbs.off[0] != 0 || d.climbs.off[1] != 128 ||
-		d.climbs.meta[1].num != 3 || !bytes.Equal(d.climbs.node, append(node(1), node(3)...)) {
-		t.Errorf("left behind %v %v %x, want the entries at 0 and 128", d.climbs.off, d.climbs.meta, d.climbs.node)
-	}
-
-	d.shift(100, 32)
-	if d.climbs.off[0] != 0 || d.climbs.off[1] != 96 {
-		t.Errorf("holes after a shift at %v, want 0 and 96", d.climbs.off)
-	}
-
-	// A region that holds every list root takes the queue as it is.
-	var whole deferred
-	if left := d.carry(&whole, 0, 128); left != 0 {
-		t.Errorf("highest hole left ends at %d, want none", left)
-	}
-	if len(whole.climbs.off) != 2 || len(d.climbs.off) != 0 {
-		t.Errorf("the region took %v and left %v, want both entries taken", whole.climbs.off, d.climbs.off)
-	}
-}
-
-// A hash function that fails while lists climb is reported by the climb at
-// every step it can fail in: the length of a list on its own, a level of
-// lists that end at different depths, and the lengths of a run.
-func TestClimbQueueHashError(t *testing.T) {
-	errBackend := errors.New("hash backend unavailable")
-	fail := func(dst, src []byte) error { return errBackend }
-	zero := NewHasher().zero
-
-	queue := func(metas ...climbMeta) *climbQueue {
-		q := &climbQueue{}
-		for i, m := range metas {
-			q.node = append(q.node, bytes.Repeat([]byte{byte(i + 1)}, 32)...)
-			q.off = append(q.off, i*32)
-			q.meta = append(q.meta, m)
-		}
-		return q
-	}
-	for name, q := range map[string]*climbQueue{
-		"length of a list alone":     queue(climbMeta{num: 1, level: 3, depth: 3}),
-		"level of mixed depths":      queue(climbMeta{num: 1, level: 0, depth: 2}, climbMeta{num: 2, level: 0, depth: 5}),
-		"lengths of a run of lists":  queue(climbMeta{num: 1, level: 4, depth: 4}, climbMeta{num: 2, level: 4, depth: 4}),
-		"level of lists of one type": queue(climbMeta{num: 1, level: 0, depth: 4}, climbMeta{num: 2, level: 1, depth: 4}),
-	} {
-		if err := q.reduce(fail, zero); !errors.Is(err, errBackend) {
-			t.Errorf("%s: err = %v, want %v", name, err, errBackend)
-		}
-	}
-
-	// Lists that end at different depths climb to the roots they have alone.
-	mixed := queue(climbMeta{num: 7, level: 0, depth: 2}, climbMeta{num: 9, level: 1, depth: 5}, climbMeta{num: 4, level: 3, depth: 3})
-	want := make([][]byte, len(mixed.meta))
-	for i, m := range mixed.meta {
-		alone := queue(m)
-		copy(alone.node, mixed.node[i*32:i*32+32])
-		if err := alone.reduce(hashtree.HashByteSlice, zero); err != nil {
-			t.Fatalf("list %d alone: %v", i, err)
-		}
-		want[i] = alone.node
-	}
-	if err := mixed.reduce(hashtree.HashByteSlice, zero); err != nil {
-		t.Fatalf("mixed depths: %v", err)
-	}
-	for i := range want {
-		if !bytes.Equal(mixed.node[i*32:i*32+32], want[i]) {
-			t.Errorf("list %d of mixed depths: root %x, want %x", i, mixed.node[i*32:i*32+32], want[i])
+// Rotate the same five roots through the batch to exercise in-place
+// compaction with finished roots before, between and after unfinished ones.
+func TestDeferredMixedRounds(t *testing.T) {
+	t.Parallel()
+	wantWidths := []int{6, 3, 1}
+	errHash := errors.New("hash refused")
+	for rotation := 0; rotation < 5; rotation++ {
+		for failRound := 0; failRound <= len(wantWidths); failRound++ {
+			h := NewHasher()
+			var want []byte
+			for i := 0; i < 5; i++ {
+				kind := (i + rotation) % 5
+				switch kind {
+				case 0, 1:
+					value := smallValue(i, kind, []int{48, 96}[kind])
+					h.PutBytes(value)
+					want = append(want, smallValueRoot(value)...)
+				default:
+					limit := uint64(1) << (kind - 2)
+					var chunk [32]byte
+					chunk[0] = byte(i + 1)
+					idx := h.Index()
+					h.PutBytes(chunk[:])
+					h.MerkleizeWithMixin(idx, 1, limit)
+					root := refListRoot([][32]byte{chunk}, limit, 1)
+					want = append(want, root[:]...)
+				}
+			}
+			round := 0
+			h.hash = func(dst, src []byte) error {
+				if round >= len(wantWidths) || len(src)/64 != wantWidths[round] {
+					t.Fatalf("rotation %d, round %d: unexpected width %d", rotation, round, len(src)/64)
+				}
+				round++
+				if round == failRound {
+					return errHash
+				}
+				return hashtree.HashByteSlice(dst, src)
+			}
+			err := h.HashErr()
+			if failRound > 0 {
+				if err != errHash || round != failRound {
+					t.Fatalf("rotation %d, failure at %d: got %v after %d rounds", rotation, failRound, err, round)
+				}
+			} else if err != nil || round != len(wantWidths) || !bytes.Equal(h.buf, want) {
+				t.Fatalf("rotation %d: got %x after %d rounds (%v), want %x", rotation, h.buf, round, err, want)
+			}
 		}
 	}
 }

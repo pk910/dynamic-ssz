@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"hash"
 	"math/bits"
-	"sort"
 	"sync"
 
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -27,11 +26,6 @@ var _ sszutils.HashWalker = (*Hasher)(nil)
 // collapsing them into the next depth level. Must be a power of 2.
 // 256 chunks = 128 pairs per hash call, fits in L1 cache, good cgo amortization.
 const incrementalBatchSize = 256
-
-// smallFlushCount is the number of entries of one queue, small reductions of
-// one width or list climbs, that are hashed together when nothing else
-// flushes them first.
-const smallFlushCount = 256
 
 // maxTreeDepth is the maximum supported tree depth for incremental hashing.
 // 40 levels covers trees up to 2^40 ≈ 1 trillion leaves.
@@ -84,17 +78,6 @@ type treeLayer struct {
 	pendStart      int // byte offset of the first deferred subtree in the buffer
 }
 
-// smallQueue holds the deferred reductions of byte values of one width: 64
-// bytes per entry for the two-chunk queue, 128 for the four-chunk one. A
-// value appended through PutBytes leaves a one-chunk hole in the buffer and
-// its zero-padded bytes here; a flush reduces every queued entry level by
-// level, one hash call per level, and writes the roots into the holes (see
-// deferred for when).
-type smallQueue struct {
-	in  []byte // the entries, zero padded to the queue's width
-	off []int  // buffer offset of each entry's hole, ascending
-}
-
 // Hasher is a utility tool to hash SSZ structs
 type Hasher struct {
 	// buffer array to store hashing values
@@ -118,12 +101,8 @@ type Hasher struct {
 	// Cleared on Reset.
 	hashErr error
 
-	// queued holds what the walk has put off so that it is hashed many at a
-	// time: the reductions of small byte values and the climbs of closed
-	// lists (see deferred). queuedEnd is the end of the highest hole a queued
-	// entry left in buf, 0 when nothing is queued.
-	queued    deferred
-	queuedEnd int
+	// queued batches the hash pairs of small byte values and closed lists.
+	queued deferred
 
 	// layers is the stack of open SSZ object scopes. StartTree() pushes,
 	// Merkleize*() pops. The slice only grows; layerCount tracks the
@@ -292,7 +271,6 @@ func (h *Hasher) firstHashErr(err error) {
 func (h *Hasher) Reset() {
 	h.buf = h.buf[:0]
 	h.queued.reset()
-	h.queuedEnd = 0
 	h.hashErr = nil
 	if h.alg != nil && h.alg.family.failure != nil {
 		// The function failed while its hash was identified: ask it again.
@@ -663,375 +641,6 @@ func (h *Hasher) flushPending(layer *treeLayer, allowAsync bool) {
 		h.buf = h.buf[:rootsEnd+tail]
 	} else {
 		h.buf = h.buf[:rootsEnd]
-	}
-}
-
-// deferSmall queues the reduction of a value of 33 to 128 bytes and appends
-// the hole its root is written to.
-func (h *Hasher) deferSmall(b []byte) {
-	class := 0
-	if len(b) > 64 {
-		class = 1
-	}
-	q := &h.queued.small[class]
-	if len(q.off) == cap(q.off) {
-		// A queue grows in two steps and not entry by entry: to one
-		// synchronous flush first, and with async hashing, where it holds
-		// the entries of a whole run, to a run of eight-chunk elements.
-		grown := smallFlushCount
-		if cap(q.off) >= grown {
-			grown = max(2*cap(q.off), lazyFlushChunks/8)
-		}
-		q.in = append(make([]byte, 0, grown*(64<<class)), q.in...)
-		q.off = append(make([]int, 0, grown), q.off...)
-	}
-	q.in = append(q.in, b...)
-	q.in = append(q.in, zeroBytes[:64<<class-len(b)]...)
-	q.off = append(q.off, len(h.buf))
-	h.buf = append(h.buf, zeroBytes[:32]...)
-	h.queuedEnd = len(h.buf)
-
-	// With async hashing the queue keeps growing with the pending run or
-	// chunk run it belongs to, so the background job that reduces the run
-	// takes the entries with it.
-	if len(q.off) >= smallFlushCount && (len(q.off) >= lazyFlushChunks || h.asyncShared() == nil) {
-		h.flushQueued()
-	}
-}
-
-// reduceSmall reduces n entries of size bytes each to their roots, which land
-// at the front of in, one hash call per tree level.
-func reduceSmall(fn HashFn, in []byte, n, size int) error {
-	for w := size; w > 32; w /= 2 {
-		if err := fn(in[:n*w/2], in[:n*w]); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// flushQueued reduces everything queued and writes the roots into their
-// holes. The queues are empty before a failure is recorded, so recording it
-// does not come back here.
-func (h *Hasher) flushQueued() {
-	if h.queuedEnd == 0 {
-		return
-	}
-	err := h.queued.reduce(h.hash, h.zero)
-	h.queued.fill(h.buf, 0)
-	h.queued.reset()
-	h.queuedEnd = 0
-	if err != nil && h.hashErr == nil {
-		h.hashErr = err
-	}
-}
-
-// deferred is what a walk has put off: the reductions of small byte values,
-// one queue per width, and the climbs of closed lists. Every entry left a
-// one-chunk hole in the buffer for its root. The holes are filled before
-// anything reads or moves the buffer region they lie in (drainJobsFor,
-// drainJobs, flushPending), or by the background job that reduces that region
-// (enqueue), which takes the entries with it.
-//
-// It reduces without a hasher, so a job's runner can: all it needs travels
-// with it.
-type deferred struct {
-	small  [2]smallQueue
-	climbs climbQueue
-}
-
-// reset empties the queues and keeps their memory.
-func (d *deferred) reset() {
-	for class := range d.small {
-		d.small[class].in = d.small[class].in[:0]
-		d.small[class].off = d.small[class].off[:0]
-	}
-	d.climbs.reset()
-}
-
-// reduce computes the root of every entry, left at the entry's place in its
-// queue, and returns the first failure of the hash function.
-func (d *deferred) reduce(fn HashFn, zero *zeroTable) error {
-	var err error
-	for class := range d.small {
-		if q := &d.small[class]; len(q.off) > 0 {
-			if e := reduceSmall(fn, q.in, len(q.off), 64<<class); err == nil {
-				err = e
-			}
-		}
-	}
-	if len(d.climbs.off) > 0 {
-		if e := d.climbs.reduce(fn, zero); err == nil {
-			err = e
-		}
-	}
-	return err
-}
-
-// fill writes the roots reduce left into their holes in buf, which begins at
-// buffer offset base.
-func (d *deferred) fill(buf []byte, base int) {
-	for class := range d.small {
-		q := &d.small[class]
-		for i, off := range q.off {
-			copy(buf[off-base:off-base+32], q.in[i*32:])
-		}
-	}
-	for i, off := range d.climbs.off {
-		copy(buf[off-base:off-base+32], d.climbs.node[i*32:])
-	}
-}
-
-// holeRange returns the entries of off, which is ascending, whose holes begin
-// in [start, end), and whether a hole reaches across either of the two ends.
-func holeRange(off []int, start, end int) (lo, hi int, across bool) {
-	lo = sort.SearchInts(off, start)
-	hi = sort.SearchInts(off, end)
-	return lo, hi, (lo > 0 && off[lo-1]+32 > start) || (hi > lo && off[hi-1]+32 > end)
-}
-
-// across reports whether the hole of an entry reaches across either end of
-// buf[start:end]: such a hole belongs neither to the region nor to what
-// surrounds it. Holes are whole chunks of the scope they sit in, so only a
-// value put inside a packed scope does that.
-func (d *deferred) across(start, end int) bool {
-	for class := range d.small {
-		if _, _, across := holeRange(d.small[class].off, start, end); across {
-			return true
-		}
-	}
-	_, _, across := holeRange(d.climbs.off, start, end)
-	return across
-}
-
-// carry moves the entries whose holes lie in buf[start:end] to dst, whose
-// queues are empty, and returns the end of the highest hole left. A queue
-// that lies in the region as a whole, which is what a run of elements leaves,
-// is swapped with the empty one of dst; only a queue that also holds entries
-// outside the region is split by copying. No hole reaches across an end of
-// the region.
-func (d *deferred) carry(dst *deferred, start, end int) (left int) {
-	for class := range d.small {
-		q, c := &d.small[class], &dst.small[class]
-		size := 64 << class
-		switch lo, hi, _ := holeRange(q.off, start, end); {
-		case hi == lo:
-		case lo == 0 && hi == len(q.off):
-			*q, *c = *c, *q
-		default:
-			c.in = append(c.in, q.in[lo*size:hi*size]...)
-			c.off = append(c.off, q.off[lo:hi]...)
-			q.in = append(q.in[:lo*size], q.in[hi*size:]...)
-			q.off = append(q.off[:lo], q.off[hi:]...)
-		}
-		if n := len(q.off); n > 0 {
-			left = max(left, q.off[n-1]+32)
-		}
-	}
-
-	q, c := &d.climbs, &dst.climbs
-	switch lo, hi, _ := holeRange(q.off, start, end); {
-	case hi == lo:
-	case lo == 0 && hi == len(q.off):
-		*q, *c = *c, *q
-	default:
-		c.node = append(c.node, q.node[lo*32:hi*32]...)
-		c.off = append(c.off, q.off[lo:hi]...)
-		c.meta = append(c.meta, q.meta[lo:hi]...)
-		q.node = append(q.node[:lo*32], q.node[hi*32:]...)
-		q.off = append(q.off[:lo], q.off[hi:]...)
-		q.meta = append(q.meta[:lo], q.meta[hi:]...)
-	}
-	if n := len(q.off); n > 0 {
-		left = max(left, q.off[n-1]+32)
-	}
-	return left
-}
-
-// shift moves the holes at or behind from down by the given number of bytes,
-// with the buffer bytes they lie in.
-func (d *deferred) shift(from, by int) {
-	for class := range d.small {
-		off := d.small[class].off
-		for i := sort.SearchInts(off, from); i < len(off); i++ {
-			off[i] -= by
-		}
-	}
-	off := d.climbs.off
-	for i := sort.SearchInts(off, from); i < len(off); i++ {
-		off[i] -= by
-	}
-}
-
-// climbQueue holds the roots of closed lists that have not climbed yet. A
-// list whose chunks are reduced to one node sits below the depth of its limit:
-// the node still has to be hashed with a zero hash once per level up to that
-// depth, and then with the list's length. Each of those hashes needs the one
-// before, so a list alone makes them one pair at a time. The lists of a run of
-// siblings, the transactions of a block for one, are queued instead and climb
-// together, one hash call per level across all of them and one for the
-// lengths.
-//
-// An entry leaves a hole in the buffer like a small reduction does, and the
-// same rules fill it (see deferred).
-type climbQueue struct {
-	node []byte      // the node each climb starts from, 32 bytes per entry
-	off  []int       // buffer offset of each entry's hole, ascending
-	meta []climbMeta // where each climb starts and ends, and the length
-
-	// Scratch of reduce: the pairs of one level, the nodes in the order they
-	// join the climb, that order, and the entries a level selects.
-	pairs, work []byte
-	order, pick []int32
-}
-
-// climbMeta is one entry of a climbQueue: the node sits at level of a tree of
-// depth, and num is the length mixed in above it.
-type climbMeta struct {
-	num          uint64
-	level, depth uint8
-}
-
-// reset empties the queue and keeps its memory.
-func (q *climbQueue) reset() {
-	q.node = q.node[:0]
-	q.off = q.off[:0]
-	q.meta = q.meta[:0]
-}
-
-// reduce takes every queued node to the root of its list, left in node at the
-// entry's place. The entries are ordered by the level they start at, so the
-// ones climbing at a level are the first of that order; a level is one hash
-// call over them, and the lengths are one more call over all entries.
-func (q *climbQueue) reduce(fn HashFn, zero *zeroTable) error {
-	n := len(q.off)
-	if cap(q.pairs) < n*64 {
-		q.pairs = make([]byte, max(n, smallFlushCount)*64)
-		q.work = make([]byte, max(n, smallFlushCount)*32)
-		q.order = make([]int32, max(n, smallFlushCount))
-		q.pick = make([]int32, max(n, smallFlushCount))
-	}
-	pairs, work := q.pairs[:n*64], q.work[:n*32]
-
-	if n == 1 {
-		// A list on its own climbs in place, one pair per level.
-		m := q.meta[0]
-		pair := pairs[:64]
-		copy(pair, q.node[:32])
-		for level := m.level; level < m.depth; level++ {
-			copy(pair[32:], zero.hashes[level][:])
-			if err := fn(pair[:32], pair); err != nil {
-				return err
-			}
-		}
-		binary.LittleEndian.PutUint64(pair[32:], m.num)
-		clear(pair[40:])
-		if err := fn(pair[:32], pair); err != nil {
-			return err
-		}
-		copy(q.node[:32], pair[:32])
-		return nil
-	}
-
-	// Order the entries by starting level with a counting sort, and note
-	// whether they all end at one depth, as the lists of one type do.
-	var starts [zeroHashDepths + 1]int32
-	low, high, uniform := uint8(zeroHashDepths), uint8(0), true
-	for i := range q.meta {
-		m := &q.meta[i]
-		starts[min(int(m.level), zeroHashDepths)]++
-		if m.level < m.depth {
-			low = min(low, m.level)
-			high = max(high, m.depth)
-		}
-		uniform = uniform && m.depth == q.meta[0].depth
-	}
-	joining := starts
-	var next int32
-	for level := range starts {
-		starts[level], next = next, next+starts[level]
-	}
-	order := q.order[:n]
-	for i := range q.meta {
-		level := min(int(q.meta[i].level), zeroHashDepths)
-		order[starts[level]] = int32(i)
-		starts[level]++
-	}
-	for j, i := range order {
-		copy(work[j*32:j*32+32], q.node[int(i)*32:])
-	}
-
-	// Entries that start below the lowest climb have nothing to climb; they
-	// lead the order all the same.
-	climbing := 0
-	for level := 0; level < int(low) && level < len(joining); level++ {
-		climbing += int(joining[level])
-	}
-	for level := low; level < high; level++ {
-		climbing += int(joining[level])
-		z := zero.hashes[level][:]
-		if uniform {
-			// Every entry that has joined is still below the common depth.
-			for j := 0; j < climbing; j++ {
-				copy(pairs[j*64:j*64+32], work[j*32:j*32+32])
-				copy(pairs[j*64+32:j*64+64], z)
-			}
-			if err := fn(work[:climbing*32], pairs[:climbing*64]); err != nil {
-				return err
-			}
-			continue
-		}
-		picked := 0
-		for j := 0; j < climbing; j++ {
-			if q.meta[order[j]].depth > level {
-				copy(pairs[picked*64:picked*64+32], work[j*32:j*32+32])
-				copy(pairs[picked*64+32:picked*64+64], z)
-				q.pick[picked] = int32(j)
-				picked++
-			}
-		}
-		if picked == 0 {
-			continue
-		}
-		if err := fn(pairs[:picked*32], pairs[:picked*64]); err != nil {
-			return err
-		}
-		for t := 0; t < picked; t++ {
-			j := int(q.pick[t])
-			copy(work[j*32:j*32+32], pairs[t*32:t*32+32])
-		}
-	}
-
-	// The lengths.
-	for j, i := range order {
-		pair := pairs[j*64 : j*64+64]
-		copy(pair, work[j*32:j*32+32])
-		binary.LittleEndian.PutUint64(pair[32:], q.meta[i].num)
-		clear(pair[40:])
-	}
-	if err := fn(work, pairs); err != nil {
-		return err
-	}
-	for j, i := range order {
-		copy(q.node[int(i)*32:int(i)*32+32], work[j*32:j*32+32])
-	}
-	return nil
-}
-
-// deferClimb queues the climb and the length mixin of the list whose chunks
-// are reduced to the node at buf[indx:indx+32], which sits at level of a tree
-// of depth. The node's chunk becomes the hole of the list's root.
-func (h *Hasher) deferClimb(indx int, level, depth uint8, num uint64) {
-	q := &h.queued.climbs
-	q.node = append(q.node, h.buf[indx:indx+32]...)
-	q.off = append(q.off, indx)
-	q.meta = append(q.meta, climbMeta{num: num, level: level, depth: depth})
-	h.buf = h.buf[:indx+32]
-	h.queuedEnd = indx + 32
-
-	if len(q.off) >= smallFlushCount && (len(q.off) >= lazyFlushChunks || h.asyncShared() == nil) {
-		h.flushQueued()
 	}
 }
 
@@ -1493,12 +1102,12 @@ func (h *Hasher) collapseToNode(layer *treeLayer, indx, bufEnd int, limit uint64
 	// The nodes are read back from bufEnd, which for a scope closed out of
 	// order can reach below indx, so a hole of a small reduction there is
 	// filled first.
-	if h.queuedEnd > 0 {
+	if h.queued.end > 0 {
 		from := bufEnd
 		for d := 0; d <= layer.maxDepth; d++ {
 			from -= int(layer.counts[d]) * 32
 		}
-		if from < h.queuedEnd {
+		if from < h.queued.end {
 			h.flushQueued()
 		}
 	}
@@ -2210,9 +1819,10 @@ func (h *Hasher) HashRoot() (res [32]byte, err error) {
 // nil. A failed hash leaves the bytes it would have written untouched, so a
 // caller reading the buffer -- through Hash, or by caching a scope root -- takes
 // a value that was never produced. HashRoot reports the same error, but a walk
-// that ends without asking for the root has nothing else to consult. Queued
-// entries come earlier in the walk, so they are hashed first.
+// that ends without asking for the root has nothing else to consult. The
+// report covers everything put so far: queued entries are hashed first, and
+// the jobs that took runs and queued entries along are awaited.
 func (h *Hasher) HashErr() error {
-	h.flushQueued()
+	h.drainJobs()
 	return h.hashErr
 }
