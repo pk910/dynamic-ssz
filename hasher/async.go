@@ -69,10 +69,6 @@ const (
 	// produces: a lazyFlushChunks-wide run of leaves becomes one node at
 	// this depth.
 	asyncCapDepth = 15
-
-	// asyncRingInline is the job-ring size served by the hasher's inline
-	// backing array; larger rings (workers > 8) allocate once.
-	asyncRingInline = 16
 )
 
 // asyncShared is the process-wide async hashing state. sem bounds concurrent
@@ -449,16 +445,13 @@ func (h *Hasher) reduceInline(start, width, outChunks, dstOff int, run bool) {
 }
 
 // claimJobSlot returns the next free ring slot; enqueue only asks for one
-// while the ring has room. The ring is sized to twice the worker count and
-// only (re)sized while empty, so slot pointers held by running jobs stay
-// valid.
+// while the ring has room. The ring is allocated with the hasher's first job,
+// so a hasher that never hashes in the background carries none. It is sized
+// to twice the worker count and only (re)sized while empty, so slot pointers
+// held by running jobs stay valid.
 func (h *Hasher) claimJobSlot(st *asyncShared) *asyncJob {
 	if h.jobCount == 0 && len(h.jobRing) < cap(st.bufs) {
-		if size := cap(st.bufs); size <= asyncRingInline {
-			h.jobRing = h.jobRingBuf[:size]
-		} else {
-			h.jobRing = make([]asyncJob, size)
-		}
+		h.jobRing = make([]asyncJob, cap(st.bufs))
 	}
 	slot := &h.jobRing[(h.jobHead+h.jobCount)%len(h.jobRing)]
 	h.jobCount++

@@ -722,24 +722,27 @@ func TestAsyncRingOverflow(t *testing.T) {
 	}
 }
 
-// TestAsyncLargeWorkerCount exercises the ring allocation beyond the inline
-// backing array.
+// TestAsyncLargeWorkerCount checks the job ring: a hasher has none until its
+// first job, and then one of twice the worker count.
 func TestAsyncLargeWorkerCount(t *testing.T) {
 	defer DisableAsyncHashing()
 
 	s := asyncSequence{elemChunks: 8, n: 40960, cadence: 256, limit: 1 << 40}
 
 	DisableAsyncHashing()
-	want := runAsyncSequence(t, NewHasherWithHashFn(hashtree.HashByteSlice), s, 61, false)
-
-	EnableAsyncHashing(9) // ring size 18 > asyncRingInline
 	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
-	if len(hh.jobRingBuf) >= 18 {
-		t.Fatal("test requires ring larger than the inline backing")
+	want := runAsyncSequence(t, hh, s, 61, false)
+	if hh.jobRing != nil {
+		t.Fatalf("a hasher that never hashed in the background has a ring of %d jobs", len(hh.jobRing))
 	}
+
+	EnableAsyncHashing(9)
 	got := runAsyncSequence(t, hh, s, 61, true)
 	if got != want {
 		t.Errorf("large-worker async root %x != sync root %x", got, want)
+	}
+	if len(hh.jobRing) != 18 {
+		t.Errorf("ring of %d jobs for 9 workers, want 18", len(hh.jobRing))
 	}
 }
 
@@ -2181,25 +2184,31 @@ func TestAsyncHandoffFullWalkReducesJob(t *testing.T) { //nolint:paralleltest //
 	n := lazyFlushChunks/8*2 + 10
 	want := driveBusyList(t, NewHasher(), n, 8, 256, false, func(hh *Hasher, b []byte) { hh.PutBytes(smallValueRoot(b)) }, nil)
 
-	got := make(chan [32]byte, 1)
-	go func() {
-		hh := NewHasherWithHashFn(hashtree.HashByteSlice)
-		hh.SetAsyncHashing(true)
-		got <- driveBusyList(t, hh, n, 8, 256, false, bytesPut, nil)
-	}()
-	select {
-	case root := <-got:
-		if root != want {
-			t.Errorf("root %x, want %x", root, want)
-		}
-	case <-time.After(30 * time.Second):
-		t.Error("the walk waited for room in the handoff queue")
+	// The walk runs on this goroutine; should it wait for room in the queue,
+	// the watchdog lets the held jobs go so the test ends with a failure.
+	var stuck atomic.Bool
+	watchdog := time.AfterFunc(30*time.Second, func() {
+		stuck.Store(true)
+		close(release)
+	})
+	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+	hh.SetAsyncHashing(true)
+	got := driveBusyList(t, hh, n, 8, 256, false, bytesPut, nil)
+	if stuck.Load() {
+		t.Fatal("the walk waited for room in the handoff queue")
+	}
+	if got != want {
+		t.Errorf("root %x, want %x", got, want)
 	}
 
-	close(release)
+	if watchdog.Stop() {
+		close(release)
+	}
+
 	for _, job := range jobs {
 		<-job.done
 	}
+	hh.Reset()
 	if len(st.admit) != 0 || len(st.sem) != 0 || len(st.bufs) != cap(st.bufs) {
 		t.Errorf("%d admissions and %d worker slots held, %d of %d buffer tokens returned",
 			len(st.admit), len(st.sem), len(st.bufs), cap(st.bufs))

@@ -26,38 +26,24 @@ func (c *collapseCounter) AppendUint64(v uint64) {
 	c.data = binary.LittleEndian.AppendUint64(c.data, v)
 }
 
-// HashUint64Slice appends the encoding MarshalUint64Slice gives, with a
-// collapse hint behind every full piece but the last.
-func TestHashUint64SlicePieces(t *testing.T) {
-	for _, tc := range []struct {
-		n     int
-		hints int
-	}{
-		{0, 0},
-		{1, 0},
-		{hashUint64Step, 0},
-		{hashUint64Step + 1, 1},
-		{3 * hashUint64Step, 2},
-		{3*hashUint64Step + 5, 3},
-	} {
-		values := make([]uint64, tc.n)
+// HashUint64Slice appends the encoding MarshalUint64Slice gives and nothing
+// else: the scope it appends to belongs to its caller, so it gives no collapse
+// hint of its own, whatever the length.
+func TestHashUint64SliceOnlyAppends(t *testing.T) {
+	for _, n := range []int{0, 1, 1 << 17, 1<<17 + 1, 3<<17 + 5} {
+		values := make([]uint64, n)
 		for i := range values {
 			values[i] = uint64(i) + 1
 		}
 
-		var pieces collapseCounter
-		HashUint64Slice(&pieces, values)
+		var walker collapseCounter
+		HashUint64Slice(&walker, values)
 
-		if !bytes.Equal(pieces.data, MarshalUint64Slice(nil, values)) {
-			t.Errorf("%d values: the pieces differ from the encoded slice", tc.n)
+		if !bytes.Equal(walker.data, MarshalUint64Slice(nil, values)) {
+			t.Errorf("%d values: appended bytes differ from the encoded slice", n)
 		}
-		if len(pieces.hints) != tc.hints {
-			t.Errorf("%d values: %d collapse hints, want %d", tc.n, len(pieces.hints), tc.hints)
-		}
-		for i, at := range pieces.hints {
-			if want := (i + 1) * hashUint64Step * 8; at != want {
-				t.Errorf("%d values: hint %d after %d bytes, want %d", tc.n, i, at, want)
-			}
+		if len(walker.hints) != 0 {
+			t.Errorf("%d values: %d collapse hints, want none", n, len(walker.hints))
 		}
 	}
 }

@@ -2757,9 +2757,10 @@ func TestHasherSmallReductionErrorOrder(t *testing.T) {
 	}
 }
 
-// A uint64 list longer than a piece, which HashUint64Slice appends with a
-// collapse hint behind each piece, has the root of the list appended whole,
-// with and without async hashing, on both sides of a piece boundary. The
+// A uint64 list of more than a megabyte, appended whole where its packed scope
+// opens, is taken a megabyte at a time with the scope collapsed behind each
+// piece. It has the root of the list appended in small pieces without any
+// hint, with and without async hashing, on both sides of a megabyte. The
 // hasher's array stays the size of a job buffer.
 func TestHasherUint64SlicePieces(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(2)
@@ -2778,7 +2779,11 @@ func TestHasherUint64SlicePieces(t *testing.T) { //nolint:paralleltest // async 
 			if pieces {
 				sszutils.HashUint64Slice(hh, values)
 			} else {
-				hh.Append(sszutils.MarshalUint64Slice(nil, values))
+				for enc := sszutils.MarshalUint64Slice(nil, values); len(enc) > 0; {
+					piece := min(len(enc), 4096)
+					hh.Append(enc[:piece])
+					enc = enc[piece:]
+				}
 			}
 			hh.MerkleizeWithMixin(idx, uint64(n), sszutils.CalculateLimit(1<<30, uint64(n), 8))
 			hh.Merkleize(outer)
@@ -2822,6 +2827,50 @@ func TestHasherUint64SlicePieces(t *testing.T) { //nolint:paralleltest // async 
 		ref.Merkleize(outer)
 		if wantArr, _ := ref.HashRoot(); got != wantArr {
 			t.Errorf("%d values: PutUint64Array root %x, want %x", n, got, wantArr)
+		}
+	}
+}
+
+// Content of more than a megabyte appended behind a region that was opened
+// with Index and already reduced leaves that region alone: the caller can mix
+// the content into it and reduce it again, in any enclosing scope, and gets
+// what appending the content value by value gives.
+func TestHasherLargeAppendBehindReducedRegion(t *testing.T) {
+	values := make([]uint64, 200000)
+	for i := range values {
+		values[i] = uint64(i)*3 + 1
+	}
+	for _, shape := range []sszutils.TreeType{
+		sszutils.TreeTypeNone, sszutils.TreeTypeBinary, sszutils.TreeTypeProgressive,
+		sszutils.TreeTypeBinary | sszutils.TreeTypePacked,
+	} {
+		for _, lead := range []int{0, 3, 300} {
+			walk := func(whole bool) (root [32]byte, err error) {
+				hh := NewHasher()
+				outer := hh.StartTree(shape)
+				for i := 0; i < lead; i++ {
+					hh.AppendBytes32(smallValue(i, 0, 32))
+				}
+				indx := hh.Index()
+				hh.AppendBytes32(smallValue(7, 1, 32))
+				hh.Merkleize(indx)
+				if whole {
+					sszutils.HashUint64Slice(hh, values)
+				} else {
+					for _, v := range values {
+						hh.AppendUint64(v)
+					}
+				}
+				hh.Merkleize(indx)
+				hh.AppendBytes32(smallValue(9, 2, 32))
+				hh.Merkleize(outer)
+				return hh.HashRoot()
+			}
+			want, wantErr := walk(false)
+			got, err := walk(true)
+			if got != want || !errors.Is(err, wantErr) {
+				t.Errorf("shape %d behind %d chunks: root %x (%v), want %x (%v)", shape, lead, got, err, want, wantErr)
+			}
 		}
 	}
 }

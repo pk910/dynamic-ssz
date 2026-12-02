@@ -121,11 +121,10 @@ type Hasher struct {
 	// empty. jobHead indexes the oldest occupied slot, jobCount the number
 	// of occupied slots. jobMaxEnd tracks the end of the highest outstanding
 	// hole, so drains can be skipped for regions above every hole.
-	jobRing    []asyncJob
-	jobHead    int
-	jobCount   int
-	jobMaxEnd  int
-	jobRingBuf [asyncRingInline]asyncJob // inline backing to avoid heap allocation
+	jobRing   []asyncJob
+	jobHead   int
+	jobCount  int
+	jobMaxEnd int
 }
 
 // defaultHash is the SHA256 compression of the Go standard library. The
@@ -315,7 +314,34 @@ func (h *Hasher) fillRegionUpTo32(indx int) {
 
 // Append appends raw bytes to the buffer without padding.
 func (h *Hasher) Append(i []byte) {
+	if len(i) > asyncBufSize && h.appendRuns(i) {
+		return
+	}
 	h.buf = append(h.buf, i...)
+}
+
+// appendRuns appends content of more than a megabyte that opens a packed
+// scope a megabyte at a time, collapsing the scope behind each piece, and
+// reports whether it did. The buffer then never holds more than a piece of
+// the content unreduced, and with async hashing every piece goes to a job
+// instead of being reduced when the scope closes. Only content that opens
+// its scope is taken this way: nothing precedes it there that a caller could
+// reduce again, which a collapse would have moved.
+func (h *Hasher) appendRuns(b []byte) bool {
+	if h.layerCount < 0 {
+		return false
+	}
+	layer := &h.layers[h.layerCount]
+	if !layer.incremental || !layer.packed || layer.bufIdx != len(h.buf) {
+		return false
+	}
+	for len(b) > asyncBufSize {
+		h.buf = append(h.buf, b[:asyncBufSize]...)
+		h.Collapse()
+		b = b[asyncBufSize:]
+	}
+	h.buf = append(h.buf, b...)
+	return true
 }
 
 // AppendBool appends a single byte (0 or 1) to the buffer without padding.
@@ -495,8 +521,7 @@ func (h *Hasher) PutRootVector(b [][]byte, maxCapacity ...uint64) error {
 // maxCapacity is provided, the result includes a length mixin.
 func (h *Hasher) PutUint64Array(b []uint64, maxCapacity ...uint64) {
 	// The values are reduced right here, outside any scope of their own, so
-	// they are appended without the collapse hints HashUint64Slice gives the
-	// scope it appends to.
+	// they are appended whole.
 	indx := len(h.buf)
 	h.buf = sszutils.MarshalUint64Slice(h.buf, b)
 
