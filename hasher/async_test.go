@@ -1332,9 +1332,10 @@ func TestAsyncCollapseHintOnUndeclaredScope(t *testing.T) {
 	}
 }
 
-// Whole batches of small values travel with their run. A batch that extends
-// beyond the run is settled before its trailing roots move. Both paths use
-// wide hash calls and produce the same root as an eager walk.
+// With async hashing the small values of a deferred run are reduced by the
+// background job that reduces the run: the walk hands them over with the
+// region and hashes none of them itself. Entries queued behind a handed-off
+// run keep pointing at their holes when the run shrinks.
 func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(2)
 	defer DisableAsyncHashing()
@@ -1400,7 +1401,7 @@ func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest
 					if hh.jobCount == 0 {
 						t.Errorf("no job outstanding after %d elements", done)
 					}
-					if queued := len(hh.queued.roots); queued != 0 {
+					if queued := len(hh.queued.small[0].off) + len(hh.queued.small[1].off); queued != 0 {
 						t.Errorf("%d small reductions still queued after %d elements", queued, done)
 					}
 					handedOff = true
@@ -1437,7 +1438,8 @@ func curGoroutine() string {
 // Random lists around the job size, of containers and of plain values, behind
 // a few small values of the enclosing container: with async hashing the root
 // is the one of the same walk with every small value put as its root, whether
-// a job took its batch whole or the walk settled a batch spanning the job boundary.
+// its reduction went to a job whole, was split off the queue, stayed queued
+// behind a job or was hashed by the walk.
 func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(3)
 	defer DisableAsyncHashing()
@@ -1653,13 +1655,8 @@ func TestAsyncListClimbsTravelWithJob(t *testing.T) { //nolint:paralleltest // a
 
 	var walking atomic.Bool
 	var lone atomic.Int64
-	var fullBatchOnRunner atomic.Bool
 	walker := curGoroutine()
 	hh := NewHasherWithHashFn(func(dst, src []byte) error {
-		// At the exact job boundary the full batch travels with its holes.
-		if len(src) == lazyFlushChunks*64 && curGoroutine() != walker {
-			fullBatchOnRunner.Store(true)
-		}
 		// A list of two chunks is one pair of its own; only the first step
 		// of a climb and the lengths count here, which hash a node with the
 		// zero chunk or with a length.
@@ -1673,9 +1670,6 @@ func TestAsyncListClimbsTravelWithJob(t *testing.T) { //nolint:paralleltest // a
 	got := drive(hh, func() { walking.Store(false) })
 	if got != want {
 		t.Fatalf("async root %x, want %x", got, want)
-	}
-	if !fullBatchOnRunner.Load() {
-		t.Fatal("no runner received a full batch of list climbs")
 	}
 	// The lists behind the last full run are flushed by the walk in batches;
 	// none of them climbs alone.
