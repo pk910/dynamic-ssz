@@ -99,6 +99,16 @@ func EncodeUint64Slice[T ~uint64](enc Encoder, s []T) {
 	enc.EncodeBytes(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), len(s)*8))
 }
 
+// EncodeFixedBytesSlice writes s, a slice whose elements are fixed-size byte
+// arrays (e.g. []Root where Root is [32]byte), to an Encoder with one write:
+// the elements are contiguous with no padding, as in MarshalFixedBytesSlice.
+func EncodeFixedBytesSlice[T any](enc Encoder, s []T) {
+	if len(s) == 0 {
+		return
+	}
+	enc.EncodeBytes(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), len(s)*int(unsafe.Sizeof(s[0]))))
+}
+
 // MarshalOffset marshals an offset to dst
 func MarshalOffset(dst []byte, offset int) []byte {
 	return binary.LittleEndian.AppendUint32(dst, uint32(offset))
