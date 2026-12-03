@@ -360,7 +360,7 @@ func (ctx *unmarshalContext) unmarshalType(desc *ssztypes.TypeDescriptor, varNam
 		if !noBufCheck {
 			ctx.appendScalarLenCheck(indent, 1, "bool", typePath)
 		}
-		ctx.appendCode(indent, "if buf[0] != 1 && buf[0] != 0 {\n\treturn sszutils.ErrInvalidBoolValueFn()\n}\n")
+		ctx.appendCode(indent, "if buf[0] != 1 && buf[0] != 0 {\n\treturn %s\n}\n", typePath.getErrorWith("sszutils.ErrInvalidBoolValueFn()"))
 		ptrVarName := varName
 		if desc.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 {
 			ptrVarName = fmt.Sprintf("*(%s)", varName)
@@ -784,9 +784,9 @@ func (ctx *unmarshalContext) unmarshalContainer(desc *ssztypes.TypeDescriptor, v
 		// are trailing data and must be rejected, as the reflection buffer path
 		// does. Nested fixed containers always receive an exactly-sized slice,
 		// so this only ever fires at the top-level entry. The streaming decoder
-		// has no such check: it reads exactly its size and leaves the region's
-		// end to the frame its caller pushed, which UnmarshalSSZReader verifies
-		// for the root.
+		// reads exactly its size, so the check always passes when it decodes a
+		// container's bytes with this code, and leaves the region's end to the
+		// frame its caller pushed, which UnmarshalSSZReader verifies for the root.
 		trailErr := fmt.Sprintf("sszutils.ErrTrailingDataFn(%s)", lenMinusExpr("buflen", totalStaticSizeExpr))
 		ctx.appendExactLenCheck(indent, totalStaticSizeExpr, "buflen", typePath.getErrorWith(errCode), typePath.getErrorWith(trailErr))
 	}
