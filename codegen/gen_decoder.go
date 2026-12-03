@@ -831,6 +831,12 @@ func (ctx *decoderContext) unmarshalVector(desc *ssztypes.TypeDescriptor, varNam
 			return nil
 		}
 
+		// bulk fixed byte-array elements: stored back to back, so one read fills them
+		if isBulkBytesElem(desc.ElemDesc) {
+			ctx.appendCode(indent, "if err = sszutils.DecodeFixedBytesSlice(dec, %s[:%s]); err != nil {\n\treturn %s\n}\n", indexValueVar, intLitStr(limitVar), typePath.getErrorWith("err"))
+			return nil
+		}
+
 		startPosVar := fmt.Sprintf("startPos%d", ctx.startPosVarCounter)
 		ctx.startPosVarCounter++
 		ctx.appendCode(indent, "%s := dec.GetPosition()\n", startPosVar)
