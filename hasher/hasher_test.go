@@ -3209,23 +3209,33 @@ func TestClimbQueueHashError(t *testing.T) {
 		}
 	}
 
-	// Lists that end at different depths climb to the roots they have alone.
-	mixed := queue(climbMeta{num: 7, level: 0, depth: 2}, climbMeta{num: 9, level: 1, depth: 5}, climbMeta{num: 4, level: 3, depth: 3})
-	want := make([][]byte, len(mixed.meta))
-	for i, m := range mixed.meta {
-		alone := queue(m)
-		copy(alone.node, mixed.node[i*32:i*32+32])
-		if err := alone.reduce(hashtree.HashByteSlice, zero); err != nil {
-			t.Fatalf("list %d alone: %v", i, err)
+	// Lists queued together have the roots they have alone, whether they end
+	// at different depths or have nothing to climb at all.
+	for name, metas := range map[string][]climbMeta{
+		"mixed depths": {
+			{num: 7, level: 0, depth: 2}, {num: 9, level: 1, depth: 5}, {num: 4, level: 3, depth: 3},
+		},
+		"nothing to climb": {
+			{num: 7, level: 0, depth: 0}, {num: 9, level: 0, depth: 0}, {num: 4, level: 3, depth: 3},
+		},
+	} {
+		run := queue(metas...)
+		want := make([][]byte, len(metas))
+		for i, m := range metas {
+			alone := queue(m)
+			copy(alone.node, run.node[i*32:i*32+32])
+			if err := alone.reduce(hashtree.HashByteSlice, zero); err != nil {
+				t.Fatalf("%s: list %d alone: %v", name, i, err)
+			}
+			want[i] = alone.node
 		}
-		want[i] = alone.node
-	}
-	if err := mixed.reduce(hashtree.HashByteSlice, zero); err != nil {
-		t.Fatalf("mixed depths: %v", err)
-	}
-	for i := range want {
-		if !bytes.Equal(mixed.node[i*32:i*32+32], want[i]) {
-			t.Errorf("list %d of mixed depths: root %x, want %x", i, mixed.node[i*32:i*32+32], want[i])
+		if err := run.reduce(hashtree.HashByteSlice, zero); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for i := range want {
+			if !bytes.Equal(run.node[i*32:i*32+32], want[i]) {
+				t.Errorf("%s: list %d: root %x, want %x", name, i, run.node[i*32:i*32+32], want[i])
+			}
 		}
 	}
 }
