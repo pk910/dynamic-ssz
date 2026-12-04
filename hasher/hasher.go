@@ -961,6 +961,30 @@ func (q *climbQueue) reduce(fn HashFn, zero *zeroTable) error {
 		return nil
 	}
 
+	// Lists that sit at the depth of their limit, as every progressive list
+	// does, only mix in their lengths. A queue of them alone is one hash call
+	// over the nodes as they are queued and needs no order.
+	climbs := false
+	for i := range q.meta {
+		if q.meta[i].level < q.meta[i].depth {
+			climbs = true
+			break
+		}
+	}
+	if !climbs {
+		if cap(q.pairs) < n*64 {
+			q.pairs = make([]byte, max(n, smallFlushCount)*64)
+		}
+		pairs := q.pairs[:n*64]
+		for i := range q.meta {
+			pair := pairs[i*64 : i*64+64]
+			copy(pair, q.node[i*32:i*32+32])
+			binary.LittleEndian.PutUint64(pair[32:], q.meta[i].num)
+			clear(pair[40:])
+		}
+		return fn(q.node[:n*32], pairs)
+	}
+
 	if cap(q.work) < n*32 {
 		q.pairs = make([]byte, max(n, smallFlushCount)*64)
 		q.work = make([]byte, max(n, smallFlushCount)*32)
