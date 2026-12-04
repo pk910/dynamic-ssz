@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"hash"
 	"math/bits"
+	"sort"
 	"sync"
 
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -26,6 +27,11 @@ var _ sszutils.HashWalker = (*Hasher)(nil)
 // collapsing them into the next depth level. Must be a power of 2.
 // 256 chunks = 128 pairs per hash call, fits in L1 cache, good cgo amortization.
 const incrementalBatchSize = 256
+
+// smallFlushCount is the number of entries of one queue, small reductions of
+// one width or list climbs, that are hashed together when nothing else
+// flushes them first.
+const smallFlushCount = 256
 
 // maxTreeDepth is the maximum supported tree depth for incremental hashing.
 // 40 levels covers trees up to 2^40 ≈ 1 trillion leaves.
@@ -78,6 +84,17 @@ type treeLayer struct {
 	pendStart      int // byte offset of the first deferred subtree in the buffer
 }
 
+// smallQueue holds the deferred reductions of byte values of one width: 64
+// bytes per entry for the two-chunk queue, 128 for the four-chunk one. A
+// value appended through PutBytes leaves a one-chunk hole in the buffer and
+// its zero-padded bytes here; a flush reduces every queued entry level by
+// level, one hash call per level, and writes the roots into the holes (see
+// deferred for when).
+type smallQueue struct {
+	in  []byte // the entries, zero padded to the queue's width
+	off []int  // buffer offset of each entry's hole, ascending
+}
+
 // Hasher is a utility tool to hash SSZ structs
 type Hasher struct {
 	// buffer array to store hashing values
@@ -101,6 +118,13 @@ type Hasher struct {
 	// Cleared on Reset.
 	hashErr error
 
+	// queued holds what the walk has put off so that it is hashed many at a
+	// time: the reductions of small byte values and the climbs of closed
+	// lists (see deferred). queuedEnd is the end of the highest hole a queued
+	// entry left in buf, 0 when nothing is queued.
+	queued    deferred
+	queuedEnd int
+
 	// layers is the stack of open SSZ object scopes. StartTree() pushes,
 	// Merkleize*() pops. The slice only grows; layerCount tracks the
 	// current top (-1 = empty).
@@ -118,11 +142,10 @@ type Hasher struct {
 	// empty. jobHead indexes the oldest occupied slot, jobCount the number
 	// of occupied slots. jobMaxEnd tracks the end of the highest outstanding
 	// hole, so drains can be skipped for regions above every hole.
-	jobRing    []asyncJob
-	jobHead    int
-	jobCount   int
-	jobMaxEnd  int
-	jobRingBuf [asyncRingInline]asyncJob // inline backing to avoid heap allocation
+	jobRing   []asyncJob
+	jobHead   int
+	jobCount  int
+	jobMaxEnd int
 }
 
 // defaultHash is the SHA256 compression of the Go standard library. The
@@ -247,6 +270,18 @@ func (h *Hasher) WithTemp(fn func(tmp []byte) []byte) {
 // after it ran over bytes it never properly produced.
 func (h *Hasher) setHashErr(err error) {
 	if err != nil && h.hashErr == nil {
+		h.firstHashErr(err)
+	}
+}
+
+// firstHashErr records err after everything queued is hashed: the queued
+// entries come earlier in the walk, so a failure among them stays the first. It
+// is kept out of line so that setHashErr inlines.
+//
+//go:noinline
+func (h *Hasher) firstHashErr(err error) {
+	h.flushQueued()
+	if h.hashErr == nil {
 		h.hashErr = err
 	}
 }
@@ -255,6 +290,8 @@ func (h *Hasher) setHashErr(err error) {
 // Outstanding background reductions are awaited and their results discarded.
 func (h *Hasher) Reset() {
 	h.buf = h.buf[:0]
+	h.queued.reset()
+	h.queuedEnd = 0
 	h.hashErr = nil
 	if h.alg != nil && h.alg.family.failure != nil {
 		// The function failed while its hash was identified: ask it again.
@@ -299,7 +336,36 @@ func (h *Hasher) fillRegionUpTo32(indx int) {
 
 // Append appends raw bytes to the buffer without padding.
 func (h *Hasher) Append(i []byte) {
+	if len(i) >= asyncBufSize+32 && h.appendRuns(i) {
+		return
+	}
 	h.buf = append(h.buf, i...)
+}
+
+// appendRuns appends content of more than a megabyte that opens a packed
+// scope a megabyte at a time, collapsing the scope behind each piece, and
+// reports whether it did. The buffer then never holds more than a piece of
+// the content unreduced, and with async hashing every piece goes to a job
+// instead of being reduced when the scope closes. Only content that opens
+// its scope is taken this way: nothing precedes it there that a caller could
+// reduce again, which a collapse would have moved.
+func (h *Hasher) appendRuns(b []byte) bool {
+	if h.layerCount < 0 {
+		return false
+	}
+	layer := &h.layers[h.layerCount]
+	if !layer.incremental || !layer.packed || layer.bufIdx != len(h.buf) {
+		return false
+	}
+	// The last 32 bytes are never collapsed here: they stay the tail of
+	// the buffer, which Hash returns.
+	for len(b) >= asyncBufSize+32 {
+		h.buf = append(h.buf, b[:asyncBufSize]...)
+		h.Collapse()
+		b = b[asyncBufSize:]
+	}
+	h.buf = append(h.buf, b...)
+	return true
 }
 
 // AppendBool appends a single byte (0 or 1) to the buffer without padding.
@@ -398,8 +464,9 @@ func (h *Hasher) PutUint8(i uint8) {
 }
 
 // PutBytes appends b as a 32-byte chunk, or as its raw bytes inside a packed
-// scope. If b exceeds 32 bytes, the content is merkleized in-place to a single
-// root without interacting with the layer stack.
+// scope. If b exceeds 32 bytes, the content is merkleized to a single root
+// without interacting with the layer stack: a value of up to four chunks
+// through the queue of small reductions, a longer one in place.
 func (h *Hasher) PutBytes(b []byte) {
 	if blen := len(b); blen <= 32 {
 		if blen == 32 || h.inPackedScope() {
@@ -411,17 +478,16 @@ func (h *Hasher) PutBytes(b []byte) {
 		return
 	}
 
-	indx := len(h.buf)
-	h.AppendBytes32(b)
-
-	// Fast path for two-chunk fields (33..64 bytes, e.g. a 48-byte BLS pubkey):
-	// a single hash, skipping merkleizeImpl's general depth loop. These dominate
-	// validator hashing, so the per-call saving adds up over large lists.
-	if len(b) <= 64 {
-		h.setHashErr(h.hash(h.buf[indx:indx+32], h.buf[indx:indx+64]))
-		h.buf = h.buf[:indx+32]
+	// Values of two to four chunks (a 48-byte BLS pubkey, a 96-byte
+	// signature) dominate the narrow hash calls of validator and deposit
+	// lists, so their reductions are queued and hashed together.
+	if len(b) <= 128 {
+		h.deferSmall(b)
 		return
 	}
+
+	indx := len(h.buf)
+	h.AppendBytes32(b)
 
 	// Longer content: merkleize in place. Use merkleizeImpl directly to avoid
 	// interacting with the layer stack (PutBytes is an internal operation, not an
@@ -449,14 +515,9 @@ func (h *Hasher) internalMerkleize(indx int) {
 func (h *Hasher) internalMerkleizeWithMixin(indx int, num, limit uint64) {
 	h.fillRegionUpTo32(indx)
 	input := h.buf[indx:]
-	input = h.merkleizeImpl(input[:0], input, limit)
-
-	n := len(input)
-	input = append(input, zeroBytes[:32]...)
-	binary.LittleEndian.PutUint64(input[n:], num)
-
-	h.setHashErr(h.hash(input[:32], input))
-	h.buf = append(h.buf[:indx], input[:32]...)
+	input, level, depth := h.merkleizeNode(input[:0], input, limit)
+	h.buf = append(h.buf[:indx], input...)
+	h.deferClimb(indx, level, depth, num)
 }
 
 // PutRootVector appends an array of 32-byte roots and merkleizes them. If
@@ -487,8 +548,10 @@ func (h *Hasher) PutRootVector(b [][]byte, maxCapacity ...uint64) error {
 // PutUint64Array appends an array of uint64 values and merkleizes them. If
 // maxCapacity is provided, the result includes a length mixin.
 func (h *Hasher) PutUint64Array(b []uint64, maxCapacity ...uint64) {
+	// The values are reduced right here, outside any scope of their own, so
+	// they are appended whole.
 	indx := len(h.buf)
-	sszutils.HashUint64Slice(h, b)
+	h.buf = sszutils.MarshalUint64Slice(h.buf, b)
 
 	if len(maxCapacity) == 0 {
 		h.internalMerkleize(indx)
@@ -605,6 +668,9 @@ func (h *Hasher) flushPending(layer *treeLayer, allowAsync bool) {
 			return
 		}
 	}
+	// The run is reduced and what follows it is moved here, so the holes of
+	// queued entries are filled first.
+	h.flushQueued()
 	count := layer.pendCount
 	start := layer.pendStart
 	layer.pendCount = 0
@@ -628,6 +694,379 @@ func (h *Hasher) flushPending(layer *treeLayer, allowAsync bool) {
 		h.buf = h.buf[:rootsEnd+tail]
 	} else {
 		h.buf = h.buf[:rootsEnd]
+	}
+}
+
+// deferSmall queues the reduction of a value of 33 to 128 bytes and appends
+// the hole its root is written to.
+func (h *Hasher) deferSmall(b []byte) {
+	class := 0
+	if len(b) > 64 {
+		class = 1
+	}
+	q := &h.queued.small[class]
+	if len(q.off) == cap(q.off) {
+		// A queue grows in two steps and not entry by entry: to one
+		// synchronous flush first, and with async hashing, where it holds
+		// the entries of a whole run, to a run of eight-chunk elements.
+		grown := smallFlushCount
+		if cap(q.off) >= grown {
+			grown = max(2*cap(q.off), lazyFlushChunks/8)
+		}
+		q.in = append(make([]byte, 0, grown*(64<<class)), q.in...)
+		q.off = append(make([]int, 0, grown), q.off...)
+	}
+	q.in = append(q.in, b...)
+	q.in = append(q.in, zeroBytes[:64<<class-len(b)]...)
+	q.off = append(q.off, len(h.buf))
+	h.buf = append(h.buf, zeroBytes[:32]...)
+	h.queuedEnd = len(h.buf)
+
+	// With async hashing the queue keeps growing with the pending run or
+	// chunk run it belongs to, so the background job that reduces the run
+	// takes the entries with it.
+	if len(q.off) >= smallFlushCount && (len(q.off) > lazyFlushChunks || h.asyncShared() == nil) {
+		h.flushQueued()
+	}
+}
+
+// reduceSmall reduces n entries of size bytes each to their roots, which land
+// at the front of in, one hash call per tree level.
+func reduceSmall(fn HashFn, in []byte, n, size int) error {
+	for w := size; w > 32; w /= 2 {
+		if err := fn(in[:n*w/2], in[:n*w]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// flushQueued reduces everything queued and writes the roots into their
+// holes. The queues are empty before a failure is recorded, so recording it
+// does not come back here.
+func (h *Hasher) flushQueued() {
+	if h.queuedEnd == 0 {
+		return
+	}
+	err := h.queued.reduce(h.hash, h.zero)
+	h.queued.fill(h.buf, 0)
+	h.queued.reset()
+	h.queuedEnd = 0
+	if err != nil && h.hashErr == nil {
+		h.hashErr = err
+	}
+}
+
+// deferred is what a walk has put off: the reductions of small byte values,
+// one queue per width, and the climbs of closed lists. Every entry left a
+// one-chunk hole in the buffer for its root. The holes are filled before
+// anything reads or moves the buffer region they lie in (drainJobsFor,
+// drainJobs, flushPending), or by the background job that reduces that region
+// (enqueue), which takes the entries with it.
+//
+// It reduces without a hasher, so a job's runner can: all it needs travels
+// with it.
+type deferred struct {
+	small  [2]smallQueue
+	climbs climbQueue
+}
+
+// reset empties the queues and keeps their memory.
+func (d *deferred) reset() {
+	for class := range d.small {
+		d.small[class].in = d.small[class].in[:0]
+		d.small[class].off = d.small[class].off[:0]
+	}
+	d.climbs.reset()
+}
+
+// reduce computes the root of every entry, left at the entry's place in its
+// queue, and returns the first failure of the hash function.
+func (d *deferred) reduce(fn HashFn, zero *zeroTable) error {
+	var err error
+	for class := range d.small {
+		if q := &d.small[class]; len(q.off) > 0 {
+			if e := reduceSmall(fn, q.in, len(q.off), 64<<class); err == nil {
+				err = e
+			}
+		}
+	}
+	if len(d.climbs.off) > 0 {
+		if e := d.climbs.reduce(fn, zero); err == nil {
+			err = e
+		}
+	}
+	return err
+}
+
+// fill writes the roots reduce left into their holes in buf, which begins at
+// buffer offset base.
+func (d *deferred) fill(buf []byte, base int) {
+	for class := range d.small {
+		q := &d.small[class]
+		for i, off := range q.off {
+			copy(buf[off-base:off-base+32], q.in[i*32:])
+		}
+	}
+	for i, off := range d.climbs.off {
+		copy(buf[off-base:off-base+32], d.climbs.node[i*32:])
+	}
+}
+
+// holeRange returns the entries of off, which is ascending, whose holes begin
+// in [start, end), and whether a hole reaches across either of the two ends.
+func holeRange(off []int, start, end int) (lo, hi int, across bool) {
+	lo = sort.SearchInts(off, start)
+	hi = sort.SearchInts(off, end)
+	return lo, hi, (lo > 0 && off[lo-1]+32 > start) || (hi > lo && off[hi-1]+32 > end)
+}
+
+// across reports whether the hole of an entry reaches across either end of
+// buf[start:end]: such a hole belongs neither to the region nor to what
+// surrounds it. Holes are whole chunks of the scope they sit in, so only a
+// value put inside a packed scope does that.
+func (d *deferred) across(start, end int) bool {
+	for class := range d.small {
+		if _, _, across := holeRange(d.small[class].off, start, end); across {
+			return true
+		}
+	}
+	_, _, across := holeRange(d.climbs.off, start, end)
+	return across
+}
+
+// carry moves the entries whose holes lie in buf[start:end] to dst, whose
+// queues are empty, and returns the end of the highest hole left. A queue
+// that lies in the region as a whole, which is what a run of elements leaves,
+// is swapped with the empty one of dst; only a queue that also holds entries
+// outside the region is split by copying. No hole reaches across an end of
+// the region.
+func (d *deferred) carry(dst *deferred, start, end int) (left int) {
+	for class := range d.small {
+		q, c := &d.small[class], &dst.small[class]
+		size := 64 << class
+		switch lo, hi, _ := holeRange(q.off, start, end); {
+		case hi == lo:
+		case lo == 0 && hi == len(q.off):
+			*q, *c = *c, *q
+		default:
+			c.in = append(c.in, q.in[lo*size:hi*size]...)
+			c.off = append(c.off, q.off[lo:hi]...)
+			q.in = append(q.in[:lo*size], q.in[hi*size:]...)
+			q.off = append(q.off[:lo], q.off[hi:]...)
+		}
+		if n := len(q.off); n > 0 {
+			left = max(left, q.off[n-1]+32)
+		}
+	}
+
+	q, c := &d.climbs, &dst.climbs
+	switch lo, hi, _ := holeRange(q.off, start, end); {
+	case hi == lo:
+	case lo == 0 && hi == len(q.off):
+		*q, *c = *c, *q
+	default:
+		c.node = append(c.node, q.node[lo*32:hi*32]...)
+		c.off = append(c.off, q.off[lo:hi]...)
+		c.meta = append(c.meta, q.meta[lo:hi]...)
+		q.node = append(q.node[:lo*32], q.node[hi*32:]...)
+		q.off = append(q.off[:lo], q.off[hi:]...)
+		q.meta = append(q.meta[:lo], q.meta[hi:]...)
+	}
+	if n := len(q.off); n > 0 {
+		left = max(left, q.off[n-1]+32)
+	}
+	return left
+}
+
+// shift moves the holes at or behind from down by the given number of bytes,
+// with the buffer bytes they lie in.
+func (d *deferred) shift(from, by int) {
+	for class := range d.small {
+		off := d.small[class].off
+		for i := sort.SearchInts(off, from); i < len(off); i++ {
+			off[i] -= by
+		}
+	}
+	off := d.climbs.off
+	for i := sort.SearchInts(off, from); i < len(off); i++ {
+		off[i] -= by
+	}
+}
+
+// climbQueue holds the roots of closed lists that have not climbed yet. A
+// list whose chunks are reduced to one node sits below the depth of its limit:
+// the node still has to be hashed with a zero hash once per level up to that
+// depth, and then with the list's length. Each of those hashes needs the one
+// before, so a list alone makes them one pair at a time. The lists of a run of
+// siblings, the transactions of a block for one, are queued instead and climb
+// together, one hash call per level across all of them and one for the
+// lengths.
+//
+// An entry leaves a hole in the buffer like a small reduction does, and the
+// same rules fill it (see deferred).
+type climbQueue struct {
+	node []byte      // the node each climb starts from, 32 bytes per entry
+	off  []int       // buffer offset of each entry's hole, ascending
+	meta []climbMeta // where each climb starts and ends, and the length
+
+	// Scratch of reduce: the pairs of one level, the nodes in the order they
+	// join the climb, that order, and the entries a level selects.
+	pairs, work []byte
+	order, pick []int32
+}
+
+// climbMeta is one entry of a climbQueue: the node sits at level of a tree of
+// depth, and num is the length mixed in above it.
+type climbMeta struct {
+	num          uint64
+	level, depth uint8
+}
+
+// reset empties the queue and keeps its memory.
+func (q *climbQueue) reset() {
+	q.node = q.node[:0]
+	q.off = q.off[:0]
+	q.meta = q.meta[:0]
+}
+
+// reduce takes every queued node to the root of its list, left in node at the
+// entry's place. The entries are ordered by the level they start at, so the
+// ones climbing at a level are the first of that order; a level is one hash
+// call over them, and the lengths are one more call over all entries.
+func (q *climbQueue) reduce(fn HashFn, zero *zeroTable) error {
+	n := len(q.off)
+	if n == 1 {
+		// A list on its own climbs in place, one pair per level, and needs
+		// none of the arrays a batch is ordered in.
+		if cap(q.pairs) < 64 {
+			q.pairs = make([]byte, 64)
+		}
+		m := q.meta[0]
+		pair := q.pairs[:64]
+		copy(pair, q.node[:32])
+		for level := m.level; level < m.depth; level++ {
+			copy(pair[32:], zero.hashes[level][:])
+			if err := fn(pair[:32], pair); err != nil {
+				return err
+			}
+		}
+		binary.LittleEndian.PutUint64(pair[32:], m.num)
+		clear(pair[40:])
+		if err := fn(pair[:32], pair); err != nil {
+			return err
+		}
+		copy(q.node[:32], pair[:32])
+		return nil
+	}
+
+	if cap(q.work) < n*32 {
+		q.pairs = make([]byte, max(n, smallFlushCount)*64)
+		q.work = make([]byte, max(n, smallFlushCount)*32)
+		q.order = make([]int32, max(n, smallFlushCount))
+		q.pick = make([]int32, max(n, smallFlushCount))
+	}
+	pairs, work := q.pairs[:n*64], q.work[:n*32]
+
+	// Order the entries by starting level with a counting sort, and note
+	// whether they all end at one depth, as the lists of one type do.
+	var starts [zeroHashDepths + 1]int32
+	low, high, uniform := uint8(zeroHashDepths), uint8(0), true
+	for i := range q.meta {
+		m := &q.meta[i]
+		starts[min(int(m.level), zeroHashDepths)]++
+		if m.level < m.depth {
+			low = min(low, m.level)
+			high = max(high, m.depth)
+		}
+		uniform = uniform && m.depth == q.meta[0].depth
+	}
+	joining := starts
+	var next int32
+	for level := range starts {
+		starts[level], next = next, next+starts[level]
+	}
+	order := q.order[:n]
+	for i := range q.meta {
+		level := min(int(q.meta[i].level), zeroHashDepths)
+		order[starts[level]] = int32(i)
+		starts[level]++
+	}
+	for j, i := range order {
+		copy(work[j*32:j*32+32], q.node[int(i)*32:])
+	}
+
+	// Entries that start below the lowest climb have nothing to climb; they
+	// lead the order all the same.
+	climbing := 0
+	for level := 0; level < int(low) && level < len(joining); level++ {
+		climbing += int(joining[level])
+	}
+	for level := low; level < high; level++ {
+		climbing += int(joining[level])
+		z := zero.hashes[level][:]
+		if uniform {
+			// Every entry that has joined is still below the common depth.
+			for j := 0; j < climbing; j++ {
+				copy(pairs[j*64:j*64+32], work[j*32:j*32+32])
+				copy(pairs[j*64+32:j*64+64], z)
+			}
+			if err := fn(work[:climbing*32], pairs[:climbing*64]); err != nil {
+				return err
+			}
+			continue
+		}
+		picked := 0
+		for j := 0; j < climbing; j++ {
+			if q.meta[order[j]].depth > level {
+				copy(pairs[picked*64:picked*64+32], work[j*32:j*32+32])
+				copy(pairs[picked*64+32:picked*64+64], z)
+				q.pick[picked] = int32(j)
+				picked++
+			}
+		}
+		if picked == 0 {
+			continue
+		}
+		if err := fn(pairs[:picked*32], pairs[:picked*64]); err != nil {
+			return err
+		}
+		for t := 0; t < picked; t++ {
+			j := int(q.pick[t])
+			copy(work[j*32:j*32+32], pairs[t*32:t*32+32])
+		}
+	}
+
+	// The lengths.
+	for j, i := range order {
+		pair := pairs[j*64 : j*64+64]
+		copy(pair, work[j*32:j*32+32])
+		binary.LittleEndian.PutUint64(pair[32:], q.meta[i].num)
+		clear(pair[40:])
+	}
+	if err := fn(work, pairs); err != nil {
+		return err
+	}
+	for j, i := range order {
+		copy(q.node[int(i)*32:int(i)*32+32], work[j*32:j*32+32])
+	}
+	return nil
+}
+
+// deferClimb queues the climb and the length mixin of the list whose chunks
+// are reduced to the node at buf[indx:indx+32], which sits at level of a tree
+// of depth. The node's chunk becomes the hole of the list's root.
+func (h *Hasher) deferClimb(indx int, level, depth uint8, num uint64) {
+	q := &h.queued.climbs
+	q.node = append(q.node, h.buf[indx:indx+32]...)
+	q.off = append(q.off, indx)
+	q.meta = append(q.meta, climbMeta{num: num, level: level, depth: depth})
+	h.buf = h.buf[:indx+32]
+	h.queuedEnd = indx + 32
+
+	if len(q.off) >= smallFlushCount && (len(q.off) > lazyFlushChunks || h.asyncShared() == nil) {
+		h.flushQueued()
 	}
 }
 
@@ -1068,6 +1507,13 @@ func (h *Hasher) syncCollapseStateWithEnd(layer *treeLayer, bufEnd int) {
 // to a single root. If limit > 0, the root is expanded to the target tree
 // depth using zero hashes.
 func (h *Hasher) collapseAllDepths(layer *treeLayer, indx, bufEnd int, limit uint64) {
+	h.collapseToNode(layer, indx, bufEnd, limit, true)
+}
+
+// collapseToNode is collapseAllDepths with the expansion to the limit's depth
+// left to the caller when climb is unset: it returns the depth the root sits
+// at and the depth of the limit, for the climb to be queued.
+func (h *Hasher) collapseToNode(layer *treeLayer, indx, bufEnd int, limit uint64, climb bool) (level, depth uint8) {
 	// Ensure spare capacity for zero-hash padding and depth expansion.
 	// The loop below may write a 32-byte zero hash at buf[bufEnd] for odd
 	// counts, and the limit expansion needs a 64-byte workspace.
@@ -1078,6 +1524,19 @@ func (h *Hasher) collapseAllDepths(layer *treeLayer, indx, bufEnd int, limit uin
 	}
 
 	h.syncCollapseStateWithEnd(layer, bufEnd)
+
+	// The nodes are read back from bufEnd, which for a scope closed out of
+	// order can reach below indx, so a hole of a small reduction there is
+	// filled first.
+	if h.queuedEnd > 0 {
+		from := bufEnd
+		for d := 0; d <= layer.maxDepth; d++ {
+			from -= int(layer.counts[d]) * 32
+		}
+		if from < h.queuedEnd {
+			h.flushQueued()
+		}
+	}
 
 	// A limit below the chunks the scope holds is what merkleizeImpl reports
 	// for a scope that was never collapsed. A node tracked at depth d stands
@@ -1151,11 +1610,12 @@ func (h *Hasher) collapseAllDepths(layer *treeLayer, indx, bufEnd int, limit uin
 				break
 			}
 		}
+		level, depth = currentDepth, max(currentDepth, targetDepth)
 		// Expand using 64-byte workspace at bufEnd (safe — caller ensures space)
 		pos := bufEnd - 32
 		zero := &h.zero.hashes
 
-		for currentDepth < targetDepth {
+		for climb && currentDepth < targetDepth {
 			copy(h.buf[pos+32:pos+64], zero[currentDepth][:])
 			h.setHashErr(h.hash(h.buf[pos:pos+32], h.buf[pos:pos+64]))
 			currentDepth++
@@ -1168,6 +1628,7 @@ func (h *Hasher) collapseAllDepths(layer *treeLayer, indx, bufEnd int, limit uin
 		copy(h.buf[indx:indx+32], h.buf[bufEnd-32:bufEnd])
 	}
 	// Don't truncate h.buf — caller manages buffer length
+	return level, depth
 }
 
 // collapseProgressiveLayer finalizes all progressive groups and the partial
@@ -1364,8 +1825,12 @@ func (h *Hasher) MerkleizeWithMixin(indx int, num, limit uint64) {
 	}
 	h.drainJobsFor(indx)
 
+	// The scope is reduced to the root of its chunks here. The climb from
+	// there to the depth of the limit and the length mixin are queued, so
+	// sibling lists make them together.
+	var level, depth uint8
 	if layer != nil && layer.collapsed {
-		h.collapseAllDepths(layer, indx, len(h.buf), limit)
+		level, depth = h.collapseToNode(layer, indx, len(h.buf), limit, false)
 		h.buf = h.buf[:indx+32]
 		h.popTopLayer()
 	} else {
@@ -1374,26 +1839,14 @@ func (h *Hasher) MerkleizeWithMixin(indx int, num, limit uint64) {
 		}
 		// Standard merkleize
 		input := h.buf[indx:]
-		input = h.merkleizeImpl(input[:0], input, limit)
+		input, level, depth = h.merkleizeNode(input[:0], input, limit)
 		h.buf = append(h.buf[:indx], input...)
 	}
 
-	// Mixin with the size
-	input := h.buf[indx : indx+32]
-	n := len(input)
-	input = append(input, zeroBytes[:32]...)
-	binary.LittleEndian.PutUint64(input[n:], num)
-
 	if debug {
-		logfn("merkleize-mixin: %x (%d, %d) ", input, num, limit)
+		logfn("merkleize-mixin: %x (%d, %d) at level %d of %d\n", h.buf[indx:indx+32], num, limit, level, depth)
 	}
-
-	h.setHashErr(h.hash(input[:32], input))
-	h.buf = append(h.buf[:indx], input[:32]...)
-
-	if debug {
-		logfn("-> %x\n", input[:32])
-	}
+	h.deferClimb(indx, level, depth, num)
 }
 
 // MerkleizeProgressive computes the progressive merkle root of the buffer
@@ -1475,26 +1928,14 @@ func (h *Hasher) MerkleizeProgressiveWithMixin(indx int, num uint64) {
 		h.buf = append(h.buf[:indx], input...)
 	}
 
-	// Now buf[indx:indx+32] has the progressive root. Mixin with size.
-	input := h.buf[indx : indx+32]
-
-	// mixin with the size (same as MerkleizeWithMixin)
-	output := h.tmp[:0]
-	output = sszutils.MarshalUint64(output, num)
-	input = append(input, output...)
-	input = append(input, zeroBytes[:24]...)
-
+	// Now buf[indx:indx+32] has the progressive root. The length mixin is
+	// queued with the ones of sibling lists (same as MerkleizeWithMixin); a
+	// progressive list has no limit to climb to.
 	if debug {
-		logfn("merkleize-progressive-mixin: %x (%d) ", input, num)
+		logfn("merkleize-progressive-mixin: %x (%d)\n", h.buf[indx:indx+32], num)
 	}
-
-	// input is of the form [<progressive_root><size>] of 64 bytes
-	h.setHashErr(h.hash(input[:32], input))
-	h.buf = append(h.buf[:indx], input[:32]...)
-
-	if debug {
-		logfn("-> %x\n", input[:32])
-	}
+	h.buf = h.buf[:indx+32]
+	h.deferClimb(indx, 0, 0, num)
 }
 
 // MerkleizeProgressiveWithActiveFields computes the progressive merkle root
@@ -1589,6 +2030,25 @@ func (h *Hasher) getDepth(d uint64) uint8 {
 // merkleizeImpl performs standard binary merkleization of input into dst. If
 // limit > 0, the tree is padded with zero hashes to that depth.
 func (h *Hasher) merkleizeImpl(dst, input []byte, limit uint64) []byte {
+	node, level, depth := h.merkleizeNode(dst, input, limit)
+
+	// The climb: the one node is hashed with the zero hash of every level it
+	// still has below the depth of the limit.
+	zero := &h.zero.hashes
+	for ; level < depth; level++ {
+		n := len(node)
+		node = append(node, zero[level][:]...)
+		h.setHashErr(h.hash(node[n-32:n], node[n-32:]))
+		node = node[:n]
+	}
+	return node
+}
+
+// merkleizeNode reduces the chunks of input to their one node, appended to
+// dst, and stops there: it returns the level that node sits at and the depth
+// of the tree limit describes, with the climb between the two left to the
+// caller. The levels are equal when the chunks fill the tree.
+func (h *Hasher) merkleizeNode(dst, input []byte, limit uint64) (node []byte, level, depth uint8) {
 	// count is the number of 32 byte chunks from the input, after right-padding
 	// with zeroes to the next multiple of 32 bytes when the input is not aligned
 	// to a multiple of 32 bytes.
@@ -1614,31 +2074,35 @@ func (h *Hasher) merkleizeImpl(dst, input []byte, limit uint64) []byte {
 	}
 
 	if limit == 0 {
-		return append(dst, zeroBytes[:32]...)
+		return append(dst, zeroBytes[:32]...), 0, 0
 	}
 	if limit == 1 {
 		if count >= 1 {
-			return append(dst, input[:32]...) //nolint:gosec // G602: callers always pass 32-byte-aligned chunks; count>=1 guarantees len(input)>=32
+			return append(dst, input[:32]...), 0, 0
 		}
-		return append(dst, zeroBytes[:32]...)
+		return append(dst, zeroBytes[:32]...), 0, 0
 	}
 
-	depth := h.getDepth(limit)
+	depth = h.getDepth(limit)
 	if len(input) == 0 {
-		return append(dst, h.zero.hashes[depth][:]...)
+		return append(dst, h.zero.hashes[depth][:]...), depth, depth
 	}
 
 	// The table is read through a local: the hash call in the loop would
 	// otherwise have the hasher's field loaded again on every level.
 	zero := &h.zero.hashes
 
-	for i := uint8(0); i < depth; i++ {
+	for ; level < depth; level++ {
 		layerLen := len(input) / 32
+		if layerLen == 1 {
+			// One node left below the depth: the rest is the climb.
+			break
+		}
 		oddNodeLength := layerLen%2 == 1
 
 		if oddNodeLength {
 			// is odd length
-			input = append(input, zero[i][:]...)
+			input = append(input, zero[level][:]...)
 			layerLen++
 		}
 
@@ -1650,7 +2114,7 @@ func (h *Hasher) merkleizeImpl(dst, input []byte, limit uint64) []byte {
 
 	// A tree of this depth reduces to one chunk unless the input overflowed the
 	// limit, in which case the surplus is what is left over and dropped here.
-	return append(dst, input[:32]...)
+	return append(dst, input[:32]...), level, depth
 }
 
 // merkleizeProgressiveImpl performs recursive progressive merkleization
@@ -1781,7 +2245,10 @@ func (h *Hasher) HashRoot() (res [32]byte, err error) {
 // nil. A failed hash leaves the bytes it would have written untouched, so a
 // caller reading the buffer -- through Hash, or by caching a scope root -- takes
 // a value that was never produced. HashRoot reports the same error, but a walk
-// that ends without asking for the root has nothing else to consult.
+// that ends without asking for the root has nothing else to consult. The
+// report covers everything put so far: queued entries are hashed first, and
+// the jobs that took runs and queued entries along are awaited.
 func (h *Hasher) HashErr() error {
+	h.drainJobs()
 	return h.hashErr
 }
