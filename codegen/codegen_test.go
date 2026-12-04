@@ -191,6 +191,88 @@ func TestReflectFrontendBulkByteElems(t *testing.T) {
 	}
 }
 
+// checkedKey and checkedNum have their own SSZ methods, which refuse a zero
+// value.
+type checkedKey [48]byte
+
+func (k *checkedKey) SizeSSZ() int { return 48 }
+
+func (k *checkedKey) MarshalSSZTo(buf []byte) ([]byte, error) {
+	if *k == (checkedKey{}) {
+		return nil, errors.New("zero key")
+	}
+	return append(buf, k[:]...), nil
+}
+
+func (k *checkedKey) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != 48 {
+		return errors.New("bad key size")
+	}
+	copy(k[:], buf)
+	if *k == (checkedKey{}) {
+		return errors.New("zero key")
+	}
+	return nil
+}
+
+type checkedNum uint64
+
+func (n *checkedNum) SizeSSZ() int { return 8 }
+
+func (n *checkedNum) MarshalSSZTo(buf []byte) ([]byte, error) {
+	if *n == 0 {
+		return nil, errors.New("zero num")
+	}
+	return binary.LittleEndian.AppendUint64(buf, uint64(*n)), nil
+}
+
+func (n *checkedNum) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != 8 {
+		return errors.New("bad num size")
+	}
+	*n = checkedNum(binary.LittleEndian.Uint64(buf))
+	if *n == 0 {
+		return errors.New("zero num")
+	}
+	return nil
+}
+
+type checkedElemsHolder struct {
+	KV [4]checkedKey
+	KL []checkedKey `ssz-max:"8"`
+	NV [4]checkedNum
+	NL []checkedNum `ssz-max:"8"`
+	R  [4][32]byte
+	U  [4]uint64
+}
+
+// An element with its own SSZ methods is marshaled and unmarshaled through
+// them, not copied in bulk, so their checks still run. Plain elements are
+// still copied in bulk.
+func TestGenerateBulkElemsOwnMethods(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[checkedElemsHolder](), WithCreateEncoderFn(), WithCreateDecoderFn()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	// Only R and U are copied in bulk, once per method.
+	for _, call := range []string{"MarshalFixedBytesSlice", "UnmarshalFixedBytesSlice", "MarshalUint64Slice", "UnmarshalUint64Slice", "EncodeUint64Slice", "DecodeUint64Slice"} {
+		if n := strings.Count(code, "sszutils."+call+"("); n != 1 {
+			t.Errorf("%s emitted %d times, want 1", call, n)
+		}
+	}
+	// The four checked fields call the element's methods in the buffer and the
+	// stream code.
+	for _, call := range []string{`\[\w+\]\.MarshalSSZTo\(`, `\[\w+\]\.UnmarshalSSZ\(`} {
+		if n := len(regexp.MustCompile(call).FindAllString(code, -1)); n != 8 {
+			t.Errorf("%s emitted %d times, want 8", call, n)
+		}
+	}
+}
+
 func TestGenerateLimitlessListRoot(t *testing.T) {
 	t.Run("HashRefused", func(t *testing.T) {
 		cg := NewCodeGenerator(nil)
