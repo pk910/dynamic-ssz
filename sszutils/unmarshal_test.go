@@ -6,6 +6,7 @@ package sszutils
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -20,6 +21,38 @@ func TestUnmarshalFixedBytesSlice(t *testing.T) {
 	}
 
 	UnmarshalFixedBytesSlice([]root{}, []byte{1, 2, 3, 4})
+}
+
+// DecodeFixedBytesSlice reads contiguous bytes into fixed-size byte-array
+// elements from a buffer or a stream, reports a short input, and reads nothing
+// for an empty destination.
+func TestDecodeFixedBytesSlice(t *testing.T) {
+	type root [4]byte
+	data := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	for name, dec := range map[string]Decoder{
+		"buffer": NewBufferDecoder(data),
+		"stream": NewStreamDecoder(bytes.NewReader(data), len(data), 0),
+	} {
+		dst := make([]root, 2)
+		if err := DecodeFixedBytesSlice(dec, dst); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if dst[0] != (root{1, 2, 3, 4}) || dst[1] != (root{5, 6, 7, 8}) {
+			t.Fatalf("%s: decoded %v", name, dst)
+		}
+		if err := DecodeFixedBytesSlice(dec, []root{}); err != nil {
+			t.Fatalf("%s: empty destination: %v", name, err)
+		}
+	}
+
+	for name, dec := range map[string]Decoder{
+		"buffer": NewBufferDecoder(data[:7]),
+		"stream": NewStreamDecoder(bytes.NewReader(data[:7]), -1, 0),
+	} {
+		if err := DecodeFixedBytesSlice(dec, make([]root, 2)); !errors.Is(err, ErrUnexpectedEOF) {
+			t.Fatalf("%s: short input: got %v, want ErrUnexpectedEOF", name, err)
+		}
+	}
 }
 
 // SizeListSlice sizes eagerly when the decoder knows its input length and
