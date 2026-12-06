@@ -605,3 +605,139 @@ func TestDecoderContainerStaticPlusDynamicError(t *testing.T) {
 		t.Error("expected error for container with static + dynamic unsupported field")
 	}
 }
+
+type genBufInner struct {
+	A uint64
+	B [4]byte
+	C bool
+}
+
+type genBufOuter struct {
+	X genBufInner
+	Y [2]genBufInner
+	Z uint16
+}
+
+type genBufBig struct {
+	R [2049]byte
+	A uint64
+}
+
+type genBufSpec struct {
+	V []byte `ssz-size:"6" dynssz-size:"BUF_SPEC_SIZE"`
+	A uint64
+}
+
+type genBufCap struct {
+	R [2040]byte
+	A uint64
+}
+
+type genBufNest struct {
+	Q uint32
+	H ssHolder
+}
+
+type genBufArr struct {
+	A uint64
+	Y [2]genBufInner
+}
+
+type genBufDyn struct {
+	A uint64
+	L []uint8 `ssz-max:"16"`
+	B bool
+}
+
+type genBufHolder struct {
+	S genBufOuter
+	L []genBufInner `ssz-max:"4"`
+	M []genBufOuter `ssz-max:"2"`
+	X genBufCap
+	B genBufBig
+	D ssHolder
+	N genBufNest
+	E genBufSpec
+	V genBufArr
+}
+
+// decoderFunc returns the generated UnmarshalSSZDecoder method of typeName.
+func decoderFunc(t *testing.T, code, typeName string) string {
+	t.Helper()
+	start := strings.Index(code, "func (t *"+typeName+") UnmarshalSSZDecoder(")
+	if start < 0 {
+		t.Fatalf("no UnmarshalSSZDecoder for %s in:\n%s", typeName, code)
+	}
+	end := strings.Index(code[start:], "\n}\n")
+	return code[start : start+end]
+}
+
+// TestGenerateDecoderReadsStaticContainers checks that the streaming decoder
+// reads a fixed-size container in one piece and decodes it from those bytes,
+// except when it is variable-size, larger than the default stream buffer, has a
+// spec-sized field, or holds a type with its own unmarshal methods at any depth.
+func TestGenerateDecoderReadsStaticContainers(t *testing.T) {
+	generate := func(types ...reflect.Type) string {
+		t.Helper()
+		opts := make([]CodeGeneratorOption, 0, len(types))
+		for _, typ := range types {
+			opts = append(opts, WithReflectType(typ, WithCreateDecoderFn()))
+		}
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen_buf.go", opts...)
+		files, err := cg.GenerateToMap()
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		return files["gen_buf.go"]
+	}
+	expect := func(name, code string, want map[string]int) {
+		t.Helper()
+		for tok, n := range want {
+			if got := strings.Count(code, tok); got != n {
+				t.Errorf("%s: %d times %q, want %d:\n%s", name, got, tok, n, code)
+			}
+		}
+	}
+
+	// S and each element of M (41 bytes, with nested containers), each element
+	// of L (13 bytes), V (34 bytes) and X (exactly 2048 bytes) are read whole, with the bool
+	// checked in the buffer code and errors carrying the full path. B is larger
+	// than the default stream buffer, D and N hold a child with its own
+	// UnmarshalSSZ, E has a spec-sized field and genBufDyn is variable-size, so
+	// they are read per field.
+	code := generate(reflect.TypeFor[genBufHolder](), reflect.TypeFor[genBufDyn]())
+	expect("dynamic", decoderFunc(t, code, "genBufDyn"), map[string]int{"dec.DecodeBytesBuf(": 0})
+	holder := decoderFunc(t, code, "genBufHolder")
+	expect("holder", holder, map[string]int{
+		"dec.DecodeBytesBuf(41)":                             2,
+		"dec.DecodeBytesBuf(13)":                             1,
+		"dec.DecodeBytesBuf(2048)":                           1,
+		"dec.DecodeBytesBuf(34)":                             1,
+		"dec.DecodeBytesBuf(":                                5,
+		`return sszutils.ErrorWithPath(err, "S")`:            1,
+		`return sszutils.ErrorWithPathf(err, "M[%d]", idx1)`: 1,
+		`"M[%d].Y[%d].C", idx1, idx2)`:                       1,
+		"dec.DecodeBool()":                                   0,
+		".R[:2049]); err != nil":                             1,
+		"sszutils.DecodeDelegateBuffer(dec, 8)":              2,
+		".V[:int(expr0)]); err != nil":                       1,
+		`sszutils.ErrInvalidBoolValueFn(), "S.X.C"`:          1,
+		`sszutils.ErrInvalidBoolValueFn(), "S.Y[%d].C"`:      1,
+		`sszutils.ErrInvalidBoolValueFn(), "L[%d].C"`:        1,
+	})
+
+	// With the inner type generated too, S, M and V reach it through its decoder
+	// and are no longer read whole; the inner type reads itself in one piece.
+	code = generate(reflect.TypeFor[genBufHolder](), reflect.TypeFor[genBufInner]())
+	expect("holder with inner", decoderFunc(t, code, "genBufHolder"), map[string]int{
+		"dec.DecodeBytesBuf(41)":          0,
+		"dec.DecodeBytesBuf(34)":          0,
+		"dec.DecodeBytesBuf(2048)":        1,
+		".X.UnmarshalSSZDecoder(ds, dec)": 2,
+	})
+	expect("inner", decoderFunc(t, code, "genBufInner"), map[string]int{
+		"dec.DecodeBytesBuf(13)":                1,
+		`sszutils.ErrInvalidBoolValueFn(), "C"`: 1,
+	})
+}
