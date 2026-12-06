@@ -14,6 +14,12 @@ import (
 	"github.com/pk910/dynamic-ssz/ssztypes"
 )
 
+// maxStoredByteVector is the largest byte array that generated marshal and
+// unmarshal code copies as one value; up to this size the copy is inline moves
+// on amd64 and arm64 with every supported Go version, while a larger one can be
+// a runtime call on older versions.
+const maxStoredByteVector = 64
+
 // marshalContext contains the state and utilities for generating marshal methods.
 //
 // This context structure maintains the necessary state during the marshal code generation
@@ -735,7 +741,12 @@ func (ctx *marshalContext) marshalVector(desc *ssztypes.TypeDescriptor, varName 
 					ctx.appendCode(indent, "}\n")
 				}
 			}
-			ctx.appendCode(indent, "dst = append(dst, %s[:%s]...)\n", getValueVar(false, ""), lenVar)
+			if src := getValueVar(false, ""); storesByteArray(desc, src) {
+				ctx.appendCode(indent, "dst = sszutils.ExtendBytes(dst, %d)\n", desc.Len)
+				ctx.appendCode(indent, "*(*[%d]byte)(dst[len(dst)-%d:]) = %s\n", desc.Len, desc.Len, src)
+			} else {
+				ctx.appendCode(indent, "dst = append(dst, %s[:%s]...)\n", src, lenVar)
+			}
 		case isBulkUint64Elem(desc.ElemDesc):
 			ctx.appendCode(indent, "dst = sszutils.MarshalUint64Slice(dst, %s[:%s])\n", getValueVar(false, ""), lenVar)
 		case isBulkBytesElem(desc.ElemDesc):
@@ -1088,4 +1099,12 @@ func (ctx *marshalContext) marshalUnion(desc *ssztypes.TypeDescriptor, varName s
 	ctx.appendCode(indent, "}\n")
 
 	return nil
+}
+
+// storesByteArray reports whether v, a short byte vector laid out as its
+// encoding, is copied to or from the buffer as one array value: a dereferenced
+// array such as (*t) may overlap the buffer, so the compiler copies it with
+// memmove either way.
+func storesByteArray(desc *ssztypes.TypeDescriptor, v string) bool {
+	return desc.Len <= maxStoredByteVector && isBulkBytesElem(desc) && !strings.HasPrefix(v, "(*")
 }
