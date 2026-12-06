@@ -96,3 +96,20 @@ func TestValidateUnionCarrier(t *testing.T) {
 		})
 	}
 }
+
+// A static view type whose view sizer serves no size function for the view
+// has no size to state, and the type is refused for it.
+func TestDelegatedStaticSizeViewSizerServesNothing(t *testing.T) {
+	tc := NewTypeCache(nil)
+	// A build holds buildMu when it sizes a type; the sizer runs with it
+	// released and gives it back.
+	tc.buildMu.Lock()
+	defer tc.buildMu.Unlock()
+
+	var view any = struct{}{}
+	desc := &TypeDescriptor{GoTypeFlags: GoTypeFlagIsView, CodegenInfo: &view}
+	_, sized, err := newBuilder(tc).delegatedStaticSize(desc, reflect.TypeOf(delegatedViewNilRuntime{}))
+	if sized || !errors.Is(err, sszutils.ErrMissingInterface) {
+		t.Fatalf("sized=%v err=%v, want ErrMissingInterface", sized, err)
+	}
+}
