@@ -2330,8 +2330,8 @@ type ForeignDualHashHolderPlain struct {
 
 var ForeignDualHashHolder_Payload = ForeignDualHashHolder{F: ForeignDualHash{A: 0x0102030405060708}, Y: 9}
 
-// RecursiveDualHash is a recursive container with a child that takes the
-// specs under another hash alone, so its static hash method goes through the
+// RecursiveDualHash is a recursive container with a child that is hashed
+// through its spec-aware method, so its static hash method goes through the
 // spec-aware one.
 type RecursiveDualHash struct {
 	F        ForeignDualHash
