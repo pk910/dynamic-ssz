@@ -478,6 +478,19 @@ type SpecPairVecList struct {
 	Items []*SpecPairVec `ssz-max:"4"`
 }
 
+// SpecPairHolder and SpecPairHolderParent are generated in-process by the
+// codegen tests only. The holder has no spec expression of its own: its one
+// spec-dependent part is a SpecPairElem, which an earlier batch generated.
+type SpecPairHolder struct {
+	A    uint64
+	Elem *SpecPairElem
+}
+
+type SpecPairHolderParent struct {
+	X      uint64
+	Holder *SpecPairHolder
+}
+
 // SpecOnlyElem is a dynamic element whose vector has no static fallback: its
 // declared floor part (VLEN):0 is nothing until VLEN is defined, so a list of
 // them generated later (SpecOnlyList) decodes an empty list without VLEN and

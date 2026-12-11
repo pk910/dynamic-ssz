@@ -3837,6 +3837,114 @@ func TestShallowFloorFrontEndParity(t *testing.T) {
 	}
 }
 
+// Types of this package shaped like SpecPairHolder and SpecPairHolderParent,
+// for the reflect front end.
+type (
+	reflectSpecPairHolder struct {
+		A    uint64
+		Elem *tests.SpecPairElem
+	}
+	reflectSpecPairHolderParent struct {
+		X      uint64
+		Holder *reflectSpecPairHolder
+	}
+)
+
+// A variable-size type described without its subtree may take sizes and
+// limits from the spec, so both front ends describe it as carrying a spec
+// expression. A type that holds it only through a child of the same run is
+// then not served by that child's static methods, which run under the global
+// specs: every spec-aware method of the parent passes its spec set on.
+func TestDelegatedDynamicChildKeepsSpecSet(t *testing.T) {
+	scope := loadTestsPackage(t).Types.Scope()
+	lookup := func(name string) types.Type {
+		obj := scope.Lookup(name)
+		if obj == nil {
+			t.Fatalf("%s not found", name)
+		}
+		return obj.Type()
+	}
+	elem := types.NewPointer(lookup("SpecPairElem"))
+	if !NewParser().fullyDelegatesSSZ(elem) {
+		t.Skip("generated code not present; SpecPairElem delegates nothing")
+	}
+	resolver := func(t types.Type) string {
+		if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		if named, ok := types.Unalias(t).(*types.Named); ok && named.Obj().Name() == "SpecPairElem" {
+			tag, _ := sszutils.LookupAnnotation(reflect.TypeFor[tests.SpecPairElem]())
+			return tag
+		}
+		return ""
+	}
+
+	p := NewParser()
+	p.AnnotationResolver = resolver
+	parsed, err := p.GetTypeDescriptor(elem, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("parser: %v", err)
+	}
+	generating := ssztypes.NewTypeCache(nil)
+	generating.DisableSpecResolution()
+	cached, err := generating.GetTypeDescriptor(reflect.TypeFor[*tests.SpecPairElem](), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("type cache: %v", err)
+	}
+	if parsed.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr == 0 || cached.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr == 0 {
+		t.Fatalf("spec expression flag: parser %v, type cache %v, want it on both",
+			parsed.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr != 0, cached.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr != 0)
+	}
+
+	check := func(t *testing.T, code, parent string) {
+		t.Helper()
+		for _, method := range []string{
+			"MarshalSSZDyn(ds sszutils.DynamicSpecs, ",
+			"UnmarshalSSZDyn(ds sszutils.DynamicSpecs, ",
+			"SizeSSZDyn(ds sszutils.DynamicSpecs)",
+			"HashTreeRootWithDyn(ds sszutils.DynamicSpecs, ",
+		} {
+			if want := "func (t *" + parent + ") " + method; !strings.Contains(code, want) {
+				t.Errorf("generated code lacks %q: the method drops its spec set", want)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts []CodeGeneratorOption
+	}{
+		{"default", nil},
+		{"legacy", []CodeGeneratorOption{WithCreateLegacyFn()}},
+	} {
+		t.Run("go/types/"+tc.name, func(t *testing.T) {
+			cg := NewCodeGenerator(nil)
+			cg.SetAnnotationResolver(resolver)
+			cg.BuildFile("gen_holder.go", append(tc.opts,
+				WithGoTypesType(lookup("SpecPairHolder")),
+				WithGoTypesType(lookup("SpecPairHolderParent")),
+			)...)
+			files, err := cg.GenerateToMap()
+			if err != nil {
+				t.Fatalf("GenerateToMap failed: %v", err)
+			}
+			check(t, files["gen_holder.go"], "SpecPairHolderParent")
+		})
+		t.Run("reflect/"+tc.name, func(t *testing.T) {
+			cg := NewCodeGenerator(nil)
+			cg.BuildFile("gen_holder.go", append(tc.opts,
+				WithReflectType(reflect.TypeFor[reflectSpecPairHolder]()),
+				WithReflectType(reflect.TypeFor[reflectSpecPairHolderParent]()),
+			)...)
+			files, err := cg.GenerateToMap()
+			if err != nil {
+				t.Fatalf("GenerateToMap failed: %v", err)
+			}
+			check(t, files["gen_holder.go"], "reflectSpecPairHolderParent")
+		})
+	}
+}
+
 // The spec expressions of a type are resolved by one buildDynSSZSpecSet
 // method, each once, and every method that uses one fetches the resolved set
 // on entry instead of resolving on its own. A type without dynamic
