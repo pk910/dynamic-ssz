@@ -59,6 +59,10 @@ type Wrapper struct {
 	// limit holds, or a hash function that refused. The
 	// walkers have to answer alike, and hasher.Hasher refuses the same thing.
 	walkErr error
+
+	// leaves is the scratch slice of regionLeaves; the tree builders keep
+	// only its node pointers, never the slice.
+	leaves []*node
 }
 
 // nodeRef is a subtree root and the 32 bytes of buf it occupies.
@@ -428,7 +432,10 @@ func (w *Wrapper) regionLeaves(indx int) []*node {
 		return nil
 	}
 
-	leaves := make([]*node, 0, (len(w.buf)-indx)/32)
+	leaves := w.leaves[:0]
+	if n := (len(w.buf) - indx) / 32; cap(leaves) < n {
+		leaves = make([]*node, 0, n)
+	}
 	// The registry is ordered by offset and the region is walked in order, so
 	// one cursor covers it: no search per chunk.
 	i := sort.Search(len(w.nodes), func(i int) bool { return w.nodes[i].off+32 > indx })
@@ -466,6 +473,7 @@ func (w *Wrapper) regionLeaves(indx int) []*node {
 			}
 		}
 	}
+	w.leaves = leaves
 	return leaves
 }
 
