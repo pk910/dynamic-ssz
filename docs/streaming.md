@@ -141,8 +141,10 @@ Use a non-negative size only when it comes from a source you control: the
 `stat()` result of a local file, a database column, or a length your own
 protocol has already validated against a cap. For anything read off the wire,
 pass a negative size and bound the decode with `WithMaxStreamSize` or
-`WithStreamSizeLimit`; unknown-size mode sizes its allocations from the bytes
-that have actually arrived.
+`WithStreamSizeLimit`; unknown-size mode sizes list allocations from the bytes
+that have actually arrived. A fixed-size part, such as a vector, is allocated at
+its full schema size when the decode reaches it, before its bytes arrive, and
+`WithMaxStreamSize` does not cap that allocation.
 
 ## Streaming Interfaces
 

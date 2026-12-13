@@ -396,9 +396,12 @@ For a value that encodes, the size is exact — the length `MarshalSSZ` produces
 and both engines agree on it. For a value that does not encode, the number means
 nothing and depends on which engine ran: a type with generated code sizes itself
 through `DynamicSizer`, which returns a bare `int` and so cannot report the
-problem, while the reflection engine returns an error. Use this to size a
-buffer, not to decide whether a value is encodable — `MarshalSSZ` rejects such a
-value either way.
+problem, while the reflection engine returns an error for some of them only:
+a union that does not match its selector or a list past its limit, but not a
+bitvector with padding bits set, a bitlist with no termination bit or a bitlist
+past its limit. Use this
+to size a buffer, not to decide whether a value is encodable — `MarshalSSZ`
+rejects such a value either way.
 
 ### ValidateType
 

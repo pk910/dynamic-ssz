@@ -218,7 +218,7 @@ Two things are enforced, because the entry points have already paid for them:
 | Check | Where |
 |---|---|
 | a delegated size is neither negative nor past the SSZ size limit | every `ds.*` entry point that sizes |
-| the encoded length equals the size the sizing pass computed | `ds.MarshalSSZ`, `ds.MarshalSSZTo`, `ds.MarshalSSZWriter` |
+| the encoded length equals the size the sizing pass computed | `ds.MarshalSSZ`, `ds.MarshalSSZTo`, `ds.MarshalSSZWriter`, unless the value passed in is served by its own dynamic, streaming or view methods |
 
 The rest is the delegate's contract:
 

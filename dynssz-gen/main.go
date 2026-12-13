@@ -47,8 +47,9 @@ type Config struct {
 	WithExtendedTypes         bool
 	RecursionDepth            int
 	// Remove moves the configured output files aside before the package is
-	// loaded, so stale generated code cannot block the analysis; they are
-	// deleted once generation succeeds and restored if it fails.
+	// loaded, so generated code from an earlier run neither blocks the analysis
+	// nor shapes the new output; they are deleted once generation succeeds and
+	// restored if it fails.
 	Remove bool
 
 	// Method exclusions, settable through the config file only (no CLI
@@ -196,7 +197,8 @@ func main() {
 		_, _ = fmt.Fprintf(w, "        YAML config file; CLI flags override its top-level values.\n")
 		_, _ = fmt.Fprintf(w, "  -remove\n")
 		_, _ = fmt.Fprintf(w, "        Move the configured output files aside before loading the package,\n")
-		_, _ = fmt.Fprintf(w, "        so generated code from an earlier run cannot block the analysis;\n")
+		_, _ = fmt.Fprintf(w, "        so generated code from an earlier run neither blocks the analysis\n")
+		_, _ = fmt.Fprintf(w, "        nor shapes the new output;\n")
 		_, _ = fmt.Fprintf(w, "        they are deleted once generation succeeds and restored if it fails.\n")
 		_, _ = fmt.Fprintf(w, "        A stash left behind by an interrupted run (<output>.dynssz-gen.orig) is never overwritten.\n")
 		_, _ = fmt.Fprintf(w, "  -package-name string\n")

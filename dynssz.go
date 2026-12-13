@@ -710,7 +710,10 @@ func (d *DynSsz) marshalSSZWriter(source any, encoder *sszutils.StreamEncoder, c
 // itself through DynamicSizer, which returns a bare int and so cannot report the
 // problem: it answers with whatever the shape adds up to, a plausible number
 // that no encoding of the value will ever match, or with 0 where the shape
-// itself is refused. The reflection engine returns an error instead.
+// itself is refused. The reflection engine returns an error for these two, but
+// not for every value MarshalSSZ refuses: a bitvector with padding bits set, a
+// bitlist with no termination bit or a bitlist past its limit is sized without
+// one.
 //
 // So use this to size a buffer, not to decide whether a value is encodable.
 // MarshalSSZ rejects such a value in either engine.
