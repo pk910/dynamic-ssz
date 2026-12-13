@@ -797,6 +797,14 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 				}
 			} else {
 				desc.SszTypeFlags |= SszTypeFlagIsDynamic
+				if tc.noSpecResolution {
+					// The type is not traversed, so what a size or limit
+					// below it takes from the spec is not seen. For code
+					// generation it is treated as carrying a spec expression,
+					// and the types that hold it are not served by a static
+					// method that baked the values in.
+					desc.SszTypeFlags |= SszTypeFlagHasMaxExpr
+				}
 			}
 			b.detectCompatFlags(desc, runtimeType, schemaType)
 			// Without traversal the descriptor cannot know whether the type uses

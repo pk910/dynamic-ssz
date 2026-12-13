@@ -7367,8 +7367,9 @@ func TestCodegenRootOnlyChildWithExpression(t *testing.T) {
 }
 
 // A child with an argument-less HashTreeRoot() and a spec-aware hash method
-// is hashed through the first under SHA256 and through the second, which
-// takes the walker, under another hash.
+// is hashed by generated code through the second, which takes the walker and
+// leaves the tree of the child on it. The reflection engine hashes it through
+// the first under SHA256 and through the second under another hash.
 func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 	second := dynssz.WithHashAlgorithm(SecondHash)
 	ds := dynssz.NewDynSsz(nil)
@@ -7378,23 +7379,17 @@ func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 	var pair [64]byte
 	binary.LittleEndian.PutUint64(pair[:], generated.F.A)
 	pair[32] = generated.Y
-	wantSHA256 := sha256.Sum256(pair[:])
+	wantStatic := sha256.Sum256(pair[:])
 	binary.LittleEndian.PutUint64(pair[:], ^generated.F.A)
+	wantDynamic := sha256.Sum256(pair[:])
 	var wantSecond [32]byte
 	if err := SecondHash.HashPair(&wantSecond, &pair); err != nil {
 		t.Fatalf("HashPair: %v", err)
 	}
 
-	// The specs are needed under another hash alone: the type keeps the
-	// static methods it has without them.
-	var value any = &generated
-	if _, hasCode := value.(sszutils.DynamicHashRoot); hasCode {
-		if _, ok := value.(interface {
-			HashTreeRoot() ([32]byte, error)
-			HashTreeRootWith(sszutils.HashWalker) error
-		}); !ok {
-			t.Error("the generated type has no static hash methods")
-		}
+	wantSHA256 := map[string][32]byte{"generated": wantStatic, "reflection": wantStatic}
+	if _, hasCode := any(&generated).(sszutils.DynamicHashRoot); hasCode {
+		wantSHA256["generated"] = wantDynamic
 	}
 	if root, err := dynssz.NewDynSsz(nil, dynssz.WithNoFastSsz()).HashTreeRoot(&generated, second); err != nil || root != wantSecond {
 		t.Errorf("generated under another hash without fastssz: root %x, %v; want %x", root, err, wantSecond)
@@ -7406,8 +7401,8 @@ func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 		"generated":  {&generated, &refusedGenerated},
 		"reflection": {&reflected, &refusedReflected},
 	} {
-		if root, err := ds.HashTreeRoot(values[0]); err != nil || root != wantSHA256 {
-			t.Errorf("%s under SHA256: root %x, %v; want %x", name, root, err, wantSHA256)
+		if root, err := ds.HashTreeRoot(values[0]); err != nil || root != wantSHA256[name] {
+			t.Errorf("%s under SHA256: root %x, %v; want %x", name, root, err, wantSHA256[name])
 		}
 		if root, err := ds.HashTreeRoot(values[0], second); err != nil || root != wantSecond {
 			t.Errorf("%s under another hash: root %x, %v; want %x", name, root, err, wantSecond)

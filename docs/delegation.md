@@ -80,6 +80,15 @@ These combinations work with any spec values:
 into the decoder buffer, or written to the encoder's scratch buffer, and the
 child's buffer method runs on it.
 
+Generated hash code takes the static surface of a child through
+`HashTreeRootWith(hh)`, which hashes into the walker. An argument-less
+`HashTreeRoot()` returns the root without the tree below it, so a child that
+offers it next to `HashTreeRootWithDyn(ds, hh)` is hashed through the latter,
+and a tree built by generated code keeps the nodes of the child. A static
+build calls no dynamic method and takes the argument-less one. The
+reflection engine calls the argument-less method of such a child under
+SHA-256, and its tree ends at the root of the child.
+
 A view of a child that serves views is reached through the child's view
 surface without walking the view schema, on both engines. Whether such a view
 is fixed-size is the view type's own `ssz-static` declaration, not the data
