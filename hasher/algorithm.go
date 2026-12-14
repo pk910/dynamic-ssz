@@ -20,6 +20,9 @@ import (
 // depth from 0 to 64.
 const zeroHashDepths = 65
 
+// sha256ChunkSize is the chunk size of the consensus specification.
+const sha256ChunkSize = 32
+
 // zeroTable holds the zero subtree roots of one hash.
 type zeroTable struct {
 	hashes [zeroHashDepths][32]byte
@@ -301,12 +304,15 @@ func WithNamedHasher(name string, fn func(hh sszutils.HashWalker) error) error {
 	return alg.WithHasher(fn)
 }
 
-// AlgorithmFor returns the Algorithm that compresses with fn. fn hashes its
-// input as consecutive 64-byte pairs into dst; it must be deterministic, safe
-// for concurrent use and support the overlapping buffers HashFn describes. A
-// function around one hash.Hash instance, as
-// NativeHashWrapper makes it, is not safe for concurrent use:
-// NativeHashWrapperFactory makes one that is.
+// AlgorithmFor returns the Algorithm that compresses with fn into chunks of
+// chunkSize bytes. fn hashes its input as consecutive pairs of chunks into
+// dst, one chunk per pair; it must be deterministic, safe for concurrent use
+// and support the overlapping buffers HashFn describes. A function around
+// one hash.Hash instance, as NativeHashWrapper makes it, is not safe for
+// concurrent use: NativeHashWrapperFactory makes one that is.
+//
+// The chunk size is the size of every node, leaf and root of a tree hashed
+// with the Algorithm. Only chunks of 32 bytes are supported.
 //
 // The same function value gives the same Algorithm, and the function of a
 // built-in Algorithm gives that Algorithm. Two closures are two function
@@ -316,9 +322,12 @@ func WithNamedHasher(name string, fn func(hh sszutils.HashWalker) error) error {
 // so a caller makes it once and keeps it. Making it costs one call of fn,
 // and 64 for a hash no Algorithm computes yet, whose zero subtree roots are
 // computed then. An error fn reports in these calls is returned.
-func AlgorithmFor(fn HashFn) (*Algorithm, error) {
+func AlgorithmFor(fn HashFn, chunkSize int) (*Algorithm, error) {
 	if fn == nil {
 		return nil, errors.New("hash function must not be nil")
+	}
+	if chunkSize != sha256ChunkSize {
+		return nil, fmt.Errorf("chunk size %d is not supported", chunkSize)
 	}
 	value := funcValue(fn)
 
@@ -427,6 +436,12 @@ func (a *Algorithm) Compatible(other *Algorithm) bool {
 	return a.family == other.family || (a.family.failure == nil && a.family.fingerprint == other.family.fingerprint)
 }
 
+// ChunkSize returns the size in bytes of the chunks the Algorithm hashes: of
+// every node, leaf and root of a tree hashed with it.
+func (a *Algorithm) ChunkSize() int {
+	return sha256ChunkSize
+}
+
 // Native returns the pure Go counterpart of a built-in Algorithm, and the
 // Algorithm itself where it has none.
 func (a *Algorithm) Native() *Algorithm {
@@ -459,15 +474,21 @@ func (a *Algorithm) zero() *zeroTable {
 	return a.family.zero()
 }
 
-// HashPair compresses one pair of chunks into dst. SHA256 and SHA256Native
-// compute it with the Go standard library, which keeps the caller's pair on
-// its stack, as long as no other function is installed in their pool; every
-// other Algorithm goes through its function, which gets a copy.
-func (a *Algorithm) HashPair(dst *[32]byte, pair *[64]byte) error {
+// HashPair compresses one pair of chunks into dst: pair holds two chunks, and
+// the first chunk of dst receives their hash. SHA256 and SHA256Native compute
+// it with the Go standard library, which reads the caller's pair in place, as
+// long as no other function is installed in their pool; every other Algorithm
+// goes through its function, which gets a copy.
+func (a *Algorithm) HashPair(dst, pair []byte) error {
+	if len(dst) < sha256ChunkSize || len(pair) != 2*sha256ChunkSize {
+		return fmt.Errorf("a pair of %d bytes does not hash into %d bytes", len(pair), len(dst))
+	}
+
 	fn := a.fn
 	if fn == nil {
 		if funcValue(a.pool.HashFn) == a.stock {
-			*dst = sha256.Sum256(pair[:])
+			sum := sha256.Sum256(pair)
+			copy(dst, sum[:])
 
 			return nil
 		}
@@ -477,9 +498,9 @@ func (a *Algorithm) HashPair(dst *[32]byte, pair *[64]byte) error {
 		fn = a.identified().fn
 	}
 	p, _ := pairPool.Get().(*[64]byte)
-	*p = *pair
+	copy(p[:], pair)
 	err := fn(p[:32], p[:])
-	*dst = [32]byte(p[:32])
+	copy(dst, p[:32])
 	pairPool.Put(p)
 
 	return err
@@ -505,10 +526,19 @@ func (a *Algorithm) ZeroHash(depth int) []byte {
 	return bytes.Clone(a.zero().hashes[depth][:])
 }
 
-// ZeroHashes returns the zero subtree roots of all 65 depths. They are all
-// zero for an Algorithm whose hash could not be identified.
-func (a *Algorithm) ZeroHashes() [65][32]byte {
-	return a.identified().zero().hashes
+// ZeroHashes returns copies of the zero subtree roots of all 65 depths, one
+// chunk per depth; the caller owns them. They are all zero for an Algorithm
+// whose hash could not be identified.
+func (a *Algorithm) ZeroHashes() [][]byte {
+	table := a.identified().zero()
+	buf := make([]byte, zeroHashDepths*sha256ChunkSize)
+	hashes := make([][]byte, zeroHashDepths)
+	for depth := range hashes {
+		hashes[depth] = buf[depth*sha256ChunkSize : (depth+1)*sha256ChunkSize : (depth+1)*sha256ChunkSize]
+		copy(hashes[depth], table.hashes[depth][:])
+	}
+
+	return hashes
 }
 
 // ZeroHashLevel returns the depth of the zero subtree with the given root.

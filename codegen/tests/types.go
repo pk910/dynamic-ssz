@@ -6718,7 +6718,7 @@ var SecondHash = func() *hasher.Algorithm {
 			copy(dst[i/2:], sum[:])
 		}
 		return nil
-	})
+	}, 32)
 	if err == nil {
 		err = hasher.RegisterAlgorithm("sha512-256", alg)
 	}

@@ -327,7 +327,7 @@ var secondHash = func() *hasher.Algorithm {
 			copy(dst[i/2:], sum[:])
 		}
 		return nil
-	})
+	}, 32)
 	if err != nil {
 		panic(err)
 	}
