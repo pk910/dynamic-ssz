@@ -871,7 +871,7 @@ func (ctx *ReflectionCtx) buildRootFromList(sourceType *ssztypes.TypeDescriptor,
 		// element limit itself.
 		var limit uint64
 		if itemSize > 0 {
-			limit = sszutils.PackedChunkLimit(sszutils.ChunkSizeOf(hh), sourceType.Limit, uint64(sliceLen), uint64(itemSize))
+			limit = sszutils.PackedChunkLimit(hh.ChunkSize(), sourceType.Limit, uint64(sliceLen), uint64(itemSize))
 		} else {
 			limit = sourceType.Limit
 		}
@@ -995,7 +995,7 @@ func (ctx *ReflectionCtx) buildRootFromBitlist(sourceType *ssztypes.TypeDescript
 	if isProgressive {
 		hh.MerkleizeProgressiveWithMixin(indx, size)
 	} else {
-		hh.MerkleizeWithMixin(indx, size, sszutils.BitlistChunkLimit(sszutils.ChunkSizeOf(hh), maxSize))
+		hh.MerkleizeWithMixin(indx, size, sszutils.BitlistChunkLimit(hh.ChunkSize(), maxSize))
 	}
 
 	return nil
@@ -1113,7 +1113,7 @@ func packedElemSize(elemDesc *ssztypes.TypeDescriptor) int64 {
 // when it fills exactly one chunk of the walker.
 func (ctx *ReflectionCtx) hashBulkElements(elem *ssztypes.TypeDescriptor, value reflect.Value, n int, hh sszutils.HashWalker) int {
 	isUint64 := elem.SszType == ssztypes.SszUint64Type
-	if n == 0 || (!isUint64 && elem.Size != int64(sszutils.ChunkSizeOf(hh))) {
+	if n == 0 || (!isUint64 && elem.Size != int64(hh.ChunkSize())) {
 		return 0
 	}
 	ptr := ctx.bulkElements(elem, value)

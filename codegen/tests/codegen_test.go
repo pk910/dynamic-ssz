@@ -7319,8 +7319,8 @@ func TestCodegenHashAnnotation(t *testing.T) {
 
 // A type that declares a hash of another chunk size than 32 bytes is hashed
 // with it by both engines: its root is one chunk of that hash, its packed
-// values fill chunks of that size, and its generated argument-less methods
-// hand the root out as bytes where the 32-byte ones have none to return.
+// values fill chunks of that size, and its generated argument-less methods,
+// which return 32 bytes, have no root to return.
 func TestCodegenHashAnnotationChunkSize(t *testing.T) {
 	engines := map[string]*dynssz.DynSsz{
 		"generated":  dynssz.NewDynSsz(nil),
@@ -7360,18 +7360,10 @@ func TestCodegenHashAnnotationChunkSize(t *testing.T) {
 	type rootMethods interface {
 		HashTreeRoot() ([32]byte, error)
 		HashTreeRootDyn(ds sszutils.DynamicSpecs) ([32]byte, error)
-		HashTreeRootTo(buf []byte) ([]byte, error)
-		HashTreeRootDynTo(ds sszutils.DynamicSpecs, buf []byte) ([]byte, error)
 	}
 	generated, ok := any(&annotated).(rootMethods)
 	if !ok {
 		t.Skip("no generated code present")
-	}
-	if root, rootErr := generated.HashTreeRootTo([]byte{0xbb}); rootErr != nil || !bytes.Equal(root, append([]byte{0xbb}, want...)) {
-		t.Errorf("generated HashTreeRootTo(): root %x, %v; want %x", root, rootErr, want)
-	}
-	if root, rootErr := generated.HashTreeRootDynTo(engines["generated"], nil); rootErr != nil || !bytes.Equal(root, want) {
-		t.Errorf("generated HashTreeRootDynTo(): root %x, %v; want %x", root, rootErr, want)
 	}
 	if root, rootErr := generated.HashTreeRoot(); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) || root != [32]byte{} {
 		t.Errorf("generated HashTreeRoot(): root %x, %v; want ErrChunkSizeMismatch", root, rootErr)
@@ -7380,8 +7372,8 @@ func TestCodegenHashAnnotationChunkSize(t *testing.T) {
 		t.Errorf("generated HashTreeRootDyn(): root %x, %v; want ErrChunkSizeMismatch", root, rootErr)
 	}
 
-	// A type that declares a hash of 32-byte chunks has the same methods, and
-	// one that declares none or SHA256 has only the 32-byte ones.
+	// The generated methods of a type that declares a hash of 32-byte chunks
+	// return its root.
 	second := HashAnnotated_Payload
 	secondRoot, err := engines["reflection"].HashTreeRoot(&second)
 	if err != nil {
@@ -7389,15 +7381,17 @@ func TestCodegenHashAnnotationChunkSize(t *testing.T) {
 	}
 	secondMethods, ok := any(&second).(rootMethods)
 	if !ok {
-		t.Fatal("a type that declares a hash of 32-byte chunks has no HashTreeRootTo method")
+		t.Fatal("a type that declares a hash of 32-byte chunks has no generated root methods")
 	}
-	if root, rootErr := secondMethods.HashTreeRootTo(nil); rootErr != nil || !bytes.Equal(root, secondRoot[:]) {
-		t.Errorf("generated HashTreeRootTo() of a 32-byte hash: root %x, %v; want %x", root, rootErr, secondRoot)
+	if root, rootErr := secondMethods.HashTreeRoot(); rootErr != nil || root != secondRoot {
+		t.Errorf("generated HashTreeRoot() of a 32-byte hash: root %x, %v; want %x", root, rootErr, secondRoot)
 	}
-	if _, has := any(&plain).(interface {
-		HashTreeRootTo(buf []byte) ([]byte, error)
-	}); has {
-		t.Error("a type that declares no hash has a HashTreeRootTo method")
+	for name, value := range map[string]any{"wide": &annotated, "32-byte": &second, "undeclared": &plain} {
+		if _, has := value.(interface {
+			HashTreeRootTo(buf []byte) ([]byte, error)
+		}); has {
+			t.Errorf("%s: the type has a generated HashTreeRootTo method", name)
+		}
 	}
 }
 

@@ -357,7 +357,7 @@ func ParseProgressiveBitlistWithHasher(hw sszutils.HashWalker, buf []byte) ([]by
 	} else {
 		var size uint64
 		var bitlist []byte
-		chunk := sszutils.ChunkSizeOf(hw)
+		chunk := hw.ChunkSize()
 		hw.WithTemp(func(tmp []byte) []byte {
 			tmp, size = parseProgressiveBitlist(tmp[:0], buf, chunk)
 			bitlist = tmp

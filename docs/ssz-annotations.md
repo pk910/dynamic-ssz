@@ -424,11 +424,10 @@ under fails the hash with `ErrInvalidTag`. The declaration applies where the
 type is the root of what is hashed: `ds.HashTreeRoot(state)`,
 `ds.HashTreeRootTo(state, buf)` and `ds.GetTree(state)` use it unless the call
 names an algorithm, and the generated `HashTreeRoot()` and
-`HashTreeRootDyn(ds)` of the type hash with it. A type that declares another
-hash than `sha256` also gets generated `HashTreeRootTo(buf)` and
-`HashTreeRootDynTo(ds, buf)` methods, which return the root of a hash of any
-chunk size; the 32-byte methods fail with `ErrChunkSizeMismatch` when the
-chunks of the declared hash are not 32 bytes. A tree has one hash, so the declaration of a nested type does not apply,
+`HashTreeRootDyn(ds)` of the type hash with it. Those two return 32 bytes:
+they fail with `ErrChunkSizeMismatch` when the chunks of the declared hash
+are not 32 bytes, and `ds.HashTreeRootTo(state, buf)` returns the root of a
+hash of any chunk size. A tree has one hash, so the declaration of a nested type does not apply,
 and neither does `ssz-hash` as a struct field tag. See
 [Hash algorithms](api-reference.md#hash-algorithms) for the order in which an
 algorithm is chosen.

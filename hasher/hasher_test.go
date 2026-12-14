@@ -3653,7 +3653,7 @@ func TestHasherRootSizes(t *testing.T) {
 	for _, chunk := range []int{32, 40, 64} {
 		alg := chunkAlgorithm(t, chunk)
 		h := NewHasherWithAlgorithm(alg)
-		if h.ChunkSize() != chunk || sszutils.ChunkSizeOf(h) != chunk || alg.ChunkSize() != chunk {
+		if h.ChunkSize() != chunk || alg.ChunkSize() != chunk {
 			t.Errorf("chunk %d: hasher reports %d, algorithm %d", chunk, h.ChunkSize(), alg.ChunkSize())
 		}
 		h.PutUint64(5)
@@ -3662,7 +3662,7 @@ func TestHasherRootSizes(t *testing.T) {
 		if tail := h.Hash(); !bytes.Equal(tail, want) {
 			t.Errorf("chunk %d: Hash = %x, want %x", chunk, tail, want)
 		}
-		if root, err := sszutils.HashRootTo(h, []byte{0xaa}); err != nil || !bytes.Equal(root, append([]byte{0xaa}, want...)) {
+		if root, err := h.HashRootTo([]byte{0xaa}); err != nil || !bytes.Equal(root, append([]byte{0xaa}, want...)) {
 			t.Errorf("chunk %d: HashRootTo = %x, %v", chunk, root, err)
 		}
 

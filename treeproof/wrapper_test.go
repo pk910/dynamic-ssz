@@ -2226,7 +2226,7 @@ func chunkAlgorithm(t *testing.T, chunk int) *hasher.Algorithm {
 // fill a chunk evenly or not, a list of containers, bitlists and a
 // progressive container.
 func chunkSizeWalk(hh sszutils.HashWalker) {
-	chunk := sszutils.ChunkSizeOf(hh)
+	chunk := hh.ChunkSize()
 	root := hh.StartTree(sszutils.TreeTypeNone)
 	hh.PutUint64(0x1122334455667788)
 	hh.PutBool(true)

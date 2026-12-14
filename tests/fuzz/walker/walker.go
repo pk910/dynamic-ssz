@@ -177,7 +177,7 @@ func Run(hh sszutils.HashWalker, prog []Op, check func(int)) (root []byte, err e
 		}
 	}
 
-	return sszutils.HashRootTo(hh, nil)
+	return hh.HashRootTo(nil)
 }
 
 // bitlistOf builds a bitlist of n bits with the sentinel bit set.

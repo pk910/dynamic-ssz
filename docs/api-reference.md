@@ -337,9 +337,8 @@ otherDs := dynssz.NewDynSsz(specs, dynssz.WithDefaultHashAlgorithm(alg))
 
 `HashTreeRoot` returns a 32-byte root. Under an algorithm of another chunk
 size it fails with `sszutils.ErrChunkSizeMismatch`: `HashTreeRootTo` returns
-the root of any size, one chunk, and `hasher.Hasher.HashRootTo` and
-`treeproof.Wrapper.HashRootTo` do the same for a walker
-(`sszutils.HashRootTo(hh, buf)` for any `HashWalker`).
+the root of any size, one chunk, and `HashRootTo(buf)` of a `HashWalker`
+does the same for a walker.
 
 A type can declare the hash of its own tree with the
 [`ssz-hash`](ssz-annotations.md#ssz-hash) annotation, which suits a type that
@@ -388,18 +387,16 @@ root, err := hh.HashRoot()
 
 The methods a type carries itself take no walker and no option: a generated
 `HashTreeRoot()` or `HashTreeRootDyn(ds)` hashes with SHA-256, or with the
-hash the type declares with `ssz-hash`, which it finds by its name. A type
-that declares another hash than SHA-256 also gets `HashTreeRootTo(buf)` and
-`HashTreeRootDynTo(ds, buf)`, which append the root whatever its size; its
-`HashTreeRoot()` fails with `ErrChunkSizeMismatch` when the declared hash has
-chunks of another size than 32 bytes. The root of a value under another
+hash the type declares with `ssz-hash`, which it finds by its name. Both
+return 32 bytes and fail with `ErrChunkSizeMismatch` when the declared hash
+has chunks of another size; `ds.HashTreeRootTo` returns such a root. The root of a value under another
 algorithm is computed by `ds.HashTreeRoot` or `ds.HashTreeRootTo` with the
 option, which runs the same generated code on a walker of that algorithm.
 
 Generated code carries no chunk size: it names the size of the values of a
 packed scope (`sszutils.PackedTreeType(size)`) and asks the walker for its
 chunk size where it computes a chunk limit (`sszutils.PackedChunkLimit`,
-`sszutils.BitlistChunkLimit` with `sszutils.ChunkSizeOf(hh)`). Code from a
+`sszutils.BitlistChunkLimit` with `hh.ChunkSize()`). Code from a
 generator that predates chunk sizes does neither, so its chunk limits are
 those of 32-byte chunks. A walker of another chunk size refuses it instead of
 answering with the root of another tree: hashing fails with

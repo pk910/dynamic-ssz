@@ -211,45 +211,6 @@ func (t TreeType) Shape() TreeType {
 	return t &^ (TreeTypePacked | treeTypeSizeMask)
 }
 
-// ChunkSizer is implemented by hash walkers that report the size of the
-// chunks they hash: of every node, leaf and root of their tree. A walker
-// without it hashes chunks of DefaultChunkSize bytes.
-type ChunkSizer interface {
-	ChunkSize() int
-}
-
-// RootAppender is implemented by hash walkers that hand their root out as
-// bytes, whatever its size: HashRoot of the HashWalker interface returns a
-// 32-byte root and reports ErrChunkSizeMismatch for a walker of another chunk
-// size.
-type RootAppender interface {
-	HashRootTo(buf []byte) ([]byte, error)
-}
-
-// HashRootTo appends the root of the given walker, one chunk, to buf and
-// returns the extended slice. A walker that is no RootAppender answers with
-// its 32-byte HashRoot. On an error buf is returned as it is.
-func HashRootTo(hw HashWalker, buf []byte) ([]byte, error) {
-	if appender, ok := hw.(RootAppender); ok {
-		return appender.HashRootTo(buf)
-	}
-	root, err := hw.HashRoot()
-	if err != nil {
-		return buf, err
-	}
-
-	return append(buf, root[:]...), nil
-}
-
-// ChunkSizeOf returns the size of the chunks the given walker hashes.
-func ChunkSizeOf(hw HashWalker) int {
-	if sizer, ok := hw.(ChunkSizer); ok {
-		return sizer.ChunkSize()
-	}
-
-	return DefaultChunkSize
-}
-
 // HashWalker is our own interface that mirrors fastssz.HashWalker
 // This allows us to avoid importing fastssz directly while still being
 // compatible with types that implement HashTreeRootWith
@@ -262,6 +223,10 @@ type HashWalker interface {
 
 	// HashErr reports the first failure the walker recorded, or nil.
 	HashErr() error
+
+	// ChunkSize returns the size in bytes of the chunks the walker hashes: of
+	// every node, leaf and root of its tree.
+	ChunkSize() int
 
 	// Methods for appending single values
 	AppendBool(b bool)
@@ -302,6 +267,10 @@ type HashWalker interface {
 	MerkleizeProgressiveWithMixin(indx int, num uint64)
 	MerkleizeProgressiveWithActiveFields(indx int, activeFields []byte)
 
-	// HashRoot methods
+	// HashRoot returns the root of a walker of 32-byte chunks; a walker of
+	// another chunk size reports ErrChunkSizeMismatch. HashRootTo appends
+	// the root, one chunk of any size, to buf and returns the extended
+	// slice; on an error buf is returned as it is.
 	HashRoot() ([32]byte, error)
+	HashRootTo(buf []byte) ([]byte, error)
 }
