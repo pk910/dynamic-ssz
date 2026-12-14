@@ -1025,7 +1025,8 @@ func (ctx *unmarshalContext) unmarshalVector(desc *ssztypes.TypeDescriptor, varN
 					ctx.appendCode(indent, "}\n")
 				}
 			}
-			if desc.GoTypeFlags&ssztypes.GoTypeFlagIsString != 0 {
+			switch {
+			case desc.GoTypeFlags&ssztypes.GoTypeFlagIsString != 0:
 				typename := ctx.typePrinter.InnerTypeString(desc)
 				// Assign through the plain (dereferenced) lvalue: valueVar may
 				// carry a string(...) cast which is not assignable.
@@ -1034,7 +1035,9 @@ func (ctx *unmarshalContext) unmarshalVector(desc *ssztypes.TypeDescriptor, varN
 					assignVar = fmt.Sprintf("*%s", varName)
 				}
 				ctx.appendCode(indent, "%s = %s(buf)\n", assignVar, typename)
-			} else {
+			case storesByteArray(desc, indexValueVar):
+				ctx.appendCode(indent, "%s = *(*[%d]byte)(buf)\n", indexValueVar, desc.Len)
+			default:
 				ctx.appendCode(indent, "copy(%s[:], buf)\n", indexValueVar)
 			}
 			return nil

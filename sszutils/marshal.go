@@ -6,6 +6,7 @@ package sszutils
 
 import (
 	"encoding/binary"
+	"slices"
 	"unsafe"
 )
 
@@ -40,6 +41,16 @@ func MarshalBool(dst []byte, b bool) []byte {
 		dst = append(dst, 0)
 	}
 	return dst
+}
+
+// ExtendBytes returns dst extended by n >= 0 bytes, which are not cleared, so the
+// caller must write all of them; it grows dst as append would.
+func ExtendBytes(dst []byte, n int) []byte {
+	l := len(dst)
+	if cap(dst)-l < n {
+		dst = slices.Grow(dst, n)
+	}
+	return dst[:l+n]
 }
 
 // MarshalUint64Slice appends the little-endian encoding of a uint64 slice to dst.
