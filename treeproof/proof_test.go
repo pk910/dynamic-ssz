@@ -1376,7 +1376,7 @@ var errBackendRefused = errors.New("backend refused")
 
 func customAlgorithm(t *testing.T, salt byte, fail *atomic.Bool) *hasher.Algorithm {
 	t.Helper()
-	alg, err := hasher.AlgorithmFor(saltedSHA256(salt, fail))
+	alg, err := hasher.AlgorithmFor(saltedSHA256(salt, fail), 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}

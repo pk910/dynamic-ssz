@@ -255,7 +255,7 @@ Any other hash is used through the algorithm of its function:
 
 ```go
 // fn hashes consecutive 64-byte pairs of input into dst
-alg, err := hasher.AlgorithmFor(fn)
+alg, err := hasher.AlgorithmFor(fn, 32)
 ```
 
 `AlgorithmFor` returns the same algorithm for the same function value, and the

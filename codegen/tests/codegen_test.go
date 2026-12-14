@@ -7383,7 +7383,7 @@ func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 	binary.LittleEndian.PutUint64(pair[:], ^generated.F.A)
 	wantDynamic := sha256.Sum256(pair[:])
 	var wantSecond [32]byte
-	if err := SecondHash.HashPair(&wantSecond, &pair); err != nil {
+	if err := SecondHash.HashPair(wantSecond[:], pair[:]); err != nil {
 		t.Fatalf("HashPair: %v", err)
 	}
 
@@ -7455,7 +7455,7 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 	binary.LittleEndian.PutUint64(chunks[:], holder.F.A)
 	chunks[32] = holder.Y
 	var want [32]byte
-	err := SecondHash.HashPair(&want, &chunks)
+	err := SecondHash.HashPair(want[:], chunks[:])
 	if err != nil {
 		t.Fatalf("HashPair: %v", err)
 	}

@@ -44,7 +44,7 @@ type isolationValue struct {
 // other hash's zero subtree roots and never calls its function. Every entry
 // point that takes an Algorithm is run here.
 func TestAlgorithmsAreIsolated(t *testing.T) { //nolint:paralleltest // the built-in algorithms are process-wide
-	other, err := hasher.AlgorithmFor(sha512256Fn)
+	other, err := hasher.AlgorithmFor(sha512256Fn, 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
@@ -279,7 +279,7 @@ func poolRoot(t *testing.T, pool *hasher.HasherPool) [32]byte {
 // A pool made by the caller hashes with the function its field holds now,
 // also where the new function runs the code of the one before.
 func TestPoolFollowsItsHashFn(t *testing.T) {
-	other, err := hasher.AlgorithmFor(sha512256Fn)
+	other, err := hasher.AlgorithmFor(sha512256Fn, 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
