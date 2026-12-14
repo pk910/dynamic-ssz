@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -270,6 +271,213 @@ func TestGenerateBulkElemsOwnMethods(t *testing.T) {
 		if n := len(regexp.MustCompile(call).FindAllString(code, -1)); n != 8 {
 			t.Errorf("%s emitted %d times, want 8", call, n)
 		}
+	}
+}
+
+type staticLeaf struct {
+	A uint64
+	B uint64
+}
+
+type staticMid struct {
+	L staticLeaf
+	C uint64
+}
+
+type staticVar struct {
+	D []uint64 `ssz-max:"4"`
+}
+
+type staticTop struct {
+	M staticMid
+	L staticLeaf
+	V staticVar
+}
+
+type staticTopView struct {
+	M staticMid
+	V staticVar
+}
+
+type specLeaf struct {
+	V []uint64 `ssz-max:"4" dynssz-max:"SPEC_LEAF_MAX"`
+}
+
+type specTop struct {
+	S specLeaf
+	L staticLeaf
+}
+
+type cycleNode struct {
+	V    uint64
+	Kids []*cycleNode `ssz-max:"4"`
+}
+
+type cycleHolder struct {
+	N cycleNode
+	L staticLeaf
+}
+
+var staticChildrenTypes = []string{"specTop", "cycleHolder", "staticTop", "staticMid", "specLeaf", "cycleNode", "staticVar", "staticLeaf"}
+
+// generateStaticChildren generates the named test types in the given order,
+// through reflect types or through the go/types types dynssz-gen analyzes.
+func generateStaticChildren(t *testing.T, goTypes bool, names []string) string {
+	t.Helper()
+
+	reflectTypes := map[string]reflect.Type{
+		"specTop":     reflect.TypeFor[specTop](),
+		"cycleHolder": reflect.TypeFor[cycleHolder](),
+		"staticTop":   reflect.TypeFor[staticTop](),
+		"staticMid":   reflect.TypeFor[staticMid](),
+		"specLeaf":    reflect.TypeFor[specLeaf](),
+		"cycleNode":   reflect.TypeFor[cycleNode](),
+		"staticVar":   reflect.TypeFor[staticVar](),
+		"staticLeaf":  reflect.TypeFor[staticLeaf](),
+	}
+
+	var scope *types.Scope
+	if goTypes {
+		cfg := &packages.Config{Mode: packages.NeedTypes | packages.NeedName | packages.NeedImports | packages.NeedDeps, Tests: true}
+		pkgs, err := packages.Load(cfg, "github.com/pk910/dynamic-ssz/codegen")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pkg := range pkgs {
+			if pkg.Types != nil && pkg.Types.Scope().Lookup("staticLeaf") != nil {
+				scope = pkg.Types.Scope()
+				break
+			}
+		}
+		if scope == nil {
+			t.Fatal("test types not found in the loaded test package")
+		}
+	}
+
+	opts := make([]CodeGeneratorOption, 0, len(names))
+	for _, name := range names {
+		switch {
+		case goTypes && name == "staticTop":
+			opts = append(opts, WithGoTypesType(scope.Lookup(name).Type(), WithGoTypesViewTypes(scope.Lookup("staticTopView").Type())))
+		case goTypes:
+			opts = append(opts, WithGoTypesType(scope.Lookup(name).Type()))
+		case name == "staticTop":
+			opts = append(opts, WithReflectType(reflectTypes[name], WithReflectViewTypes(reflect.TypeFor[staticTopView]())))
+		default:
+			opts = append(opts, WithReflectType(reflectTypes[name]))
+		}
+	}
+
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", opts...)
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	return files["gen_test.go"]
+}
+
+// generatedMethods splits generated code into its methods, keyed by receiver
+// and name.
+func generatedMethods(code string) map[string]string {
+	methods := map[string]string{}
+	for _, part := range strings.Split(code, "\nfunc (t ")[1:] {
+		header, _, _ := strings.Cut(part, "(")
+		body, _, _ := strings.Cut(part, "\n}\n")
+		methods[header] = body
+	}
+	return methods
+}
+
+// A type that uses no spec value gets static methods, and a parent generated in
+// the same run reaches it through them, however deep it sits and in whatever
+// order the types are listed. A type with a spec value below it is reached
+// through its spec-aware methods where the value matters, and so are types
+// that hold each other.
+func TestGenerateStaticChildrenInOneRun(t *testing.T) {
+	for _, goTypes := range []bool{false, true} {
+		name := "Reflect"
+		if goTypes {
+			name = "GoTypes"
+		}
+		t.Run(name, func(t *testing.T) {
+			code := generateStaticChildren(t, goTypes, staticChildrenTypes)
+			methods := generatedMethods(code)
+			method := func(typeName, name string) string {
+				return methods["*"+typeName+") "+name]
+			}
+
+			for _, typeName := range []string{"staticLeaf", "staticMid", "staticVar", "staticTop"} {
+				for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "SizeSSZ", "HashTreeRootWith"} {
+					body := method(typeName, name)
+					if body == "" || strings.Contains(body, "GetGlobalDynSsz") {
+						t.Errorf("%s has no static %s of its own", typeName, name)
+					}
+				}
+			}
+			for _, call := range []string{"t.M.UnmarshalSSZ(buf)", "t.L.UnmarshalSSZ(buf)", "t.V.UnmarshalSSZ(buf)"} {
+				if !strings.Contains(method("staticTop", "UnmarshalSSZ"), call) {
+					t.Errorf("staticTop.UnmarshalSSZ lacks %s", call)
+				}
+			}
+			if !strings.Contains(method("staticTop", "SizeSSZ"), "t.V.SizeSSZ()") {
+				t.Error("staticTop.SizeSSZ does not size staticVar through its static method")
+			}
+			if !strings.Contains(method("staticMid", "UnmarshalSSZ"), "t.L.UnmarshalSSZ(buf)") {
+				t.Error("staticMid.UnmarshalSSZ does not reach staticLeaf through its static method")
+			}
+
+			// The spec limit is checked when marshaling and unmarshaling and
+			// mixed into the root, while the size of a list is its length
+			// either way.
+			for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "HashTreeRootWith"} {
+				if method("specLeaf", name) != "" || method("specTop", name) != "" {
+					t.Errorf("a type with a spec value below it has a static %s", name)
+				}
+			}
+			unmarshal := method("specTop", "UnmarshalSSZDyn")
+			for _, call := range []string{"t.S.UnmarshalSSZDyn(ds, buf)", "t.L.UnmarshalSSZ(buf)"} {
+				if !strings.Contains(unmarshal, call) {
+					t.Errorf("specTop.UnmarshalSSZDyn lacks %s", call)
+				}
+			}
+
+			// A type that holds itself has no static methods, nor has the type
+			// above it: both reach it through its spec-aware ones.
+			for _, typeName := range []string{"cycleNode", "cycleHolder"} {
+				for _, name := range []string{"MarshalSSZTo", "MarshalSSZ", "UnmarshalSSZ", "SizeSSZ", "HashTreeRootWith", "HashTreeRoot"} {
+					if method(typeName, name) != "" {
+						t.Errorf("%s has a static %s", typeName, name)
+					}
+				}
+			}
+			for _, typeName := range []string{"cycleNode", "cycleHolder"} {
+				if !strings.Contains(method(typeName, "marshalSSZDynAtDepth"), ".marshalSSZDynAtDepth(ds, ") {
+					t.Errorf("%s does not reach cycleNode through its spec-aware marshaler", typeName)
+				}
+			}
+			if !strings.Contains(method("cycleHolder", "unmarshalSSZDynAtDepth"), "t.L.UnmarshalSSZ(buf)") {
+				t.Error("cycleHolder does not reach staticLeaf through its static method")
+			}
+
+			// Each dispatcher switches on a view once.
+			dispatchers := regexp.MustCompile(`func \(t \*staticTop\) \w+DynView\(`).FindAllStringIndex(code, -1)
+			if cases := strings.Count(code, "case *staticTopView:"); len(dispatchers) == 0 || cases != len(dispatchers) {
+				t.Errorf("%d view dispatchers switch on staticTopView %d times", len(dispatchers), cases)
+			}
+
+			// The order the types are listed in decides where their code
+			// goes, not what it is.
+			reversed := slices.Clone(staticChildrenTypes)
+			slices.Reverse(reversed)
+			if other := generatedMethods(generateStaticChildren(t, goTypes, reversed)); !reflect.DeepEqual(methods, other) {
+				for header, body := range methods {
+					if other[header] != body {
+						t.Errorf("%s differs when the types are listed in reverse", header)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -1265,7 +1473,7 @@ func TestGenerateViewOnlyWithoutViews(t *testing.T) {
 // TestGenerateFileNoTypes tests the generateFile error when no types are provided.
 func TestGenerateFileNoTypes(t *testing.T) {
 	cg := NewCodeGenerator(nil)
-	_, err := cg.generateFile("test/package", &CodeGeneratorFileOptions{})
+	_, err := cg.generateFile(NewTypePrinter("test/package"), &CodeGeneratorFileOptions{})
 	if err == nil {
 		t.Error("expected error for empty types")
 	}
@@ -1279,7 +1487,7 @@ func TestGenerateFileNilDescriptor(t *testing.T) {
 			{TypeName: "BadType"},
 		},
 	}
-	_, err := cg.generateFile("test/package", opts)
+	_, err := cg.generateFile(NewTypePrinter("test/package"), opts)
 	if err == nil {
 		t.Error("expected error for nil descriptor")
 	}

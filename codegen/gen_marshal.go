@@ -109,6 +109,7 @@ func generateMarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 	}
 
 	if genStaticFn {
+		options.staticFlags |= ssztypes.SszCompatFlagFastsszBufferMarshaler
 		if !ctx.usedDynSpecs {
 			appendCode(codeBuilder, 0, "// MarshalSSZTo marshals the %s to SSZ-encoded bytes, appending to the provided buffer.\n", typeName)
 			emitMethodHeader(codeBuilder, ctx.recursion, rootTypeDesc, typeName, "MarshalSSZTo", "buf []byte", "buf", "dst []byte, err error", depthFailNilErr(ctx.recursion), false)

@@ -111,6 +111,7 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 	}
 	// Static hash tree root function
 	if genStaticFn {
+		options.staticFlags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
 		hasherAlias := typePrinter.AddImport("github.com/pk910/dynamic-ssz/hasher", "hasher")
 		appendCode(codeBuilder, 0, "// HashTreeRoot computes the SSZ hash tree root of the %s.\n", typeName)
 		appendCode(codeBuilder, 0, "func (t %s) HashTreeRoot() (root [32]byte, err error) {\n", typeName)
