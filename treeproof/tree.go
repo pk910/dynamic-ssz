@@ -266,11 +266,12 @@ func (h *hashing) setValue(n *node, value []byte) {
 }
 
 // copyChunk copies one chunk from src to dst, which are of the same length.
-// A chunk of sszutils.DefaultChunkSize bytes is moved as an array, which
-// takes no call.
+// A chunk of sszutils.DefaultChunkSize bytes is moved through a local array,
+// which takes no call.
 func copyChunk(dst, src []byte) {
 	if len(src) == sszutils.DefaultChunkSize {
-		*(*[sszutils.DefaultChunkSize]byte)(dst) = [sszutils.DefaultChunkSize]byte(src)
+		moved := [sszutils.DefaultChunkSize]byte(src)
+		*(*[sszutils.DefaultChunkSize]byte)(dst) = moved
 		return
 	}
 	copy(dst, src)
@@ -881,12 +882,14 @@ func hashBatch(batch []*node, buf []byte, h *hashing) error {
 		copyChunk(buf[off:off+c], h.value(node.left))
 		copyChunk(buf[off+c:off+2*c], h.value(node.right))
 	}
-	if err := h.fn(buf[:len(batch)*c], buf[:len(batch)*2*c]); err != nil {
+	// The hashes are written where they stay: the nodes of a batch share
+	// one allocation, of which each takes its chunk.
+	values := make([]byte, len(batch)*c)
+	if err := h.fn(values, buf[:len(batch)*2*c]); err != nil {
 		return err
 	}
-	h.reserve(len(batch))
 	for i, node := range batch {
-		h.setValue(node, buf[i*c:(i+1)*c])
+		node.value = &values[i*c]
 	}
 	return nil
 }

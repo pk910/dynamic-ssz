@@ -3759,23 +3759,47 @@ func TestHasherRefusesUnsizedWalks(t *testing.T) {
 	}
 }
 
+// The chunks of a region are counted exactly for every chunk size and every
+// buffer length of up to 48 bits.
+func TestHasherChunkCount(t *testing.T) {
+	for _, chunk := range []int{32, 33, 36, 40, 48, 63, 64, 100, 127, 1000, 4096, 65535, 65536, 65537, 1 << 20} {
+		family := &hashFamily{}
+		family.table.Store(newZeroTable(chunk))
+		h := &Hasher{}
+		h.bind(&Algorithm{chunk: chunk, family: family})
+		if (h.recip == 0) != (chunk > maxRecipChunk) {
+			t.Fatalf("chunk %d: recip %d", chunk, h.recip)
+		}
+		for _, n := range []int{0, 1, chunk - 1, chunk, chunk + 1, 2*chunk - 1, 1<<20 - 1, 1 << 20, 1<<32 - 1, 1 << 32, 1<<40 + 12345, 1<<47 - 1, 1<<48 - 1} {
+			for _, m := range []int{n, n / chunk * chunk, n/chunk*chunk + chunk - 1} {
+				if got := h.chunks(m); got != m/chunk {
+					t.Fatalf("chunk %d: chunks(%d) = %d, want %d", chunk, m, got, m/chunk)
+				}
+				if got := h.rest(m); got != m%chunk {
+					t.Fatalf("chunk %d: rest(%d) = %d, want %d", chunk, m, got, m%chunk)
+				}
+			}
+		}
+	}
+}
+
 // A pooled hasher takes the chunk size of the Algorithm it is drawn for, and
 // a hasher made from a hash.Hash that of its digest.
 func TestHasherChunkSizeSources(t *testing.T) {
 	wide := chunkAlgorithm(t, 40)
 	h := wide.Pool().Get()
-	if h.ChunkSize() != 40 || len(h.pair) != 80 || h.shift != 0 {
-		t.Errorf("pooled hasher: chunk %d, pair %d, shift %d", h.ChunkSize(), len(h.pair), h.shift)
+	if h.ChunkSize() != 40 || len(h.pair) != 80 || h.chunks(119) != 2 || h.rest(119) != 39 {
+		t.Errorf("pooled hasher: chunk %d, pair %d, chunks %d, rest %d", h.ChunkSize(), len(h.pair), h.chunks(119), h.rest(119))
 	}
 	wide.Pool().Put(h)
-	if sha := NewHasher(); sha.ChunkSize() != 32 || sha.shift != 5 {
-		t.Errorf("SHA256 hasher: chunk %d, shift %d", sha.ChunkSize(), sha.shift)
+	if sha := NewHasher(); sha.ChunkSize() != 32 || sha.chunks(95) != 2 || sha.rest(95) != 31 {
+		t.Errorf("SHA256 hasher: chunk %d, chunks %d, rest %d", sha.ChunkSize(), sha.chunks(95), sha.rest(95))
 	}
 	// A hasher handed to the pool of another Algorithm follows it.
 	other := chunkAlgorithm(t, 64)
 	other.Pool().Put(NewHasherWithAlgorithm(wide))
-	if h = other.Pool().Get(); h.Algorithm() != other || h.ChunkSize() != 64 || h.shift != 6 || len(h.pair) != 128 {
-		t.Errorf("rebound hasher: chunk %d, shift %d, pair %d", h.ChunkSize(), h.shift, len(h.pair))
+	if h = other.Pool().Get(); h.Algorithm() != other || h.ChunkSize() != 64 || h.chunks(191) != 2 || len(h.pair) != 128 {
+		t.Errorf("rebound hasher: chunk %d, chunks %d, pair %d", h.ChunkSize(), h.chunks(191), len(h.pair))
 	}
 
 	// SHA-512 digests are 64 bytes: the hasher merkleizes 64-byte chunks.

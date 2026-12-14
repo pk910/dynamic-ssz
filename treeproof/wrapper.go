@@ -47,10 +47,13 @@ type Wrapper struct {
 	// scopes holds one entry per open scope, in the order they were opened.
 	scopes []wScope
 	tmp    []byte
-	// alg is the Algorithm the tree is built for, and chunk its chunk size,
-	// read from it when it is first needed.
+	// alg is the Algorithm the tree is built for. extra is what its chunk
+	// size has beyond sszutils.DefaultChunkSize bytes, so that a Wrapper made
+	// without NewWrapper is one of chunks of that size, as its Algorithm is
+	// hasher.SHA256. zeros is one zero chunk of a wider size.
 	alg   *hasher.Algorithm
-	chunk int
+	extra int
+	zeros []byte
 
 	// walkErr records the first failure of the walk: a scope reduced in a
 	// shape it was not opened for, a reduction handed more chunks than its
@@ -97,20 +100,62 @@ type wScope struct {
 // hasher.SHA256 unless WithAlgorithm names another Algorithm. The tree
 // answers with the root a hasher of that Algorithm gives for the same value.
 func NewWrapper(opts ...Option) *Wrapper {
-	return &Wrapper{
+	w := &Wrapper{
 		buf: make([]byte, 0),
 		tmp: make([]byte, 64),
 		alg: algorithmOf(opts),
 	}
+	if chunk := w.alg.ChunkSize(); chunk != sszutils.DefaultChunkSize {
+		w.extra = chunk - sszutils.DefaultChunkSize
+		w.zeros = make([]byte, chunk)
+	}
+	return w
 }
 
 // ChunkSize returns the size of the chunks of the tree: of its leaves, its
 // branch hashes and its root.
 func (w *Wrapper) ChunkSize() int {
-	if w.chunk == 0 {
-		w.chunk = w.Algorithm().ChunkSize()
+	return sszutils.DefaultChunkSize + w.extra
+}
+
+// emptyChunk is one zero chunk of sszutils.DefaultChunkSize bytes.
+var emptyChunk [sszutils.DefaultChunkSize]byte
+
+// chunks returns the number of whole chunks in n bytes.
+func (w *Wrapper) chunks(n int) int {
+	if w.extra == 0 {
+		return int(uint(n) / sszutils.DefaultChunkSize)
 	}
-	return w.chunk
+	return n / w.ChunkSize()
+}
+
+// rest returns the number of bytes n holds past its last whole chunk.
+func (w *Wrapper) rest(n int) int {
+	if w.extra == 0 {
+		return int(uint(n) % sszutils.DefaultChunkSize)
+	}
+	return n % w.ChunkSize()
+}
+
+// appendChunk extends the buffer by one zero chunk. A chunk of
+// sszutils.DefaultChunkSize bytes is appended as an array, which takes no
+// call.
+func (w *Wrapper) appendChunk() {
+	if w.extra == 0 {
+		w.buf = append(w.buf, emptyChunk[:]...)
+		return
+	}
+	w.buf = append(w.buf, w.zeros...)
+}
+
+// pad extends the buffer by the zero bytes that complete a chunk of which
+// rest bytes are written.
+func (w *Wrapper) pad(rest int) {
+	zeros := emptyChunk[:]
+	if w.extra != 0 {
+		zeros = w.zeros
+	}
+	w.buf = append(w.buf, zeros[rest:]...)
 }
 
 // Algorithm returns the Algorithm the tree is built for.
@@ -259,26 +304,23 @@ func (w *Wrapper) AppendBool(b bool) {
 // where the value begins, as hasher.Hasher does.
 func (w *Wrapper) AppendBytes32(b []byte) {
 	w.buf = append(w.buf, b...)
-	chunk := w.ChunkSize()
-	if rest := len(b) % chunk; rest != 0 {
-		w.buf = sszutils.AppendZeroPadding(w.buf, chunk-rest)
+	if rest := w.rest(len(b)); rest != 0 {
+		w.pad(rest)
 	}
 }
 
 // FillUpTo32 pads the buffer with zero bytes to a chunk boundary.
 func (w *Wrapper) FillUpTo32() {
-	chunk := w.ChunkSize()
-	if rest := len(w.buf) % chunk; rest != 0 {
-		w.buf = sszutils.AppendZeroPadding(w.buf, chunk-rest)
+	if rest := w.rest(len(w.buf)); rest != 0 {
+		w.pad(rest)
 	}
 }
 
 // fillRegionUpTo32 pads the buffer so the region that began at indx holds a
 // whole number of chunks, which is the boundary its reduction counts from.
 func (w *Wrapper) fillRegionUpTo32(indx int) {
-	chunk := w.ChunkSize()
-	if rest := (len(w.buf) - indx) % chunk; rest != 0 {
-		w.buf = sszutils.AppendZeroPadding(w.buf, chunk-rest)
+	if rest := w.rest(len(w.buf) - indx); rest != 0 {
+		w.pad(rest)
 	}
 }
 
@@ -286,7 +328,7 @@ func (w *Wrapper) fillRegionUpTo32(indx int) {
 // bytes, as hasher.Hasher's Put* methods do for a basic value.
 func (w *Wrapper) putChunk(size int, write func(chunk []byte)) {
 	n := len(w.buf)
-	w.buf = sszutils.AppendZeroPadding(w.buf, w.ChunkSize())
+	w.appendChunk()
 	write(w.buf[n : n+size])
 }
 
@@ -529,7 +571,7 @@ func (w *Wrapper) regionLeaves(indx int) []*node {
 
 	chunk := w.ChunkSize()
 	leaves := w.leaves[:0]
-	if n := (len(w.buf) - indx) / chunk; cap(leaves) < n {
+	if n := w.chunks(len(w.buf) - indx); cap(leaves) < n {
 		leaves = make([]*node, 0, n)
 	}
 	// The registry is ordered by offset and the region is walked in order, so
@@ -588,7 +630,8 @@ var pendingLeaf node
 // bytes and subtree roots are gone, and res occupies one chunk at indx.
 func (w *Wrapper) setRegionNode(indx int, res *node) {
 	w.truncateNodes(indx)
-	w.buf = sszutils.AppendZeroPadding(w.buf[:indx], w.ChunkSize())
+	w.buf = w.buf[:indx]
+	w.appendChunk()
 	w.nodes = append(w.nodes, nodeRef{off: indx, node: res})
 }
 
