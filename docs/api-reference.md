@@ -210,7 +210,19 @@ See [Streaming Support](streaming.md) for details.
 func (d *DynSsz) HashTreeRoot(source any, opts ...CallOption) ([32]byte, error)
 ```
 
-Computes the SSZ hash tree root.
+Computes the SSZ hash tree root. The root is 32 bytes; under a
+[hash algorithm](#hash-algorithms) of another chunk size the call fails with
+`sszutils.ErrChunkSizeMismatch`.
+
+### HashTreeRootTo
+
+```go
+func (d *DynSsz) HashTreeRootTo(source any, buf []byte, opts ...CallOption) ([]byte, error)
+```
+
+Computes the SSZ hash tree root and appends it to `buf`. The root is one chunk
+of the hash algorithm the value is merkleized with, whatever its size: 32
+bytes for SHA-256. On an error `buf` is returned as it is.
 
 ### GetTree
 
@@ -241,10 +253,26 @@ See [Merkle Proofs](merkle-proofs.md) for complete documentation.
 
 ### Hash algorithms
 
-The tree shape of a value is the same under every hash; only the node hashes
-differ. A `*hasher.Algorithm` is one such hash: a function that compresses two
-32-byte chunks into one, together with the zero subtree roots and the hasher
-pool derived from it.
+A `*hasher.Algorithm` is one merkleization hash: a function that compresses
+two chunks into one, the size of those chunks, and the zero subtree roots and
+the hasher pool derived from both.
+
+The chunk size is the size of every node, leaf and root of a tree: 32 bytes
+for SHA-256. A leaf holds as many whole basic values as fit a chunk, and is
+zero past them, so the tree of packed values follows the chunk size:
+
+| Value | 32-byte chunks | 40-byte chunks |
+|-------|----------------|----------------|
+| `uint64` list or vector | 4 values a chunk | 5 values a chunk |
+| `uint128` list or vector | 2 values a chunk | 2 values a chunk, 8 bytes stay zero |
+| `uint256` list or vector | 1 value a chunk | 1 value a chunk, 8 bytes stay zero |
+| byte vector | 32 bytes a chunk | 40 bytes a chunk |
+| bitlist, bitvector | 256 bits a chunk | 320 bits a chunk |
+| list length, union selector | one chunk | one chunk |
+
+A chunk is at least 32 bytes, so every basic value fits one. Under algorithms
+of one chunk size the tree shape of a value is the same and only the node
+hashes differ.
 
 | Algorithm | Hash | Backend |
 |-----------|------|---------|
@@ -254,9 +282,16 @@ pool derived from it.
 Any other hash is used through the algorithm of its function:
 
 ```go
-// fn hashes consecutive 64-byte pairs of input into dst
+// fn hashes consecutive pairs of chunks of input into dst, one chunk a pair:
+// 64-byte pairs into 32 bytes for a chunk size of 32
 alg, err := hasher.AlgorithmFor(fn, 32)
+
+// a hash of 40-byte chunks: 80-byte pairs into 40 bytes
+wide, err := hasher.AlgorithmFor(wideFn, 40)
 ```
+
+`alg.ChunkSize()` reports the chunk size. A function is the algorithm of one
+chunk size.
 
 `AlgorithmFor` returns the same algorithm for the same function value, and the
 built-in algorithm for a built-in function. Two closures are two function
@@ -293,9 +328,18 @@ root, err := ds.HashTreeRoot(block)                                // SHA-256
 root, err = ds.HashTreeRoot(block, dynssz.WithHashAlgorithm(alg)) // the hash of alg
 tree, err := ds.GetTree(block, dynssz.WithHashAlgorithm(alg))
 
+// The root of any chunk size, appended to a buffer
+wideRoot, err := ds.HashTreeRootTo(block, nil, dynssz.WithHashAlgorithm(wide))
+
 // An instance for a network that hashes with alg throughout
 otherDs := dynssz.NewDynSsz(specs, dynssz.WithDefaultHashAlgorithm(alg))
 ```
+
+`HashTreeRoot` returns a 32-byte root. Under an algorithm of another chunk
+size it fails with `sszutils.ErrChunkSizeMismatch`: `HashTreeRootTo` returns
+the root of any size, one chunk, and `hasher.Hasher.HashRootTo` and
+`treeproof.Wrapper.HashRootTo` do the same for a walker
+(`sszutils.HashRootTo(hh, buf)` for any `HashWalker`).
 
 A type can declare the hash of its own tree with the
 [`ssz-hash`](ssz-annotations.md#ssz-hash) annotation, which suits a type that
@@ -344,9 +388,24 @@ root, err := hh.HashRoot()
 
 The methods a type carries itself take no walker and no option: a generated
 `HashTreeRoot()` or `HashTreeRootDyn(ds)` hashes with SHA-256, or with the
-hash the type declares with `ssz-hash`, which it finds by its name. The root of a value under another
-algorithm is computed by `ds.HashTreeRoot` with the option, which runs the
-same generated code on a walker of that algorithm.
+hash the type declares with `ssz-hash`, which it finds by its name. A type
+that declares another hash than SHA-256 also gets `HashTreeRootTo(buf)` and
+`HashTreeRootDynTo(ds, buf)`, which append the root whatever its size; its
+`HashTreeRoot()` fails with `ErrChunkSizeMismatch` when the declared hash has
+chunks of another size than 32 bytes. The root of a value under another
+algorithm is computed by `ds.HashTreeRoot` or `ds.HashTreeRootTo` with the
+option, which runs the same generated code on a walker of that algorithm.
+
+Generated code carries no chunk size: it names the size of the values of a
+packed scope (`sszutils.PackedTreeType(size)`) and asks the walker for its
+chunk size where it computes a chunk limit (`sszutils.PackedChunkLimit`,
+`sszutils.BitlistChunkLimit` with `sszutils.ChunkSizeOf(hh)`). Code from a
+generator that predates chunk sizes does neither, so its chunk limits are
+those of 32-byte chunks. A walker of another chunk size refuses it instead of
+answering with the root of another tree: hashing fails with
+`ErrChunkSizeMismatch` at a packed scope without a value size and at a list
+limit on a scope that does not vouch for it. Regenerate such code before
+hashing with an algorithm of another chunk size.
 
 Regenerate generated code before hashing with another algorithm. Code from a
 generator that predates hash algorithms calls the argument-less
@@ -360,7 +419,7 @@ that offers only this method as follows:
 
 | Child | Under another algorithm |
 |-------|-------------------------|
-| A custom type | the method is called: a custom type answers for its 32-byte root, whatever it does to produce it |
+| A custom type | the method is called: a custom type answers for its 32-byte root, whatever it does to produce it. In a tree of larger chunks the root is zero padded to one chunk |
 | Its root takes no hashing: a basic value, or a vector of basic values or a bitvector of up to 32 bytes | the method is called |
 | It also implements `HashTreeRootWithDyn(ds, hh)` | that method is called: it hashes into the walker |
 | Any other type | hashing fails with `ErrHashAlgorithmMismatch` |
@@ -806,6 +865,7 @@ var (
     ErrChunkLimitExceeded  = fmt.Errorf("merkleized more chunks than the limit holds")
     ErrScopeShapeMismatch  = fmt.Errorf("scope reduced in a shape it was not opened for")
     ErrHashAlgorithmMismatch = fmt.Errorf("hash walker compresses with another hash algorithm")
+    ErrChunkSizeMismatch   = fmt.Errorf("walk does not fit the chunk size of the hash walker")
 
     // The input exceeds a bound the caller set
     ErrMaxDepthExceeded    = fmt.Errorf("maximum nesting depth exceeded")

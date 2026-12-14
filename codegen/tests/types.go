@@ -10,6 +10,7 @@ import (
 
 	dynssz "github.com/pk910/dynamic-ssz"
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
@@ -6742,6 +6743,59 @@ type HashUnannotated struct {
 	A     uint64
 	B     []uint16 `ssz-max:"64"`
 	Inner HashAnnotatedInner
+}
+
+// WideHash and OddHash are stand-in hashes of chunks of another size than 32
+// bytes for the tests: 40 bytes, which hold five packed uint64 values, and 36
+// bytes, which hold four and stay empty past them. WideHash is registered
+// under a name so that a type can declare it with ssz-hash.
+var WideHash, OddHash = func() (wide, odd *hasher.Algorithm) {
+	wide, err := hasher.AlgorithmFor(dummyhash.Pairs(40), 40)
+	if err == nil {
+		err = hasher.RegisterAlgorithm("dummy-320", wide)
+	}
+	if err == nil {
+		odd, err = hasher.AlgorithmFor(dummyhash.Pairs(36), 36)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return wide, odd
+}()
+
+// HashWide declares the hash of 40-byte chunks for its tree: its root is 40
+// bytes, and its packed values fill chunks of that size.
+type HashWide struct {
+	A     uint64
+	B     []uint16    `ssz-max:"64"`
+	C     [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`
+	D     [40]byte
+	E     [][40]byte `ssz-max:"8"`
+	Bits  []byte     `ssz-type:"bitlist" ssz-max:"400"`
+	Inner HashAnnotatedInner
+}
+
+var _ = sszutils.Annotate[HashWide](`ssz-hash:"dummy-320"`)
+
+// HashWidePlain has the layout of HashWide and declares no hash.
+type HashWidePlain struct {
+	A     uint64
+	B     []uint16    `ssz-max:"64"`
+	C     [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`
+	D     [40]byte
+	E     [][40]byte `ssz-max:"8"`
+	Bits  []byte     `ssz-type:"bitlist" ssz-max:"400"`
+	Inner HashAnnotatedInner
+}
+
+var HashWide_Payload = HashWide{
+	A:     7,
+	B:     []uint16{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21},
+	C:     [][2]uint64{{1, 2}, {3, 4}, {5, 6}},
+	D:     [40]byte{1, 2, 3, 39: 40},
+	E:     [][40]byte{{1}, {2}, {39: 3}},
+	Bits:  []byte{0xff, 0x0f, 0x01},
+	Inner: HashAnnotatedInner{X: 9, Y: [48]byte{1, 2, 3}},
 }
 
 var HashAnnotated_Payload = HashAnnotated{

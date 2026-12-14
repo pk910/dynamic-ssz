@@ -38,41 +38,44 @@ func verifyProof(alg *hasher.Algorithm, root []byte, proof *Proof) (bool, error)
 	if len(proof.Hashes) != getPathLength(proof.Index) {
 		return false, errors.New("invalid proof length")
 	}
-	// A chunk is exactly 32 bytes. A longer one would be silently truncated
-	// below and verify against a value the caller never proved; a shorter one
-	// would be zero-extended, so every chunk ending in zero bytes would have as
-	// many valid encodings as it has trailing zeros, all verifying against the
-	// same root. TreeFromChunks requires the same exact length for the same
-	// reason.
-	if len(proof.Leaf) != 32 {
-		return false, fmt.Errorf("leaf length %d is not the chunk size 32", len(proof.Leaf))
+	// A leaf or hash is exactly one chunk of the Algorithm. A longer one would
+	// be silently truncated below and verify against a value the caller never
+	// proved; a shorter one would be zero-extended, so every chunk ending in
+	// zero bytes would have as many valid encodings as it has trailing zeros,
+	// all verifying against the same root. TreeFromChunks requires the same
+	// exact length for the same reason.
+	c := alg.ChunkSize()
+	if len(proof.Leaf) != c {
+		return false, fmt.Errorf("leaf length %d is not the chunk size %d", len(proof.Leaf), c)
 	}
 	for i, h := range proof.Hashes {
-		if len(h) != 32 {
-			return false, fmt.Errorf("proof hash %d length %d is not the chunk size 32", i, len(h))
+		if len(h) != c {
+			return false, fmt.Errorf("proof hash %d length %d is not the chunk size %d", i, len(h), c)
 		}
 	}
 
-	var tmp [64]byte
-	node := bytesToChunk(proof.Leaf)
-	for i, h := range proof.Hashes {
-		// Pad each sibling into a fresh 32-byte chunk (like VerifyMultiproof).
-		// Copying a short hash straight into the reused tmp buffer would leave
-		// stale bytes from the previous iteration above its length.
-		sibling := bytesToChunk(h)
+	// The node and the pair it is hashed from: three chunks.
+	var stack [192]byte
+	scratch := stack[:]
+	if 3*c > len(stack) {
+		scratch = make([]byte, 3*c)
+	}
+	node, pair := scratch[:c], scratch[c:3*c]
+	copy(node, proof.Leaf)
+	for i, sibling := range proof.Hashes {
 		if getPosAtLevel(proof.Index, i) {
-			copy(tmp[:32], sibling[:])
-			copy(tmp[32:], node[:])
+			copy(pair[:c], sibling)
+			copy(pair[c:], node)
 		} else {
-			copy(tmp[:32], node[:])
-			copy(tmp[32:], sibling[:])
+			copy(pair[:c], node)
+			copy(pair[c:], sibling)
 		}
-		if err := alg.HashPair(node[:], tmp[:]); err != nil {
+		if err := alg.HashPair(node, pair); err != nil {
 			return false, err
 		}
 	}
 
-	return bytes.Equal(root, node[:]), nil
+	return bytes.Equal(root, node), nil
 }
 
 // VerifyMultiproof verifies a proof for multiple leaves against the given root.
@@ -116,21 +119,22 @@ func verifyMultiproof(alg *hasher.Algorithm, root []byte, proof, leaves [][]byte
 		}
 	}
 
-	// A chunk is exactly 32 bytes; see VerifyProof for why a shorter one is
-	// refused rather than zero-extended. The root is compared as a chunk too,
-	// so it is held to the same length -- VerifyProof compares it with
-	// bytes.Equal and rejects any other length already.
-	if len(root) != 32 {
-		return false, fmt.Errorf("root length %d is not the chunk size 32", len(root))
+	// A leaf or hash is exactly one chunk of the Algorithm; see VerifyProof
+	// for why a shorter one is refused rather than zero-extended. The root is
+	// compared as a chunk too, so it is held to the same length -- VerifyProof
+	// compares it with bytes.Equal and rejects any other length already.
+	c := alg.ChunkSize()
+	if len(root) != c {
+		return false, fmt.Errorf("root length %d is not the chunk size %d", len(root), c)
 	}
 	for i, leaf := range leaves {
-		if len(leaf) != 32 {
-			return false, fmt.Errorf("leaf %d length %d is not the chunk size 32", i, len(leaf))
+		if len(leaf) != c {
+			return false, fmt.Errorf("leaf %d length %d is not the chunk size %d", i, len(leaf), c)
 		}
 	}
 	for i, h := range proof {
-		if len(h) != 32 {
-			return false, fmt.Errorf("proof hash %d length %d is not the chunk size 32", i, len(h))
+		if len(h) != c {
+			return false, fmt.Errorf("proof hash %d length %d is not the chunk size %d", i, len(h), c)
 		}
 	}
 
@@ -171,7 +175,9 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 	} else if leafIndexCursor.ok() {
 		hashesByIndexCapacity += getPathLength(leafIndexCursor.current())
 	}
-	hashesByIndex := make(map[int][32]byte, hashesByIndexCapacity)
+	// The leaves and proof hashes are read where the caller holds them; the
+	// parents computed here are kept in memory of their own.
+	hashesByIndex := make(map[int][]byte, hashesByIndexCapacity)
 
 	// Track which entries were supplied by the caller (leaves and proof
 	// hashes). When a parent hash recomputed from children collides with a
@@ -180,17 +186,16 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 	suppliedIndices := make(map[int]struct{}, len(indices)+len(requiredProofIndices))
 
 	for i, leaf := range leaves {
-		chunk := bytesToChunk(leaf)
-		if existing, isDuplicate := hashesByIndex[indices[i]]; isDuplicate && existing != chunk {
+		if existing, isDuplicate := hashesByIndex[indices[i]]; isDuplicate && !bytes.Equal(existing, leaf) {
 			// Conflicting values for the same generalized index can never both
 			// be part of one consistent tree.
 			return false, nil
 		}
-		hashesByIndex[indices[i]] = chunk
+		hashesByIndex[indices[i]] = leaf
 		suppliedIndices[indices[i]] = struct{}{}
 	}
 	for i, h := range proof {
-		hashesByIndex[requiredProofIndices[i]] = bytesToChunk(h)
+		hashesByIndex[requiredProofIndices[i]] = h
 		suppliedIndices[requiredProofIndices[i]] = struct{}{}
 	}
 
@@ -216,7 +221,10 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 	requiredProofPos := 0
 	pendingParentPos := 0
 
-	var tmp [64]byte
+	c := alg.ChunkSize()
+	tmp := make([]byte, 2*c)
+	// parents holds the computed parent hashes, a block of them at a time.
+	var parents []byte
 	var currentIndex int
 
 	// Walk upward through the tree, hashing children into parents until the
@@ -279,10 +287,13 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 			return false, fmt.Errorf("proof is missing required nodes, either %d or %d", leftIndex, rightIndex)
 		}
 
-		copy(tmp[:32], left[:])
-		copy(tmp[32:], right[:])
-		var parentHash [32]byte
-		if err := alg.HashPair(parentHash[:], tmp[:]); err != nil {
+		copy(tmp[:c], left)
+		copy(tmp[c:], right)
+		if len(parents) < c {
+			parents = make([]byte, max(capacity, 1)*c)
+		}
+		parentHash := parents[:c:c]
+		if err := alg.HashPair(parentHash, tmp); err != nil {
 			return false, err
 		}
 
@@ -290,7 +301,7 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 			// The caller supplied this parent directly (an ancestor leaf, the
 			// root, or a proof hash); reject the proof when it disagrees with
 			// the hash derived from its own children.
-			if parentHash != existingParent {
+			if !bytes.Equal(parentHash, existingParent) {
 				return false, nil
 			}
 			// Reconciled once; later siblings can take the cheap skip above.
@@ -299,6 +310,7 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 		}
 
 		hashesByIndex[parentIndex] = parentHash
+		parents = parents[c:]
 
 		// Queue the new parent because it may itself need to be paired higher up.
 		pendingParentQueue = append(pendingParentQueue, parentIndex)
@@ -309,19 +321,24 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 		return false, fmt.Errorf("root was not computed during proof verification")
 	}
 
-	return res == bytesToChunk(root), nil
+	return bytes.Equal(res, root), nil
 }
 
-// indexedChunk holds a subtree hash together with the generalized index that
-// identifies its current position in the tree.
+// indexedChunk holds a subtree hash, one chunk, together with the generalized
+// index that identifies its current position in the tree.
 type indexedChunk struct {
 	index int
-	hash  [32]byte
+	hash  []byte
 }
 
 // inlineIndexedChunkCapacity is the largest same-depth proof size handled with
-// stack-backed scratch space before falling back to heap allocation.
-const inlineIndexedChunkCapacity = 64
+// stack-backed level lists before falling back to heap allocation, and
+// inlineHashScratch the stack-backed memory for the hashes computed on the
+// way: 64 hashes of 32 bytes per level.
+const (
+	inlineIndexedChunkCapacity = 64
+	inlineHashScratch          = 2 * inlineIndexedChunkCapacity * 32
+)
 
 // verifyMultiproofSameDepth verifies proofs where all requested indices are on
 // the same tree level. It returns handled=false when the input shape should
@@ -345,13 +362,30 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 		return false, false, nil
 	}
 
+	// A level is computed from the one below it, so the hashes of two levels
+	// are held at a time: the computed ones alternate between the two halves
+	// of the scratch, which each hold a level of as many hashes as there are
+	// leaves.
+	c := alg.ChunkSize()
+	var hashesInline [inlineHashScratch]byte
+	hashes := hashesInline[:]
+	levelSize := len(indices) * c
+	if 2*levelSize > len(hashes) {
+		hashes = make([]byte, 2*levelSize)
+	}
+	nextHashes, spareHashes := hashes[:levelSize], hashes[levelSize:2*levelSize]
+
 	requiredProofPos := 0
-	var tmp [64]byte
-	rootChunk := bytesToChunk(root)
+	var tmpInline [128]byte
+	tmp := tmpInline[:]
+	if 2*c > len(tmp) {
+		tmp = make([]byte, 2*c)
+	}
+	tmp = tmp[:2*c]
 
 	for len(currentLevel) > 0 {
 		if len(currentLevel) == 1 && currentLevel[0].index == 1 {
-			return true, currentLevel[0].hash == rootChunk, nil
+			return true, bytes.Equal(currentLevel[0].hash, root), nil
 		}
 
 		nextLevel = nextLevel[:0]
@@ -359,12 +393,13 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 		for i := 0; i < len(currentLevel); {
 			currentNode := currentLevel[i]
 			parentIndex := getParent(currentNode.index)
+			parentHash := nextHashes[len(nextLevel)*c : (len(nextLevel)+1)*c]
 
 			if currentNode.index&1 == 1 && i+1 < len(currentLevel) && currentLevel[i+1].index == currentNode.index-1 {
-				copy(tmp[:32], currentLevel[i+1].hash[:])
-				copy(tmp[32:], currentNode.hash[:])
-				nextLevel = append(nextLevel, indexedChunk{index: parentIndex})
-				if hashErr := alg.HashPair(nextLevel[len(nextLevel)-1].hash[:], tmp[:]); hashErr != nil {
+				copy(tmp[:c], currentLevel[i+1].hash)
+				copy(tmp[c:], currentNode.hash)
+				nextLevel = append(nextLevel, indexedChunk{index: parentIndex, hash: parentHash})
+				if hashErr := alg.HashPair(parentHash, tmp); hashErr != nil {
 					return true, false, hashErr
 				}
 				i += 2
@@ -380,25 +415,26 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 				return false, false, nil
 			}
 
-			proofSiblingHash := bytesToChunk(proof[requiredProofPos])
+			proofSiblingHash := proof[requiredProofPos]
 			requiredProofPos++
 
 			if currentNode.index&1 == 1 {
-				copy(tmp[:32], proofSiblingHash[:])
-				copy(tmp[32:], currentNode.hash[:])
+				copy(tmp[:c], proofSiblingHash)
+				copy(tmp[c:], currentNode.hash)
 			} else {
-				copy(tmp[:32], currentNode.hash[:])
-				copy(tmp[32:], proofSiblingHash[:])
+				copy(tmp[:c], currentNode.hash)
+				copy(tmp[c:], proofSiblingHash)
 			}
 
-			nextLevel = append(nextLevel, indexedChunk{index: parentIndex})
-			if hashErr := alg.HashPair(nextLevel[len(nextLevel)-1].hash[:], tmp[:]); hashErr != nil {
+			nextLevel = append(nextLevel, indexedChunk{index: parentIndex, hash: parentHash})
+			if hashErr := alg.HashPair(parentHash, tmp); hashErr != nil {
 				return true, false, hashErr
 			}
 			i++
 		}
 
 		currentLevel, nextLevel = nextLevel, currentLevel[:0]
+		nextHashes, spareHashes = spareHashes, nextHashes
 	}
 
 	return true, false, fmt.Errorf("root was not computed during proof verification")
@@ -414,7 +450,7 @@ func populateDescendingIndexedChunks(dst []indexedChunk, indices []int, leaves [
 			if i > 0 && idx == previousIndex {
 				return false
 			}
-			dst[i] = indexedChunk{index: idx, hash: bytesToChunk(leaves[i])}
+			dst[i] = indexedChunk{index: idx, hash: leaves[i]}
 			previousIndex = idx
 		}
 		return true
@@ -425,7 +461,7 @@ func populateDescendingIndexedChunks(dst []indexedChunk, indices []int, leaves [
 			if i < len(indices)-1 && idx == previousIndex {
 				return false
 			}
-			dst[len(indices)-1-i] = indexedChunk{index: idx, hash: bytesToChunk(leaves[i])}
+			dst[len(indices)-1-i] = indexedChunk{index: idx, hash: leaves[i]}
 			previousIndex = idx
 		}
 		return true
@@ -517,14 +553,15 @@ func verifyFullTreeLeaves(alg *hasher.Algorithm, root []byte, leaves [][]byte, i
 	hh := pool.Get()
 	defer pool.Put(hh)
 
+	// Every leaf is exactly one chunk, which the caller has checked.
 	appendStart := hh.Index()
 	if reverse {
 		for i := count - 1; i >= 0; i-- {
-			appendProofLeaf(hh, zeroChunk[:], leaves[i])
+			hh.Append(leaves[i])
 		}
 	} else {
 		for i := range leaves {
-			appendProofLeaf(hh, zeroChunk[:], leaves[i])
+			hh.Append(leaves[i])
 		}
 	}
 	hh.Merkleize(appendStart)
@@ -535,21 +572,6 @@ func verifyFullTreeLeaves(alg *hasher.Algorithm, root []byte, leaves [][]byte, i
 	}
 
 	return true, bytes.Equal(root, computed), nil
-}
-
-// appendProofLeaf writes one proof leaf as a full 32-byte SSZ chunk.
-func appendProofLeaf(hh *hasher.Hasher, zeroChunk, leaf []byte) {
-	switch {
-	case len(leaf) == 32:
-		hh.Append(leaf)
-	case len(leaf) > 32:
-		hh.Append(leaf[:32])
-	case len(leaf) == 0:
-		hh.Append(zeroChunk)
-	default:
-		hh.Append(leaf)
-		hh.Append(zeroChunk[:32-len(leaf)])
-	}
 }
 
 // getPosAtLevel reports whether index is on the right side at the requested
@@ -809,14 +831,6 @@ func descendingUniqueIndices(indices []int) []int {
 		}
 		return sorted[:writePos]
 	}
-}
-
-// bytesToChunk copies up to 32 bytes into the fixed-width chunk format used by
-// proof verification.
-func bytesToChunk(src []byte) [32]byte {
-	var chunk [32]byte
-	copy(chunk[:], src)
-	return chunk
 }
 
 // hashIndices creates a stable cache key for one exact index slice.

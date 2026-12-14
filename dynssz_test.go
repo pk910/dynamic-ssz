@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/reflection"
 	"github.com/pk910/dynamic-ssz/ssztypes"
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -11147,5 +11148,242 @@ func TestHashAnnotation(t *testing.T) {
 	// A call that names its algorithm does not ask the type.
 	if _, err = plain.HashTreeRoot(invalid, WithHashAlgorithm(hasher.SHA256)); err != nil {
 		t.Errorf("an unknown hash under a call that names its algorithm: %v", err)
+	}
+}
+
+// wideHash is a stand-in hash of 40-byte chunks for the tests, registered
+// under a name so that a type can declare it with ssz-hash.
+var wideHash = func() *hasher.Algorithm {
+	alg, err := hasher.AlgorithmFor(dummyhash.Pairs(40), 40)
+	if err == nil {
+		err = hasher.RegisterAlgorithm("dummy-320", alg)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return alg
+}()
+
+// The helpers below merkleize 40-byte chunks as the specification merkleizes
+// its 32-byte ones.
+
+// wideChunk returns a value zero padded to one chunk.
+func wideChunk(value ...byte) []byte {
+	chunk := make([]byte, 40)
+	copy(chunk, value)
+	return chunk
+}
+
+// wideTree is the binary merkleization of chunks, padded with zero subtrees
+// up to limit leaves.
+func wideTree(limit int, chunks ...[]byte) []byte {
+	layer := append([][]byte(nil), chunks...)
+	zero := wideChunk()
+	for width := 1; width < max(limit, len(chunks)); width <<= 1 {
+		if len(layer)%2 == 1 {
+			layer = append(layer, zero)
+		}
+		next := make([][]byte, len(layer)/2)
+		for i := range next {
+			next[i] = dummyhash.Sum(append(bytes.Clone(layer[2*i]), layer[2*i+1]...))
+		}
+		layer = next
+		zero = dummyhash.Sum(append(bytes.Clone(zero), zero...))
+	}
+	if len(layer) == 0 {
+		return zero
+	}
+	return layer[0]
+}
+
+// wideMixIn mixes a length into a root.
+func wideMixIn(root []byte, length byte) []byte {
+	return dummyhash.Sum(append(bytes.Clone(root), wideChunk(length)...))
+}
+
+// wideHashContainer has a field of every way a chunk size shows in a tree.
+type wideHashContainer struct {
+	A uint64
+	B [40]byte    // one chunk as it is
+	C [48]byte    // two chunks
+	D []uint64    `ssz-max:"12"`                      // five values a chunk
+	E [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`  // two values a chunk, eight bytes left empty
+	F [][4]uint64 `ssz-type:"?,uint256" ssz-size:"3"` // one value a chunk
+	G []byte      `ssz-type:"bitlist" ssz-max:"700"`  // 320 bits a chunk
+	H [][40]byte  `ssz-max:"4"`                       // elements of one chunk each
+	I [][32]byte  `ssz-max:"4"`                       // elements below one chunk
+	J []uint16    `ssz-type:"progressive-list"`       // twenty values a chunk
+}
+
+func newWideHashContainer() *wideHashContainer {
+	v := &wideHashContainer{
+		A: 0x0102030405060708,
+		D: []uint64{1, 2, 3, 4, 5, 6, 7},
+		E: [][2]uint64{{1, 2}, {3, 4}, {5, 6}},
+		F: [][4]uint64{{1}, {2}, {3}},
+		G: []byte{0xff, 0xff, 0x03},
+		H: [][40]byte{{1}, {2, 39: 9}},
+		I: [][32]byte{{7}, {8}, {9}},
+	}
+	for i := range v.B {
+		v.B[i] = byte(i + 1)
+	}
+	for i := range v.C {
+		v.C[i] = byte(0x80 + i)
+	}
+	for i := uint16(0); i < 45; i++ {
+		v.J = append(v.J, i+1)
+	}
+	return v
+}
+
+// wideHashContainerRoot is the root of newWideHashContainer under a hash of
+// 40-byte chunks, merkleized by hand.
+func wideHashContainerRoot() []byte {
+	v := newWideHashContainer()
+	le := binary.LittleEndian
+	words := func(values ...uint64) []byte {
+		var out []byte
+		for _, value := range values {
+			out = le.AppendUint64(out, value)
+		}
+		return out
+	}
+
+	var j [3][]byte
+	for i, value := range v.J {
+		j[i/20] = le.AppendUint16(j[i/20], value)
+	}
+	// Progressive: one chunk, then up to four, each the left child of the rest.
+	progressive := dummyhash.Sum(append(wideChunk(j[0]...),
+		dummyhash.Sum(append(wideTree(4, wideChunk(j[1]...), wideChunk(j[2]...)), wideChunk()...))...))
+
+	return wideTree(16,
+		wideChunk(words(v.A)...),
+		v.B[:],
+		wideTree(2, v.C[:40], wideChunk(v.C[40:]...)),
+		wideMixIn(wideTree(3, wideChunk(words(1, 2, 3, 4, 5)...), wideChunk(words(6, 7)...)), 7),
+		wideMixIn(wideTree(3, wideChunk(words(1, 2, 3, 4)...), wideChunk(words(5, 6)...)), 3),
+		wideTree(3, wideChunk(words(1)...), wideChunk(words(2)...), wideChunk(words(3)...)),
+		wideMixIn(wideTree(3, wideChunk(0xff, 0xff, 0x01)), 17),
+		wideMixIn(wideTree(4, v.H[0][:], v.H[1][:]), 2),
+		wideMixIn(wideTree(4, wideChunk(7), wideChunk(8), wideChunk(9)), 3),
+		wideMixIn(progressive, 45),
+	)
+}
+
+// A value is merkleized in chunks of the size of its hash algorithm: its root
+// is one chunk, HashTreeRootTo returns it whatever its size, and HashTreeRoot
+// returns the 32 bytes of a hash of 32-byte chunks and refuses any other.
+func TestHashTreeRootTo(t *testing.T) {
+	value := newWideHashContainer()
+	want := wideHashContainerRoot()
+	wide := WithHashAlgorithm(wideHash)
+
+	engines := map[string]*DynSsz{
+		"reflection":          NewDynSsz(nil),
+		"native":              NewDynSsz(nil, WithNoFastHash()),
+		"instance default":    NewDynSsz(nil, WithDefaultHashAlgorithm(wideHash)),
+		"extended types":      NewDynSsz(nil, WithExtendedTypes()),
+		"without delegation":  NewDynSsz(nil, WithNoDelegation(), WithNoFastSsz()),
+		"with verbose logger": NewDynSsz(nil, WithVerbose(), WithLogCb(func(string, ...any) {})),
+	}
+	for name, ds := range engines {
+		root, err := ds.HashTreeRootTo(value, []byte{0xee}, wide)
+		if err != nil || !bytes.Equal(root, append([]byte{0xee}, want...)) {
+			t.Errorf("%s: root %x, %v; want %x", name, root, err, want)
+		}
+		if root32, rootErr := ds.HashTreeRoot(value, wide); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) || root32 != [32]byte{} {
+			t.Errorf("%s: 32-byte root %x, %v; want ErrChunkSizeMismatch", name, root32, rootErr)
+		}
+
+		tree, err := ds.GetTree(value, wide)
+		if err != nil || !bytes.Equal(tree.Hash(), want) {
+			t.Fatalf("%s: tree root %x, %v; want %x", name, tree.Hash(), err, want)
+		}
+		// Field B is the chunk it is, at the second of sixteen leaves.
+		proof, err := tree.Prove(17)
+		if err != nil || !bytes.Equal(proof.Leaf, value.B[:]) {
+			t.Fatalf("%s: proof of field B holds %x, %v", name, proof.Leaf, err)
+		}
+		if ok, verifyErr := treeproof.VerifyProof(want, proof, treeproof.WithAlgorithm(wideHash)); verifyErr != nil || !ok {
+			t.Errorf("%s: proof of field B verified = %v, %v", name, ok, verifyErr)
+		}
+
+		// A walker of the algorithm takes the walk, and one of another does not.
+		hh := hasher.NewHasherWithAlgorithm(wideHash)
+		if walkErr := ds.HashTreeRootWith(value, hh, wide); walkErr != nil {
+			t.Errorf("%s: HashTreeRootWith: %v", name, walkErr)
+		} else if walked, rootErr := hh.HashRootTo(nil); rootErr != nil || !bytes.Equal(walked, want) {
+			t.Errorf("%s: walked root %x, %v; want %x", name, walked, rootErr, want)
+		}
+		if walkErr := ds.HashTreeRootWith(value, hasher.NewHasher(), wide); !errors.Is(walkErr, sszutils.ErrHashAlgorithmMismatch) {
+			t.Errorf("%s: a SHA256 walker took the walk of another algorithm: %v", name, walkErr)
+		}
+	}
+
+	// The instance default is what a call without the option hashes with.
+	if root, err := engines["instance default"].HashTreeRootTo(value, nil); err != nil || !bytes.Equal(root, want) {
+		t.Errorf("instance default without the option: root %x, %v; want %x", root, err, want)
+	}
+
+	// Under SHA256 the root is the one HashTreeRoot returns.
+	ds := NewDynSsz(nil)
+	sha, err := ds.HashTreeRoot(value)
+	if err != nil {
+		t.Fatalf("HashTreeRoot: %v", err)
+	}
+	if root, rootErr := ds.HashTreeRootTo(value, nil); rootErr != nil || !bytes.Equal(root, sha[:]) {
+		t.Errorf("SHA256 root %x, %v; want %x", root, rootErr, sha)
+	}
+
+	// Failures leave the buffer as it is.
+	prefix := []byte{1, 2, 3}
+	if root, rootErr := ds.HashTreeRootTo(nil, prefix); rootErr == nil || !bytes.Equal(root, prefix) {
+		t.Errorf("nil source: root %x, %v", root, rootErr)
+	}
+	over := newWideHashContainer()
+	over.D = make([]uint64, 13)
+	if root, rootErr := ds.HashTreeRootTo(over, prefix, wide); rootErr == nil || !bytes.Equal(root, prefix) {
+		t.Errorf("list over its limit: root %x, %v", root, rootErr)
+	}
+	type unknownHash struct{ A uint64 }
+	sszutils.Annotate[unknownHash](`ssz-hash:"no-such-hash"`)
+	if root, rootErr := ds.HashTreeRootTo(&unknownHash{}, prefix); !errors.Is(rootErr, sszutils.ErrInvalidTag) || !bytes.Equal(root, prefix) {
+		t.Errorf("unregistered hash: root %x, %v", root, rootErr)
+	}
+	if _, rootErr := ds.HashTreeRoot(&unknownHash{}); !errors.Is(rootErr, sszutils.ErrInvalidTag) {
+		t.Errorf("unregistered hash: 32-byte root: %v", rootErr)
+	}
+}
+
+// wideHashDeclared declares the hash of 40-byte chunks for its tree.
+type wideHashDeclared struct {
+	A uint64
+	B []uint64 `ssz-max:"12"`
+}
+
+var _ = sszutils.Annotate[wideHashDeclared](`ssz-hash:"dummy-320"`)
+
+// A type that declares a hash of another chunk size is merkleized with it
+// without an option, and has no 32-byte root.
+func TestHashTreeRootToDeclaredHash(t *testing.T) {
+	value := &wideHashDeclared{A: 9, B: []uint64{1, 2, 3, 4, 5, 6}}
+	le := binary.LittleEndian
+	first := le.AppendUint64(le.AppendUint64(le.AppendUint64(le.AppendUint64(le.AppendUint64(nil, 1), 2), 3), 4), 5)
+	want := wideTree(2,
+		wideChunk(9),
+		wideMixIn(wideTree(3, wideChunk(first...), wideChunk(6)), 6),
+	)
+
+	ds := NewDynSsz(nil)
+	if root, err := ds.HashTreeRootTo(value, nil); err != nil || !bytes.Equal(root, want) {
+		t.Errorf("root %x, %v; want %x", root, err, want)
+	}
+	if _, err := ds.HashTreeRoot(value); !errors.Is(err, sszutils.ErrChunkSizeMismatch) {
+		t.Errorf("32-byte root: %v; want ErrChunkSizeMismatch", err)
+	}
+	if root, err := ds.HashTreeRoot(value, WithHashAlgorithm(hasher.SHA256)); err != nil || root == [32]byte{} {
+		t.Errorf("SHA256 root by the call option: %x, %v", root, err)
 	}
 }

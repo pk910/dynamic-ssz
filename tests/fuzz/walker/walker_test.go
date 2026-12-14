@@ -9,6 +9,8 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/treeproof"
 )
 
@@ -42,6 +44,43 @@ func runSeeds(t *testing.T, from, to int64) {
 					seed, k-1, prog[k-1], err, String(full))
 			}
 		}
+	}
+}
+
+// The walkers agree under every chunk size: on chunks every value size
+// divides, as those of 32 and 64 bytes, and on chunks that packed values of
+// some size do not fill evenly, as those of 36, 40 and 48 bytes. The programs
+// are the ones of TestWalkerParity, written as code for any chunk size is.
+func TestWalkerParityChunkSizes(t *testing.T) {
+	t.Parallel()
+	for _, chunk := range []int{36, 40, 48, 64} {
+		alg, err := hasher.AlgorithmFor(dummyhash.Pairs(chunk), chunk)
+		if err != nil {
+			t.Fatalf("AlgorithmFor: %v", err)
+		}
+		t.Run(fmt.Sprintf("chunk%d", chunk), func(t *testing.T) {
+			t.Parallel()
+			roots := 0
+			for seed := int64(0); seed < 400; seed++ {
+				prog, openAfter := GenerateWithScopes(rand.New(rand.NewSource(seed)))
+				prog = Sized(prog, openAfter)
+				for k := 1; k <= len(prog); k++ {
+					full := append(append([]Op(nil), prog[:k]...), CloseScopes(openAfter[k-1])...)
+					if err := CompareWith(alg, full); err != nil {
+						t.Fatalf("seed %d, after step %d (%s): %v\nprogram:\n%s",
+							seed, k-1, prog[k-1], err, String(full))
+					}
+				}
+				if root, err := Run(hasher.NewHasherWithAlgorithm(alg), prog, nil); err == nil && len(root) == chunk {
+					roots++
+				}
+			}
+			// The programs have to reach roots, or the comparison says nothing
+			// about the trees.
+			if roots < 100 {
+				t.Errorf("only %d of 400 programs have a root", roots)
+			}
+		})
 	}
 }
 

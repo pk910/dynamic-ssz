@@ -51,6 +51,24 @@ func TestReferenceOracleChecksClassicSchema(t *testing.T) {
 		t.Fatalf("unsupported kind: ok %v, detail %q; want a reported panic", ok, detail)
 	}
 
+	for i, wideHash := range wideHashes {
+		tree := oracleWide[i]
+		wideRoot, wideErr := ds.HashTreeRootTo(value, nil, dynssz.WithHashAlgorithm(wideHash))
+		if wideErr != nil || len(wideRoot) != tree.chunk {
+			t.Fatalf("root of %d byte chunks: %x, %v", tree.chunk, wideRoot, wideErr)
+		}
+		if detail, ok := referenceWideHashCheck(value, tree, wideRoot); !ok {
+			t.Fatalf("reference check of %d byte chunks failed: %s", tree.chunk, detail)
+		}
+		wideRoot[0] ^= 1
+		if _, ok := referenceWideHashCheck(value, tree, wideRoot); ok {
+			t.Fatalf("a changed root passed the reference check of %d byte chunks", tree.chunk)
+		}
+		if detail, ok := referenceWideHashCheck(make(chan int), tree, wideRoot); ok || !strings.Contains(detail, "panic") {
+			t.Fatalf("unsupported kind: ok %v, detail %q; want a reported panic", ok, detail)
+		}
+	}
+
 	bad := append([]byte(nil), wantEncoding...)
 	bad[len(bad)-1] ^= 1
 	if _, supported, ok := referenceCheck(value, bad, root); !supported || ok {

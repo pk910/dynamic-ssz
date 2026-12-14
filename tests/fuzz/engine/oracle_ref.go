@@ -6,6 +6,7 @@ package engine
 // official ethereum/ssz-specs vectors cover progressive types and unions.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
@@ -15,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 )
 
 type oracleTag struct {
@@ -241,28 +243,54 @@ func oracleOffsets(count int, item func(int) []byte) []byte {
 	return out
 }
 
-func oracleHTR(value reflect.Value, tag oracleTag, hash oracleHash) [32]byte {
+// oracleTree is the hash a tree is merkleized with: the function that
+// compresses one pair of chunks into one, and the size of a chunk, which is
+// the size of every node, leaf and root.
+type oracleTree struct {
+	hash  func(pair []byte) []byte
+	chunk int
+}
+
+// The trees the oracle merkleizes with: the SHA256 of the specification, a
+// second hash of the same chunk size, and stand-in hashes of chunks that hold
+// five packed uint64 values (40 bytes) and four and a rest (36 bytes).
+var (
+	oracleSHA256 = oracleTree{chunk: 32, hash: func(pair []byte) []byte {
+		sum := sha256.Sum256(pair)
+		return sum[:]
+	}}
+	oracleSHA512256 = oracleTree{chunk: 32, hash: func(pair []byte) []byte {
+		sum := sha512.Sum512_256(pair)
+		return sum[:]
+	}}
+	oracleWide = []oracleTree{
+		{chunk: 40, hash: dummyhash.Sum},
+		{chunk: 36, hash: dummyhash.Sum},
+	}
+)
+
+func oracleHTR(value reflect.Value, tag oracleTag, tree oracleTree) []byte {
 	value = oracleDeref(value)
 	switch value.Kind() {
 	case reflect.Bool, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		var root [32]byte
-		copy(root[:], oracleMarshal(value, tag))
+		root := make([]byte, tree.chunk)
+		copy(root, oracleMarshal(value, tag))
 		return root
 	case reflect.Array, reflect.Slice:
-		return oracleCollectionHTR(value, tag, hash)
+		return oracleCollectionHTR(value, tag, tree)
 	case reflect.Struct:
-		roots := make([][32]byte, value.NumField())
+		roots := make([][]byte, value.NumField())
 		for i := range roots {
 			fieldTag, _ := parseOracleTag(value.Type().Field(i).Tag)
-			roots[i] = oracleHTR(value.Field(i), fieldTag, hash)
+			roots[i] = oracleHTR(value.Field(i), fieldTag, tree)
 		}
-		return oracleMerkleize(roots, len(roots), hash)
+		return oracleMerkleize(roots, len(roots), tree)
 	default:
 		panic("unsupported reference kind: " + value.Kind().String())
 	}
 }
 
-func oracleCollectionHTR(value reflect.Value, tag oracleTag, hash oracleHash) [32]byte {
+func oracleCollectionHTR(value reflect.Value, tag oracleTag, tree oracleTree) []byte {
 	elem := value.Type().Elem()
 	isVector := value.Kind() == reflect.Array || (len(tag.size) > 0 && tag.size[0] >= 0)
 	limit := value.Len()
@@ -273,20 +301,21 @@ func oracleCollectionHTR(value reflect.Value, tag oracleTag, hash oracleHash) [3
 		limit = tag.max[0]
 	}
 
-	var root [32]byte
+	var root []byte
 	if oracleBasic(elem.Kind()) {
-		chunks := oracleChunkify(oracleMarshal(value, tag))
-		limitChunks := (limit*oracleBasicSize(elem.Kind()) + 31) / 32
-		root = oracleMerkleize(chunks, limitChunks, hash)
+		// A chunk holds as many whole values as fit it.
+		perChunk := tree.chunk / oracleBasicSize(elem.Kind())
+		chunks := oraclePack(oracleMarshal(value, tag), oracleBasicSize(elem.Kind()), tree.chunk)
+		root = oracleMerkleize(chunks, (limit+perChunk-1)/perChunk, tree)
 	} else {
-		roots := make([][32]byte, value.Len())
+		roots := make([][]byte, value.Len())
 		for i := range roots {
-			roots[i] = oracleHTR(value.Index(i), tag.shift(), hash)
+			roots[i] = oracleHTR(value.Index(i), tag.shift(), tree)
 		}
-		root = oracleMerkleize(roots, limit, hash)
+		root = oracleMerkleize(roots, limit, tree)
 	}
 	if !isVector {
-		root = oracleMixIn(root, uint64(value.Len()), hash)
+		root = oracleMixIn(root, uint64(value.Len()), tree)
 	}
 	return root
 }
@@ -310,16 +339,8 @@ func oracleBasicSize(kind reflect.Kind) int {
 	}
 }
 
-// oracleHash compresses one pair of chunks.
-type oracleHash func(pair []byte) [32]byte
-
-// oracleSHA512256 is the oracle's second hash, SHA-512/256: roots under it
-// show that a value is merkleized with the algorithm a call names.
-func oracleSHA512256(pair []byte) [32]byte {
-	return sha512.Sum512_256(pair)
-}
-
-// secondHash is the Algorithm of the oracle's second hash.
+// secondHash is the Algorithm of the oracle's second hash, SHA-512/256: roots
+// under it show that a value is merkleized with the algorithm a call names.
 var secondHash = func() *hasher.Algorithm {
 	alg, err := hasher.AlgorithmFor(func(dst, input []byte) error {
 		for i := 0; i+64 <= len(input); i += 64 {
@@ -334,39 +355,58 @@ var secondHash = func() *hasher.Algorithm {
 	return alg
 }()
 
-func oracleChunkify(data []byte) [][32]byte {
-	chunks := make([][32]byte, (len(data)+31)/32)
+// wideHashes are the Algorithms of the oracle's stand-in hashes of other
+// chunk sizes, in the order of oracleWide.
+var wideHashes = func() []*hasher.Algorithm {
+	algs := make([]*hasher.Algorithm, len(oracleWide))
+	for i, tree := range oracleWide {
+		alg, err := hasher.AlgorithmFor(dummyhash.Pairs(tree.chunk), tree.chunk)
+		if err != nil {
+			panic(err)
+		}
+		algs[i] = alg
+	}
+	return algs
+}()
+
+// oraclePack cuts the serialization of basic values of size bytes each into
+// chunks: a chunk holds as many whole values as fit it and is zero up to its
+// end.
+func oraclePack(data []byte, size, chunk int) [][]byte {
+	held := chunk / size * size
+	chunks := make([][]byte, (len(data)+held-1)/held)
 	for i := range chunks {
-		copy(chunks[i][:], data[i*32:min(len(data), (i+1)*32)])
+		chunks[i] = make([]byte, chunk)
+		copy(chunks[i], data[i*held:min(len(data), (i+1)*held)])
 	}
 	return chunks
 }
 
-func oracleMerkleize(chunks [][32]byte, limit int, hash oracleHash) [32]byte {
+func oracleMerkleize(chunks [][]byte, limit int, tree oracleTree) []byte {
 	count := max(len(chunks), limit)
 	width := 1
 	for width < count {
 		width <<= 1
 	}
-	nodes := make([][32]byte, width)
+	nodes := make([][]byte, width)
 	copy(nodes, chunks)
+	for i := len(chunks); i < width; i++ {
+		nodes[i] = make([]byte, tree.chunk)
+	}
 	for width > 1 {
 		for i := 0; i < width/2; i++ {
-			var pair [64]byte
-			copy(pair[:32], nodes[2*i][:])
-			copy(pair[32:], nodes[2*i+1][:])
-			nodes[i] = hash(pair[:])
+			nodes[i] = tree.hash(append(append(make([]byte, 0, 2*tree.chunk), nodes[2*i]...), nodes[2*i+1]...))
 		}
 		width /= 2
 	}
 	return nodes[0]
 }
 
-func oracleMixIn(root [32]byte, length uint64, hash oracleHash) [32]byte {
-	var pair [64]byte
-	copy(pair[:32], root[:])
-	binary.LittleEndian.PutUint64(pair[32:40], length)
-	return hash(pair[:])
+func oracleMixIn(root []byte, length uint64, tree oracleTree) []byte {
+	pair := make([]byte, 2*tree.chunk)
+	copy(pair, root)
+	binary.LittleEndian.PutUint64(pair[tree.chunk:], length)
+	return tree.hash(pair)
 }
 
 // referenceCheck returns supported=false when the independent oracle does not
@@ -388,8 +428,8 @@ func referenceCheck(value any, encoded []byte, root [32]byte) (detail string, su
 	if !reflect.DeepEqual(wantBytes, encoded) {
 		return fmt.Sprintf("marshal: dynssz=%x reference=%x", encoded, wantBytes), true, false
 	}
-	wantRoot := oracleHTR(rv, oracleTag{}, sha256.Sum256)
-	if wantRoot != root {
+	wantRoot := oracleHTR(rv, oracleTag{}, oracleSHA256)
+	if !bytes.Equal(wantRoot, root[:]) {
 		return fmt.Sprintf("root: dynssz=%x reference=%x", root, wantRoot), true, false
 	}
 	return "", true, true
@@ -405,8 +445,24 @@ func referenceSecondHashCheck(value any, root [32]byte) (detail string, ok bool)
 		}
 	}()
 	wantRoot := oracleHTR(reflect.ValueOf(value), oracleTag{}, oracleSHA512256)
-	if wantRoot != root {
+	if !bytes.Equal(wantRoot, root[:]) {
 		return fmt.Sprintf("second hash root: dynssz=%x reference=%x", root, wantRoot), false
+	}
+	return "", true
+}
+
+// referenceWideHashCheck compares a root under one of the oracle's hashes of
+// another chunk size, of a schema the oracle models, with the oracle's own.
+func referenceWideHashCheck(value any, tree oracleTree, root []byte) (detail string, ok bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			detail = fmt.Sprintf("reference oracle panic: %v", recovered)
+			ok = false
+		}
+	}()
+	wantRoot := oracleHTR(reflect.ValueOf(value), oracleTag{}, tree)
+	if !bytes.Equal(wantRoot, root) {
+		return fmt.Sprintf("root of %d byte chunks: dynssz=%x reference=%x", tree.chunk, root, wantRoot), false
 	}
 	return "", true
 }

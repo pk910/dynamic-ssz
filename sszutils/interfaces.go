@@ -11,6 +11,8 @@
 // with fastssz and dynamic SSZ implementations.
 package sszutils
 
+import "math/bits"
+
 // FastsszValueMarshaler is the interface implemented by types that marshal
 // themselves into a buffer of their own.
 type FastsszValueMarshaler interface {
@@ -162,14 +164,97 @@ const (
 	// is combined with the shape (TreeTypeBinary|TreeTypePacked). Inside a
 	// packed scope the walker's Put* methods append the value's packed bytes
 	// instead of a padded chunk; the scope pads the trailing chunk itself.
+	//
+	// A chunk holds as many whole values as fit it, so a walker has to know
+	// the size of the values to lay them out: PackedTreeType names it. A
+	// packed scope without a size is one of chunks of DefaultChunkSize bytes,
+	// which every basic value size divides; a walker of another chunk size
+	// refuses it.
 	TreeTypePacked TreeType = 0x80
+
+	// treeTypeSizeMask holds the size of the values of a packed scope: the
+	// bit length of the size, which is a power of two, and 0 for none.
+	treeTypeSizeMask TreeType = 0x70
 )
+
+// treeTypeSizeShift is the position of treeTypeSizeMask in a TreeType.
+const treeTypeSizeShift = 4
+
+// DefaultChunkSize is the chunk size of the SHA256 merkleization of the
+// consensus specification, and of a hash walker that reports none.
+const DefaultChunkSize = 32
+
+// PackedTreeType returns the flags of a scope that packs basic values of size
+// bytes each, to be combined with the shape of the scope
+// (TreeTypeBinary|PackedTreeType(8)). The size is a power of two of up to 64
+// bytes; any other size gives TreeTypePacked without a size.
+func PackedTreeType(size int) TreeType {
+	if size <= 0 || size > 64 || size&(size-1) != 0 {
+		return TreeTypePacked
+	}
+
+	return TreeTypePacked | TreeType(bits.Len8(uint8(size)))<<treeTypeSizeShift
+}
+
+// PackedSize returns the size in bytes of the values a packed scope of this
+// type holds, and 0 for a scope that names none.
+func (t TreeType) PackedSize() int {
+	if t&TreeTypePacked == 0 || t&treeTypeSizeMask == 0 {
+		return 0
+	}
+
+	return 1 << ((t&treeTypeSizeMask)>>treeTypeSizeShift - 1)
+}
+
+// Shape returns the tree shape of the scope without its packing flags.
+func (t TreeType) Shape() TreeType {
+	return t &^ (TreeTypePacked | treeTypeSizeMask)
+}
+
+// ChunkSizer is implemented by hash walkers that report the size of the
+// chunks they hash: of every node, leaf and root of their tree. A walker
+// without it hashes chunks of DefaultChunkSize bytes.
+type ChunkSizer interface {
+	ChunkSize() int
+}
+
+// RootAppender is implemented by hash walkers that hand their root out as
+// bytes, whatever its size: HashRoot of the HashWalker interface returns a
+// 32-byte root and reports ErrChunkSizeMismatch for a walker of another chunk
+// size.
+type RootAppender interface {
+	HashRootTo(buf []byte) ([]byte, error)
+}
+
+// HashRootTo appends the root of the given walker, one chunk, to buf and
+// returns the extended slice. A walker that is no RootAppender answers with
+// its 32-byte HashRoot. On an error buf is returned as it is.
+func HashRootTo(hw HashWalker, buf []byte) ([]byte, error) {
+	if appender, ok := hw.(RootAppender); ok {
+		return appender.HashRootTo(buf)
+	}
+	root, err := hw.HashRoot()
+	if err != nil {
+		return buf, err
+	}
+
+	return append(buf, root[:]...), nil
+}
+
+// ChunkSizeOf returns the size of the chunks the given walker hashes.
+func ChunkSizeOf(hw HashWalker) int {
+	if sizer, ok := hw.(ChunkSizer); ok {
+		return sizer.ChunkSize()
+	}
+
+	return DefaultChunkSize
+}
 
 // HashWalker is our own interface that mirrors fastssz.HashWalker
 // This allows us to avoid importing fastssz directly while still being
 // compatible with types that implement HashTreeRootWith
 type HashWalker interface {
-	// Hash returns the last 32 bytes of the walker's state: the latest hash
+	// Hash returns the last chunk of the walker's state: the latest hash
 	// generated during merkleize, or bytes appended since that are not
 	// merkleized yet; deferred reductions are completed first. The returned
 	// slice is only valid until the next walker operation.

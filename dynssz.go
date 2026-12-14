@@ -1180,7 +1180,10 @@ func (d *DynSsz) unmarshalSSZReader(target any, decoder *sszutils.StreamDecoder,
 // without dynamic fields, it automatically delegates to fastssz's HashTreeRoot method when available.
 //
 // The root is computed with SHA256 unless the instance or the call names
-// another hash algorithm (WithDefaultHashAlgorithm, WithHashAlgorithm).
+// another hash algorithm (WithDefaultHashAlgorithm, WithHashAlgorithm). A
+// hash algorithm whose chunks are not 32 bytes has no root this method can
+// return: it fails with sszutils.ErrChunkSizeMismatch, and HashTreeRootTo
+// returns the root of any size.
 //
 // Parameters:
 //   - source: Any Go value for which to compute the hash tree root
@@ -1209,14 +1212,17 @@ func (d *DynSsz) unmarshalSSZReader(target any, decoder *sszutils.StreamDecoder,
 //	    log.Fatal("Failed to compute root:", err)
 //	}
 //	fmt.Printf("Block root: %x\n", root)
-func (d *DynSsz) HashTreeRoot(source any, opts ...CallOption) ([32]byte, error) {
+func (d *DynSsz) HashTreeRoot(source any, opts ...CallOption) (root [32]byte, err error) {
 	if source == nil {
-		return [32]byte{}, sszutils.NewSszError(sszutils.ErrInvalidValueRange, "source must not be nil")
+		return root, sszutils.NewSszError(sszutils.ErrInvalidValueRange, "source must not be nil")
 	}
 	cfg := applyCallOptions(opts)
 	alg, err := d.hashAlgorithm(source, cfg)
 	if err != nil {
-		return [32]byte{}, err
+		return root, err
+	}
+	if chunk := alg.ChunkSize(); chunk != len(root) {
+		return root, sszutils.NewSszErrorf(sszutils.ErrChunkSizeMismatch, "the hash algorithm gives a root of %d bytes", chunk)
 	}
 	pool := alg.Pool()
 	hh := pool.Get()
@@ -1224,15 +1230,55 @@ func (d *DynSsz) HashTreeRoot(source any, opts ...CallOption) ([32]byte, error) 
 		pool.Put(hh)
 	}()
 
+	if walkErr := d.walkRoot(source, hh, cfg); walkErr != nil {
+		return root, walkErr
+	}
+
+	return hh.HashRoot()
+}
+
+// HashTreeRootTo computes the hash tree root of the given source object and
+// appends it to buf, returning the extended slice.
+//
+// It is HashTreeRoot for a root of any size: the root is one chunk of the
+// hash algorithm the value is merkleized with, which the instance, the call
+// (WithHashAlgorithm) or the type of the value (ssz-hash) names, and 32 bytes
+// for SHA256. On an error buf is returned as it is.
+//
+// Example:
+//
+//	root, err := ds.HashTreeRootTo(block, nil, dynssz.WithHashAlgorithm(alg))
+func (d *DynSsz) HashTreeRootTo(source any, buf []byte, opts ...CallOption) ([]byte, error) {
+	if source == nil {
+		return buf, sszutils.NewSszError(sszutils.ErrInvalidValueRange, "source must not be nil")
+	}
+	cfg := applyCallOptions(opts)
+	alg, err := d.hashAlgorithm(source, cfg)
+	if err != nil {
+		return buf, err
+	}
+
+	pool := alg.Pool()
+	hh := pool.Get()
+	defer func() {
+		pool.Put(hh)
+	}()
+
+	if walkErr := d.walkRoot(source, hh, cfg); walkErr != nil {
+		return buf, walkErr
+	}
+
+	return hh.HashRootTo(buf)
+}
+
+// walkRoot merkleizes source into a pooled hasher, which is gated into async
+// hashing when the instance asks for it.
+func (d *DynSsz) walkRoot(source any, hh *hasher.Hasher, cfg *callConfig) error {
 	if d.options.AsyncHashing {
 		hh.SetAsyncHashing(true)
 	}
 
-	if walkErr := d.hashTreeRootWith(source, hh, cfg); walkErr != nil {
-		return [32]byte{}, walkErr
-	}
-
-	return hh.HashRoot()
+	return d.hashTreeRootWith(source, hh, cfg)
 }
 
 // HashTreeRootWith computes the hash tree root of the given source object according to SSZ specifications.

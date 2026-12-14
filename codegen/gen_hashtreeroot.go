@@ -42,12 +42,41 @@ type hashTreeRootContext struct {
 	depthAware bool
 }
 
+// declaresOwnHash reports whether a type declares another hash than SHA256
+// with ssz-hash. The root of such a type is as wide as the chunks of that
+// hash, which only the hash registered under the name tells, so the type gets
+// root methods that return bytes next to the ones that return 32 of them.
+func declaresOwnHash(rootTypeDesc *ssztypes.TypeDescriptor) bool {
+	return rootTypeDesc.HashAlgorithm != "" && rootTypeDesc.HashAlgorithm != "sha256"
+}
+
+// appendRootToMethod emits an argument-less root method of a type that
+// declares a hash of its own, which appends the root to a buffer whatever its
+// size: name takes params ahead of the buffer and hashes through walk.
+func appendRootToMethod(codeBuilder *strings.Builder, hasherAlias string, rootTypeDesc *ssztypes.TypeDescriptor, typeName, name, params, doc, walk string) {
+	appendCode(codeBuilder, 0, "// %s appends the SSZ hash tree root of "+doc+".\n", name, typeName)
+	appendCode(codeBuilder, 0, "func (t %s) %s(%sbuf []byte) (root []byte, err error) {\n", typeName, name, params)
+	appendCode(codeBuilder, 1, "root = buf\n")
+	appendCode(codeBuilder, 1, "err = %s.%sfunc(hh sszutils.HashWalker) (err error) {\n", hasherAlias, withHasherOf(rootTypeDesc))
+	appendCode(codeBuilder, 2, "err = t.%s\n", walk)
+	appendCode(codeBuilder, 2, "if err == nil {\n")
+	if packedWordRoot(rootTypeDesc) {
+		appendCode(codeBuilder, 3, "hh.FillUpTo32()\n")
+	}
+	appendCode(codeBuilder, 3, "root, err = sszutils.HashRootTo(hh, buf)\n")
+	appendCode(codeBuilder, 2, "}\n")
+	appendCode(codeBuilder, 2, "return\n")
+	appendCode(codeBuilder, 1, "})\n")
+	appendCode(codeBuilder, 1, "return\n")
+	appendCode(codeBuilder, 0, "}\n\n")
+}
+
 // withHasherOf returns the hasher package call that runs the argument-less
 // root methods of a type: the SHA256 default, or the hash the type declares
 // with ssz-hash, looked up by its name.
 func withHasherOf(rootTypeDesc *ssztypes.TypeDescriptor) string {
-	if name := rootTypeDesc.HashAlgorithm; name != "" && name != "sha256" {
-		return fmt.Sprintf("WithNamedHasher(%q, ", name)
+	if declaresOwnHash(rootTypeDesc) {
+		return fmt.Sprintf("WithNamedHasher(%q, ", rootTypeDesc.HashAlgorithm)
 	}
 
 	return "WithDefaultHasher("
@@ -126,6 +155,10 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 		appendCode(codeBuilder, 1, "})\n")
 		appendCode(codeBuilder, 1, "return\n")
 		appendCode(codeBuilder, 0, "}\n\n")
+
+		if declaresOwnHash(rootTypeDesc) {
+			appendRootToMethod(codeBuilder, hasherAlias, rootTypeDesc, typeName, "HashTreeRootTo", "", "the %s to buf", "HashTreeRootWith(hh)")
+		}
 	}
 
 	if genStaticFn {
@@ -166,6 +199,11 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 		appendCode(codeBuilder, 1, "})\n")
 		appendCode(codeBuilder, 1, "return\n")
 		appendCode(codeBuilder, 0, "}\n\n")
+
+		if declaresOwnHash(rootTypeDesc) {
+			appendRootToMethod(codeBuilder, hasherAlias, rootTypeDesc, typeName, "HashTreeRootDynTo", "ds sszutils.DynamicSpecs, ",
+				"the %s to buf using dynamic specifications", "HashTreeRootWithDyn(ds, hh)")
+		}
 	}
 
 	if genDynamicFn {
@@ -587,9 +625,10 @@ func (ctx *hashTreeRootContext) hashOptional(desc *ssztypes.TypeDescriptor, varN
 		}
 		ctx.appendCode(indent, "if %s == 0 {\n\treturn %s\n}\n", sizeVar, typePath.getErrorWith(`sszutils.NewSszErrorf(sszutils.ErrInvalidConstraint, "optional-list element size resolved to 0")`))
 	}
-	packed := packedElemSize(desc.ElemDesc) > 0
+	packedSize := packedElemSize(desc.ElemDesc)
+	packed := packedSize > 0
 	ctx.appendCode(indent, "{\n")
-	ctx.appendCode(indent+1, "idx := hh.StartTree(%s)\n", treeTypeExpr(sszutils.TreeTypeBinary, packed))
+	ctx.appendCode(indent+1, "idx := hh.StartTree(%s)\n", treeTypeExpr(sszutils.TreeTypeBinary, packedSize))
 	ctx.appendCode(indent+1, "optLen := uint64(0)\n")
 	ctx.appendCode(indent+1, "if %s != nil {\n", varName)
 	ctx.appendCode(indent+2, "optLen = 1\n")
@@ -874,10 +913,11 @@ func (ctx *hashTreeRootContext) hashVector(desc *ssztypes.TypeDescriptor, varNam
 		}
 	} else {
 		// Hash individual elements
-		packed := packedElemSize(desc.ElemDesc) > 0
+		packedSize := packedElemSize(desc.ElemDesc)
+		packed := packedSize > 0
 		if !pack {
 			// Start vector merkleization
-			ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(sszutils.TreeTypeBinary, packed))
+			ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(sszutils.TreeTypeBinary, packedSize))
 		}
 
 		valVar := ctx.getValVar()
@@ -1002,29 +1042,27 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 	}
 
 	// Start list merkleization. The chunk count of a packed list derives from
-	// the item size; a composite list is sized by the element limit itself.
-	itemSize := int(packedElemSize(desc.ElemDesc))
-	if itemSize == 0 {
-		itemSize = 32
-	}
+	// the item size and the chunk size of the walker; a composite list is
+	// sized by the element limit itself.
+	packedSize := packedElemSize(desc.ElemDesc)
 	treeType := sszutils.TreeTypeBinary
 	if desc.SszType == ssztypes.SszProgressiveListType {
 		treeType = sszutils.TreeTypeProgressive
 	}
-	packed := packedElemSize(desc.ElemDesc) > 0
+	packed := packedSize > 0
 
 	// Handle byte slices
 	switch {
 	case desc.GoTypeFlags&ssztypes.GoTypeFlagIsString != 0:
-		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, true))
+		packedSize = 1
+		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, packedSize))
 		ctx.appendCode(indent, "hh.AppendBytes32([]byte(%s))\n", getValueVar(true, ""))
-		itemSize = 1
 	case desc.GoTypeFlags&ssztypes.GoTypeFlagIsByteArray != 0:
-		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, true))
+		packedSize = 1
+		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, packedSize))
 		ctx.appendCode(indent, "hh.AppendBytes32(%s[:])\n", getValueVar(false, ""))
-		itemSize = 1
 	default:
-		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, packed))
+		ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(treeType, packedSize))
 
 		// Bulk uint64 list hashing; an element with a hash method of its own is
 		// walked one by one so the method is called.
@@ -1059,10 +1097,10 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 		ctx.appendCode(indent, "hh.MerkleizeProgressiveWithMixin(idx, vlen)\n")
 	case maxVar != "0":
 		addVlen()
-		if itemSize > 0 {
-			ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, vlen, sszutils.CalculateLimit(%s, vlen, %d))\n", maxVar, itemSize)
+		if packedSize > 0 {
+			ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, vlen, sszutils.PackedChunkLimit(sszutils.ChunkSizeOf(hh), %s, vlen, %d))\n", maxVar, packedSize)
 		} else {
-			ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, vlen, %s)\n", maxVar)
+			ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, vlen, sszutils.CalculateLimit(%s, vlen, 32))\n", maxVar)
 		}
 	default:
 		// No declared limit. SSZ has no root for such a list -- List[T, N] needs
@@ -1110,7 +1148,7 @@ func (ctx *hashTreeRootContext) hashBitlist(desc *ssztypes.TypeDescriptor, varNa
 	ctx.appendCode(indent, "\treturn %s\n", typePath.getErrorWith("sszutils.ErrBitlistNotTerminatedFn()"))
 	ctx.appendCode(indent, "}\n")
 
-	ctx.appendCode(indent, "idx := hh.StartTree(sszutils.TreeTypeNone)\n")
+	ctx.appendCode(indent, "idx := hh.StartTree(%s)\n", treeTypeExpr(sszutils.TreeTypeNone, 1))
 	hasherAlias := ctx.typePrinter.AddImport("github.com/pk910/dynamic-ssz/hasher", "hasher")
 	sizeVar := "size"
 	// Progressive bitlists must keep all-zero top chunks (the chunk count defines
@@ -1138,7 +1176,7 @@ func (ctx *hashTreeRootContext) hashBitlist(desc *ssztypes.TypeDescriptor, varNa
 	case desc.SszType == ssztypes.SszProgressiveBitlistType:
 		ctx.appendCode(indent, "hh.MerkleizeProgressiveWithMixin(idx, size)\n")
 	case maxVar != "":
-		ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, size, sszutils.CalculateBitlistLimit(%s))\n", maxVar)
+		ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, size, sszutils.BitlistChunkLimit(sszutils.ChunkSizeOf(hh), %s))\n", maxVar)
 	default:
 		// Bitlist[N] needs N to merkleize, so deriving the limit from the value
 		// is an extension; the parser flags it when extended types are off.
@@ -1148,7 +1186,7 @@ func (ctx *hashTreeRootContext) hashBitlist(desc *ssztypes.TypeDescriptor, varNa
 
 		// No explicit limit: derive it from the serialized bit length and mix
 		// in the length, matching the reflection path (buildRootFromBitlist).
-		ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, size, sszutils.CalculateBitlistLimit(uint64(len(%s))*8))\n", valueVar)
+		ctx.appendCode(indent, "hh.MerkleizeWithMixin(idx, size, sszutils.BitlistChunkLimit(sszutils.ChunkSizeOf(hh), uint64(len(%s))*8))\n", valueVar)
 	}
 
 	return nil
@@ -1231,14 +1269,17 @@ func packedElemSize(elemDesc *ssztypes.TypeDescriptor) int64 {
 }
 
 // treeTypeExpr spells the StartTree argument for a scope of the given shape,
-// with the packed flag when the scope packs its elements.
-func treeTypeExpr(shape sszutils.TreeType, packed bool) string {
+// with the packing flags when the scope packs values of packedSize bytes.
+func treeTypeExpr(shape sszutils.TreeType, packedSize int64) string {
 	name := "sszutils.TreeTypeBinary"
+	if shape == sszutils.TreeTypeNone {
+		name = "sszutils.TreeTypeNone"
+	}
 	if shape == sszutils.TreeTypeProgressive {
 		name = "sszutils.TreeTypeProgressive"
 	}
-	if packed {
-		return name + " | sszutils.TreeTypePacked"
+	if packedSize > 0 {
+		return fmt.Sprintf("%s | sszutils.PackedTreeType(%d)", name, packedSize)
 	}
 	return name
 }

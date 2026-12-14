@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
@@ -523,7 +524,7 @@ func TestWrapperPutMethods(t *testing.T) {
 
 		expected := make([]byte, 32)
 		expected[0] = 1
-		if !bytes.Equal(nodeAt(w, 0).n.value[:], expected) {
+		if !bytes.Equal(nodeBytes(nodeAt(w, 0).n), expected) {
 			t.Error("PutBool value mismatch")
 		}
 	})
@@ -902,7 +903,7 @@ func TestWrapperRegionLeaves(t *testing.T) {
 		if len(leaves) != 1 {
 			t.Fatalf("32 bytes gave %d leaves, want 1", len(leaves))
 		}
-		if !bytes.Equal(leaves[0].value[:], data) {
+		if !bytes.Equal(nodeBytes(leaves[0]), data) {
 			t.Error("leaf value mismatch")
 		}
 	})
@@ -951,7 +952,7 @@ func TestWrapperRegionLeaves(t *testing.T) {
 		want := map[int][]byte{0: a, 2: b[:32], 3: append(b[32:40:40], make([]byte, 24)...)}
 		for k, chunk := range want {
 			leaf := leaves[k]
-			if leaf == nil || leaf.left != nil || leaf.right != nil || leaf.isEmpty || !bytes.Equal(leaf.value[:], chunk) {
+			if leaf == nil || leaf.left != nil || leaf.right != nil || isPadding(leaf) || !bytes.Equal(nodeBytes(leaf), chunk) {
 				t.Fatalf("leaf %d does not hold its chunk", k)
 			}
 		}
@@ -961,7 +962,7 @@ func TestWrapperRegionLeaves(t *testing.T) {
 
 		// Leaves hold copies: reusing the buffer must not change them.
 		clear(w.buf)
-		if !bytes.Equal(leaves[0].value[:], a) || !bytes.Equal(leaves[2].value[:], b[:32]) {
+		if !bytes.Equal(nodeBytes(leaves[0]), a) || !bytes.Equal(nodeBytes(leaves[2]), b[:32]) {
 			t.Error("a leaf aliases the wrapper buffer")
 		}
 	})
@@ -2206,5 +2207,215 @@ func TestUndeclaredScopeClosedProgressiveStillWorks(t *testing.T) {
 				t.Errorf("index=%v cadence=%d moved the root: %x, want %x", useIndex, cadence, got, base)
 			}
 		}
+	}
+}
+
+// chunkAlgorithm returns the Algorithm of the dummy hash of the given chunk
+// size.
+func chunkAlgorithm(t *testing.T, chunk int) *hasher.Algorithm {
+	t.Helper()
+	alg, err := hasher.AlgorithmFor(dummyhash.Pairs(chunk), chunk)
+	if err != nil {
+		t.Fatalf("AlgorithmFor: %v", err)
+	}
+	return alg
+}
+
+// chunkSizeWalk writes a value of every shape a tree has: basic fields, byte
+// values of one and of several chunks, packed lists and vectors whose values
+// fill a chunk evenly or not, a list of containers, bitlists and a
+// progressive container.
+func chunkSizeWalk(hh sszutils.HashWalker) {
+	chunk := sszutils.ChunkSizeOf(hh)
+	root := hh.StartTree(sszutils.TreeTypeNone)
+	hh.PutUint64(0x1122334455667788)
+	hh.PutBool(true)
+	hh.PutBytes(bytes.Repeat([]byte{0xab}, 20))
+	hh.PutBytes(bytes.Repeat([]byte{0xcd}, 48))
+	hh.PutBytes(bytes.Repeat([]byte{0xef}, 96))
+
+	list := hh.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+	for i := uint64(0); i < 13; i++ {
+		hh.AppendUint64(i + 1)
+	}
+	hh.MerkleizeWithMixin(list, 13, sszutils.PackedChunkLimit(chunk, 64, 13, 8))
+
+	wide := hh.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(16))
+	for i := 0; i < 7; i++ {
+		hh.Append(bytes.Repeat([]byte{byte(i + 1)}, 16))
+	}
+	hh.Merkleize(wide)
+
+	elements := hh.StartTree(sszutils.TreeTypeBinary)
+	for i := uint64(0); i < 5; i++ {
+		elem := hh.StartTree(sszutils.TreeTypeNone)
+		hh.PutUint64(i)
+		hh.PutUint32(uint32(i) + 7)
+		hh.PutBytes(bytes.Repeat([]byte{byte(i)}, 32))
+		hh.Merkleize(elem)
+	}
+	hh.MerkleizeWithMixin(elements, 5, 16)
+
+	hh.PutBitlist([]byte{0xff, 0xff, 0x1f}, 2048)
+	hh.PutProgressiveBitlist(append(bytes.Repeat([]byte{0x5a}, 3*chunk), 0x01))
+	hh.PutUint64Array([]uint64{1, 2, 3, 4, 5, 6, 7}, 32)
+
+	progressive := hh.StartTree(sszutils.TreeTypeProgressive)
+	for i := uint64(0); i < 6; i++ {
+		hh.PutUint64(i + 100)
+	}
+	hh.MerkleizeProgressiveWithActiveFields(progressive, []byte{0x3f})
+	hh.Merkleize(root)
+}
+
+// A tree is built of chunks of the size of its Algorithm, and answers with
+// the root a hasher of that Algorithm gives for the same walk.
+func TestWrapperChunkSizes(t *testing.T) {
+	for _, chunk := range []int{32, 36, 40, 48, 64} {
+		alg := chunkAlgorithm(t, chunk)
+		hh := hasher.NewHasherWithAlgorithm(alg)
+		chunkSizeWalk(hh)
+		want, err := hh.HashRootTo(nil)
+		if err != nil {
+			t.Fatalf("chunk %d: hasher: %v", chunk, err)
+		}
+
+		w := NewWrapper(WithAlgorithm(alg))
+		if w.ChunkSize() != chunk {
+			t.Fatalf("chunk %d: wrapper reports %d", chunk, w.ChunkSize())
+		}
+		chunkSizeWalk(w)
+		if tail := w.Hash(); !bytes.Equal(tail, want) {
+			t.Errorf("chunk %d: Hash = %x, want %x", chunk, tail, want)
+		}
+		got, err := w.HashRootTo([]byte{0x01})
+		if err != nil || !bytes.Equal(got, append([]byte{0x01}, want...)) {
+			t.Errorf("chunk %d: HashRootTo = %x, %v; want %x", chunk, got, err, want)
+		}
+		root, err := w.HashRoot()
+		switch {
+		case chunk == 32 && (err != nil || !bytes.Equal(root[:], want)):
+			t.Errorf("chunk 32: HashRoot = %x, %v", root, err)
+		case chunk != 32 && (!errors.Is(err, sszutils.ErrChunkSizeMismatch) || root != [32]byte{}):
+			t.Errorf("chunk %d: HashRoot = %x, %v; want ErrChunkSizeMismatch", chunk, root, err)
+		}
+
+		tree, err := w.Root()
+		if err != nil {
+			t.Fatalf("chunk %d: Root: %v", chunk, err)
+		}
+		if hash := tree.Hash(); !bytes.Equal(hash, want) || len(tree.Value()) != chunk {
+			t.Errorf("chunk %d: tree hash %x, want %x", chunk, hash, want)
+		}
+	}
+}
+
+// A walk that is not finished has no root to append, and a failure of the
+// walk is what HashRoot reports for a tree of any chunk size.
+func TestWrapperRootToFailures(t *testing.T) {
+	w := NewWrapper(WithAlgorithm(chunkAlgorithm(t, 40)))
+	w.PutUint64(1)
+	w.PutUint64(2)
+	if root, err := w.HashRootTo([]byte{9}); err == nil || !bytes.Equal(root, []byte{9}) {
+		t.Errorf("HashRootTo of two chunks = %x, %v", root, err)
+	}
+
+	w = NewWrapper(WithAlgorithm(chunkAlgorithm(t, 40)))
+	idx := w.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+	w.AppendUint64(1)
+	w.Merkleize(idx)
+	if _, err := w.HashRoot(); !errors.Is(err, sszutils.ErrChunkSizeMismatch) {
+		t.Errorf("HashRoot after a refused scope: %v", err)
+	}
+
+	refusal := errors.New("refused")
+	failing, err := hasher.AlgorithmFor(func(dst, input []byte) error {
+		if len(input) == 80 && input[0] == 0x77 {
+			return refusal
+		}
+		return dummyhash.Pairs(40)(dst, input)
+	}, 40)
+	if err != nil {
+		t.Fatalf("AlgorithmFor: %v", err)
+	}
+	w = NewWrapper(WithAlgorithm(failing))
+	idx = w.StartTree(sszutils.TreeTypeNone)
+	w.PutUint8(0x77)
+	w.PutUint8(1)
+	w.Merkleize(idx)
+	if root, rootErr := w.HashRootTo(nil); !errors.Is(rootErr, refusal) || root != nil {
+		t.Errorf("HashRootTo of a refused tree = %x, %v", root, rootErr)
+	}
+}
+
+// A tree of another chunk size than 32 bytes refuses what code written for
+// 32-byte chunks hands it, as hasher.Hasher does: a packed scope that names
+// no value size, and a list reduced with a limit its scope does not vouch
+// for.
+func TestWrapperRefusesUnsizedWalks(t *testing.T) {
+	walks := map[string]func(hh sszutils.HashWalker){
+		"packed scope without a value size": func(hh sszutils.HashWalker) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+			hh.AppendUint64(1)
+			hh.Merkleize(idx)
+		},
+		"limit on a scope of no shape": func(hh sszutils.HashWalker) {
+			idx := hh.StartTree(sszutils.TreeTypeNone)
+			hh.PutUint64(1)
+			hh.MerkleizeWithMixin(idx, 1, 4)
+		},
+		"limit on a legacy scope": func(hh sszutils.HashWalker) {
+			idx := hh.Index()
+			hh.PutUint64(1)
+			hh.MerkleizeWithMixin(idx, 1, 4)
+		},
+		"limit without a scope": func(hh sszutils.HashWalker) {
+			idx := hh.CurrentIndex()
+			hh.PutUint64(1)
+			hh.MerkleizeWithMixin(idx, 1, 4)
+		},
+	}
+	for name, walk := range walks {
+		for _, chunk := range []int{32, 40} {
+			alg := chunkAlgorithm(t, chunk)
+			w := NewWrapper(WithAlgorithm(alg))
+			walk(w)
+			_, err := w.HashRootTo(nil)
+			hh := hasher.NewHasherWithAlgorithm(alg)
+			walk(hh)
+			_, hasherErr := hh.HashRootTo(nil)
+			switch {
+			case chunk == 32 && (err != nil || hasherErr != nil):
+				t.Errorf("%s, chunk 32: wrapper %v, hasher %v", name, err, hasherErr)
+			case chunk != 32 && (!errors.Is(err, sszutils.ErrChunkSizeMismatch) || !errors.Is(hasherErr, sszutils.ErrChunkSizeMismatch)):
+				t.Errorf("%s, chunk %d: wrapper %v, hasher %v; want ErrChunkSizeMismatch", name, chunk, err, hasherErr)
+			}
+		}
+	}
+}
+
+// Laying packed values out in chunks takes the subtree roots of the region
+// as the bytes the hasher holds there.
+func TestWrapperSpreadsOverSubtreeRoots(t *testing.T) {
+	alg := chunkAlgorithm(t, 40)
+	walk := func(hh sszutils.HashWalker) {
+		idx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(16))
+		hh.Append(bytes.Repeat([]byte{1}, 16))
+		inner := hh.StartTree(sszutils.TreeTypeNone)
+		hh.PutUint64(5)
+		hh.PutUint64(6)
+		hh.Merkleize(inner)
+		hh.Merkleize(idx)
+	}
+	hh := hasher.NewHasherWithAlgorithm(alg)
+	walk(hh)
+	want, err := hh.HashRootTo(nil)
+	if err != nil {
+		t.Fatalf("hasher: %v", err)
+	}
+	w := NewWrapper(WithAlgorithm(alg))
+	walk(w)
+	if got, rootErr := w.HashRootTo(nil); rootErr != nil || !bytes.Equal(got, want) {
+		t.Errorf("root %x, %v; want %x", got, rootErr, want)
 	}
 }

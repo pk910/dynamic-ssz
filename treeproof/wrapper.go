@@ -18,9 +18,6 @@ import (
 
 var _ sszutils.HashWalker = (*Wrapper)(nil)
 
-// zeroChunk is one empty chunk, used to reserve a slot for a subtree root.
-var zeroChunk [32]byte
-
 // Wrapper implements the sszutils.HashWalker interface to construct a complete
 // Merkle tree instead of computing a single hash. This allows generating proofs
 // for any field within an SSZ structure by building the tree during the same
@@ -43,16 +40,17 @@ type Wrapper struct {
 	// buf holds the same bytes hasher.Hasher would hold at the same point.
 	buf []byte
 	// nodes records the subtree roots that live in buf, ascending by offset:
-	// the root of nodes[i] occupies buf[nodes[i].off : nodes[i].off+32]. Those
+	// the root of nodes[i] occupies the chunk at buf[nodes[i].off:]. Those
 	// bytes are written only when something reads them (materialize), so a
 	// subtree is hashed once, in the batched pass Node.Finalize runs.
 	nodes []nodeRef
 	// scopes holds one entry per open scope, in the order they were opened.
 	scopes []wScope
 	tmp    []byte
-	// alg is the Algorithm the tree is built for. Building needs it only
-	// where a subtree's root is read before the walk ends.
-	alg *hasher.Algorithm
+	// alg is the Algorithm the tree is built for, and chunk its chunk size,
+	// read from it when it is first needed.
+	alg   *hasher.Algorithm
+	chunk int
 
 	// walkErr records the first failure of the walk: a scope reduced in a
 	// shape it was not opened for, a reduction handed more chunks than its
@@ -63,9 +61,17 @@ type Wrapper struct {
 	// leaves is the scratch slice of regionLeaves; the tree builders keep
 	// only its node pointers, never the slice.
 	leaves []*node
+	// values is memory for the values of the leaves regionLeaves cuts: a
+	// region takes its chunks from it, so that the leaves of many small
+	// regions share an allocation.
+	values []byte
 }
 
-// nodeRef is a subtree root and the 32 bytes of buf it occupies.
+// leafValuesPerBlock is the number of leaf values the wrapper allocates
+// together when a region asks for fewer.
+const leafValuesPerBlock = 64
+
+// nodeRef is a subtree root and the chunk of buf it occupies.
 type nodeRef struct {
 	off  int
 	node *node
@@ -74,12 +80,17 @@ type nodeRef struct {
 }
 
 // wScope is an open scope: where its content begins, whether it packs basic
-// values, and whether it was opened for the progressive tree shape.
+// values, whether it names their size, and whether it was opened for the
+// progressive tree shape. spread is the size of the packed values when the
+// chunk size is no multiple of it, and 0 otherwise: the values are then laid
+// out in chunks when the scope closes, as hasher.Hasher lays them out.
 type wScope struct {
 	off         int
 	packed      bool
+	sized       bool
 	declared    bool
 	progressive bool
+	spread      uint8
 }
 
 // NewWrapper creates a new Wrapper ready to construct a Merkle tree, of
@@ -91,6 +102,15 @@ func NewWrapper(opts ...Option) *Wrapper {
 		tmp: make([]byte, 64),
 		alg: algorithmOf(opts),
 	}
+}
+
+// ChunkSize returns the size of the chunks of the tree: of its leaves, its
+// branch hashes and its root.
+func (w *Wrapper) ChunkSize() int {
+	if w.chunk == 0 {
+		w.chunk = w.Algorithm().ChunkSize()
+	}
+	return w.chunk
 }
 
 // Algorithm returns the Algorithm the tree is built for.
@@ -118,14 +138,27 @@ func (w *Wrapper) Index() int {
 
 // StartTree opens a new SSZ object scope at the current buffer position and
 // returns it. A packed scope makes Put* append the value's packed bytes
-// instead of a chunk of its own.
+// instead of a chunk of its own. A packed scope that names no value size is
+// one of chunks of sszutils.DefaultChunkSize bytes: a tree of another chunk
+// size records sszutils.ErrChunkSizeMismatch for it.
 func (w *Wrapper) StartTree(treeType sszutils.TreeType) int {
-	w.scopes = append(w.scopes, wScope{
+	shape := treeType.Shape()
+	scope := wScope{
 		off:         len(w.buf),
 		packed:      treeType&sszutils.TreeTypePacked != 0,
-		declared:    treeType&^sszutils.TreeTypePacked != sszutils.TreeTypeNone,
-		progressive: treeType&^sszutils.TreeTypePacked == sszutils.TreeTypeProgressive,
-	})
+		sized:       treeType.PackedSize() != 0,
+		declared:    shape != sszutils.TreeTypeNone,
+		progressive: shape == sszutils.TreeTypeProgressive,
+	}
+	if chunk := w.ChunkSize(); scope.packed && chunk != sszutils.DefaultChunkSize {
+		switch size := treeType.PackedSize(); {
+		case size == 0:
+			w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed scope names no value size"))
+		case chunk%size != 0:
+			scope.spread = uint8(size)
+		}
+	}
+	w.scopes = append(w.scopes, scope)
 	return len(w.buf)
 }
 
@@ -226,23 +259,26 @@ func (w *Wrapper) AppendBool(b bool) {
 // where the value begins, as hasher.Hasher does.
 func (w *Wrapper) AppendBytes32(b []byte) {
 	w.buf = append(w.buf, b...)
-	if rest := len(b) % 32; rest != 0 {
-		w.buf = sszutils.AppendZeroPadding(w.buf, 32-rest)
+	chunk := w.ChunkSize()
+	if rest := len(b) % chunk; rest != 0 {
+		w.buf = sszutils.AppendZeroPadding(w.buf, chunk-rest)
 	}
 }
 
-// FillUpTo32 pads the buffer with zero bytes to a 32-byte boundary.
+// FillUpTo32 pads the buffer with zero bytes to a chunk boundary.
 func (w *Wrapper) FillUpTo32() {
-	if rest := len(w.buf) % 32; rest != 0 {
-		w.buf = sszutils.AppendZeroPadding(w.buf, 32-rest)
+	chunk := w.ChunkSize()
+	if rest := len(w.buf) % chunk; rest != 0 {
+		w.buf = sszutils.AppendZeroPadding(w.buf, chunk-rest)
 	}
 }
 
 // fillRegionUpTo32 pads the buffer so the region that began at indx holds a
 // whole number of chunks, which is the boundary its reduction counts from.
 func (w *Wrapper) fillRegionUpTo32(indx int) {
-	if rest := (len(w.buf) - indx) % 32; rest != 0 {
-		w.buf = sszutils.AppendZeroPadding(w.buf, 32-rest)
+	chunk := w.ChunkSize()
+	if rest := (len(w.buf) - indx) % chunk; rest != 0 {
+		w.buf = sszutils.AppendZeroPadding(w.buf, chunk-rest)
 	}
 }
 
@@ -250,7 +286,7 @@ func (w *Wrapper) fillRegionUpTo32(indx int) {
 // bytes, as hasher.Hasher's Put* methods do for a basic value.
 func (w *Wrapper) putChunk(size int, write func(chunk []byte)) {
 	n := len(w.buf)
-	w.buf = append(w.buf, zeroChunk[:]...)
+	w.buf = sszutils.AppendZeroPadding(w.buf, w.ChunkSize())
 	write(w.buf[n : n+size])
 }
 
@@ -311,8 +347,8 @@ func (w *Wrapper) PutUint64(i uint64) {
 // PutBytes adds a byte value: raw bytes inside a packed scope, one chunk when
 // it fits, otherwise a subtree of its chunks.
 func (w *Wrapper) PutBytes(b []byte) {
-	if blen := len(b); blen <= 32 {
-		if blen == 32 || w.inPackedScope() {
+	if blen, chunk := len(b), w.ChunkSize(); blen <= chunk {
+		if blen == chunk || w.inPackedScope() {
 			w.buf = append(w.buf, b...)
 			return
 		}
@@ -333,13 +369,17 @@ func (w *Wrapper) PutUint64Array(b []uint64, maxCapacity ...uint64) {
 	for _, i := range b {
 		w.AppendUint64(i)
 	}
+	chunk := w.ChunkSize()
+	if chunk%8 != 0 {
+		w.spreadValues(indx, 8)
+	}
 
 	if len(maxCapacity) == 0 {
 		w.reduceBinary(indx)
 		return
 	}
 	numItems := uint64(len(b))
-	limit := sszutils.CalculateLimit(maxCapacity[0], numItems, 8)
+	limit := sszutils.PackedChunkLimit(chunk, maxCapacity[0], numItems, 8)
 	w.reduceBinaryWithMixin(indx, numItems, limit)
 }
 
@@ -353,7 +393,7 @@ func (w *Wrapper) PutBitlist(bb []byte, maxSize uint64) {
 
 	indx := len(w.buf)
 	w.AppendBytes32(bitlist)
-	w.reduceBinaryWithMixin(indx, size, sszutils.CalculateBitlistLimit(maxSize))
+	w.reduceBinaryWithMixin(indx, size, sszutils.BitlistChunkLimit(w.ChunkSize(), maxSize))
 }
 
 // PutProgressiveBitlist adds a bitlist (with sentinel bit) and reduces its
@@ -362,9 +402,8 @@ func (w *Wrapper) PutProgressiveBitlist(bb []byte) {
 	var size uint64
 	// Use the progressive parse so the content keeps all-zero top chunks: the
 	// chunk count defines the progressive tree shape.
-	w.tmp, size = hasher.ParseProgressiveBitlist(w.tmp[:0], bb)
-	bitlist := w.tmp
-	w.tmp = w.tmp[:cap(w.tmp)]
+	var bitlist []byte
+	bitlist, size = hasher.ParseProgressiveBitlistWithHasher(w, bb)
 
 	indx := len(w.buf)
 	w.AppendBytes32(bitlist)
@@ -375,6 +414,7 @@ func (w *Wrapper) PutProgressiveBitlist(bb []byte) {
 func (w *Wrapper) Merkleize(indx int) {
 	indx = w.clampIndex(indx)
 	w.checkShape(indx, false)
+	w.spreadScope(indx)
 	w.closeScope(indx)
 	w.reduceBinary(indx)
 }
@@ -382,9 +422,16 @@ func (w *Wrapper) Merkleize(indx int) {
 // MerkleizeWithMixin reduces the region that began at indx with a length
 // mixin, used for SSZ list merkleization. num and limit are uint64 so a list
 // capacity above the platform int range hashes correctly instead of panicking.
+//
+// The limit is a number of chunks of the tree's chunk size. A tree whose
+// chunks are not of sszutils.DefaultChunkSize bytes takes it only from a
+// scope that vouches for that, as hasher.Hasher does, and records
+// sszutils.ErrChunkSizeMismatch for any other.
 func (w *Wrapper) MerkleizeWithMixin(indx int, num, limit uint64) {
 	indx = w.clampIndex(indx)
 	w.checkShape(indx, false)
+	w.checkLimitScope(indx)
+	w.spreadScope(indx)
 	w.closeScope(indx)
 	w.reduceBinaryWithMixin(indx, num, limit)
 }
@@ -394,6 +441,7 @@ func (w *Wrapper) MerkleizeWithMixin(indx int, num, limit uint64) {
 func (w *Wrapper) MerkleizeProgressive(indx int) {
 	indx = w.clampIndex(indx)
 	w.checkShape(indx, true)
+	w.spreadScope(indx)
 	w.closeScope(indx)
 	w.reduceProgressive(indx)
 }
@@ -403,6 +451,7 @@ func (w *Wrapper) MerkleizeProgressive(indx int) {
 func (w *Wrapper) MerkleizeProgressiveWithMixin(indx int, num uint64) {
 	indx = w.clampIndex(indx)
 	w.checkShape(indx, true)
+	w.spreadScope(indx)
 	w.closeScope(indx)
 	w.reduceProgressiveWithMixin(indx, num)
 }
@@ -412,9 +461,10 @@ func (w *Wrapper) MerkleizeProgressiveWithMixin(indx int, num uint64) {
 func (w *Wrapper) MerkleizeProgressiveWithActiveFields(indx int, activeFields []byte) {
 	indx = w.clampIndex(indx)
 	w.checkShape(indx, true)
+	w.spreadScope(indx)
 	w.closeScope(indx)
 	leaves := w.regionLeaves(indx)
-	res, err := treeFromNodesProgressiveWithActiveFields(leaves, activeFields)
+	res, err := treeFromNodesProgressiveWithActiveFields(leaves, activeFields, w.ChunkSize())
 	if err != nil {
 		panic(err)
 	}
@@ -422,6 +472,51 @@ func (w *Wrapper) MerkleizeProgressiveWithActiveFields(indx int, activeFields []
 }
 
 // --- region reduction ---
+
+// checkLimitScope records a list reduced with a chunk limit its scope does
+// not vouch for: in a tree whose chunks are not of sszutils.DefaultChunkSize
+// bytes, the scope that began at indx has to be a tree scope of one chunk per
+// element or a packed scope that names the size of its values.
+func (w *Wrapper) checkLimitScope(indx int) {
+	if w.ChunkSize() == sszutils.DefaultChunkSize {
+		return
+	}
+	if n := len(w.scopes); n > 0 && w.scopes[n-1].off == indx {
+		if scope := w.scopes[n-1]; scope.sized || (scope.declared && !scope.packed) {
+			return
+		}
+	}
+	w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "list scope does not vouch for its chunk limit"))
+}
+
+// spreadScope lays the packed values of the scope that began at indx out in
+// chunks when the chunk size is no multiple of their size.
+func (w *Wrapper) spreadScope(indx int) {
+	if n := len(w.scopes); n > 0 && w.scopes[n-1].off == indx && w.scopes[n-1].spread != 0 {
+		w.spreadValues(indx, int(w.scopes[n-1].spread))
+	}
+}
+
+// spreadValues lays the packed values of size bytes each that the buffer
+// holds from indx on out in chunks, as hasher.Hasher does: a chunk takes as
+// many whole values as fit it and is zero up to its end. A subtree root in
+// the region is written into the buffer first: what is laid out is bytes.
+func (w *Wrapper) spreadValues(indx, size int) {
+	w.materialize(indx, len(w.buf))
+	w.truncateNodes(indx)
+
+	chunk := w.ChunkSize()
+	held := chunk / size * size
+	n := len(w.buf) - indx
+	count := (n + held - 1) / held
+	w.buf = sszutils.AppendZeroPadding(w.buf, count*chunk-n)
+	region := w.buf[indx:]
+	for i := count - 1; i >= 0; i-- {
+		src, dst := i*held, i*chunk
+		moved := copy(region[dst:dst+held], region[src:min(src+held, n)])
+		clear(region[dst+moved : dst+chunk])
+	}
+}
 
 // regionLeaves pads the region that began at indx and cuts it into leaves: a
 // chunk that begins where a subtree root sits is that subtree, every other
@@ -432,16 +527,17 @@ func (w *Wrapper) regionLeaves(indx int) []*node {
 		return nil
 	}
 
+	chunk := w.ChunkSize()
 	leaves := w.leaves[:0]
-	if n := (len(w.buf) - indx) / 32; cap(leaves) < n {
+	if n := (len(w.buf) - indx) / chunk; cap(leaves) < n {
 		leaves = make([]*node, 0, n)
 	}
 	// The registry is ordered by offset and the region is walked in order, so
 	// one cursor covers it: no search per chunk.
-	i := sort.Search(len(w.nodes), func(i int) bool { return w.nodes[i].off+32 > indx })
+	i := sort.Search(len(w.nodes), func(i int) bool { return w.nodes[i].off+chunk > indx })
 	byteLeaves := 0
-	for off := indx; off < len(w.buf); off += 32 {
-		for i < len(w.nodes) && w.nodes[i].off+32 <= off {
+	for off := indx; off < len(w.buf); off += chunk {
+		for i < len(w.nodes) && w.nodes[i].off+chunk <= off {
 			i++
 		}
 		if i < len(w.nodes) && w.nodes[i].off == off {
@@ -452,7 +548,7 @@ func (w *Wrapper) regionLeaves(indx int) []*node {
 		// A chunk that is not a subtree root may still overlap one, when a
 		// region began off a chunk boundary; its bytes are what the hasher
 		// reduces there, so they have to be in the buffer.
-		for j := i; j < len(w.nodes) && w.nodes[j].off < off+32; j++ {
+		for j := i; j < len(w.nodes) && w.nodes[j].off < off+chunk; j++ {
 			w.materializeOne(j)
 		}
 		leaves = append(leaves, &pendingLeaf)
@@ -461,16 +557,23 @@ func (w *Wrapper) regionLeaves(indx int) []*node {
 
 	// Leaves of the region's own bytes are allocated as one block, as
 	// treeFromNodesToDepth does for branches: a node held on its own keeps its
-	// block alive.
+	// block alive, and the block of values its value is part of.
 	if byteLeaves > 0 {
 		block := make([]node, byteLeaves)
+		if len(w.values) < byteLeaves*chunk {
+			w.values = make([]byte, max(byteLeaves, leafValuesPerBlock)*chunk)
+		}
+		values := w.values[:byteLeaves*chunk]
+		w.values = w.values[byteLeaves*chunk:]
 		for k := range leaves {
-			if leaves[k] == &pendingLeaf {
-				off := indx + k*32
-				initLeaf(&block[0], w.buf[off:off+32])
-				leaves[k] = &block[0]
-				block = block[1:]
+			if leaves[k] != &pendingLeaf {
+				continue
 			}
+			off := indx + k*chunk
+			copyChunk(values[:chunk], w.buf[off:off+chunk])
+			block[0].value = &values[0]
+			leaves[k] = &block[0]
+			block, values = block[1:], values[chunk:]
 		}
 	}
 	w.leaves = leaves
@@ -485,7 +588,7 @@ var pendingLeaf node
 // bytes and subtree roots are gone, and res occupies one chunk at indx.
 func (w *Wrapper) setRegionNode(indx int, res *node) {
 	w.truncateNodes(indx)
-	w.buf = append(w.buf[:indx], zeroChunk[:]...)
+	w.buf = sszutils.AppendZeroPadding(w.buf[:indx], w.ChunkSize())
 	w.nodes = append(w.nodes, nodeRef{off: indx, node: res})
 }
 
@@ -501,7 +604,7 @@ func (w *Wrapper) reduceBinary(indx int) {
 func (w *Wrapper) reduceBinaryWithMixin(indx int, num, limit uint64) {
 	leaves := w.regionLeaves(indx)
 	w.checkChunkLimit(uint64(len(leaves)), limit)
-	res, err := treeFromNodesWithMixin64(leaves, num, limit)
+	res, err := treeFromNodesWithMixin64(leaves, num, limit, w.ChunkSize())
 	if err != nil {
 		panic(err)
 	}
@@ -519,7 +622,7 @@ func (w *Wrapper) reduceProgressive(indx int) {
 
 func (w *Wrapper) reduceProgressiveWithMixin(indx int, num uint64) {
 	leaves := w.regionLeaves(indx)
-	res, err := treeFromNodesProgressiveWithMixin64(leaves, num)
+	res, err := treeFromNodesProgressiveWithMixin64(leaves, num, w.ChunkSize())
 	if err != nil {
 		panic(err)
 	}
@@ -542,7 +645,8 @@ func (w *Wrapper) nodeIndexAt(off int) int {
 // below off keeps only the bytes below it, so it is written into the buffer
 // first and then dropped: what is left of it is bytes, not a subtree.
 func (w *Wrapper) truncateNodes(off int) {
-	i := sort.Search(len(w.nodes), func(i int) bool { return w.nodes[i].off+32 > off })
+	chunk := w.ChunkSize()
+	i := sort.Search(len(w.nodes), func(i int) bool { return w.nodes[i].off+chunk > off })
 	if i < len(w.nodes) && w.nodes[i].off < off {
 		w.materializeOne(i)
 	}
@@ -553,7 +657,8 @@ func (w *Wrapper) truncateNodes(off int) {
 // into the buffer, so a reader of those bytes sees what the hasher holds
 // there. A subtree is hashed at most once.
 func (w *Wrapper) materialize(from, to int) {
-	i := sort.Search(len(w.nodes), func(i int) bool { return w.nodes[i].off+32 > from })
+	chunk := w.ChunkSize()
+	i := sort.Search(len(w.nodes), func(i int) bool { return w.nodes[i].off+chunk > from })
 	for ; i < len(w.nodes) && w.nodes[i].off < to; i++ {
 		w.materializeOne(i)
 	}
@@ -574,7 +679,7 @@ func (w *Wrapper) materializeOne(i int) {
 
 		return
 	}
-	copy(w.buf[w.nodes[i].off:w.nodes[i].off+32], nodeValue(w.nodes[i].node, &h))
+	copy(w.buf[w.nodes[i].off:w.nodes[i].off+h.chunk], nodeValue(w.nodes[i].node, &h))
 	w.nodes[i].filled = true
 }
 
@@ -603,13 +708,14 @@ func (w *Wrapper) rootNode() (*node, error) {
 	if len(w.scopes) > 0 {
 		return nil, fmt.Errorf("unfinished hashing scopes")
 	}
-	if len(w.buf) != 32 {
-		return nil, fmt.Errorf("incomplete merkleization: wrapper holds %d bytes, want 32", len(w.buf))
+	chunk := w.ChunkSize()
+	if len(w.buf) != chunk {
+		return nil, fmt.Errorf("incomplete merkleization: wrapper holds %d bytes, want %d", len(w.buf), chunk)
 	}
 	if i := w.nodeIndexAt(0); i >= 0 {
 		return w.nodes[i].node, nil
 	}
-	return leafFromBytes(w.buf), nil
+	return newLeaf(w.buf, chunk), nil
 }
 
 // Node returns the root of the constructed tree. It panics when the
@@ -631,20 +737,36 @@ func (w *Wrapper) Root() (*Node, error) {
 	return &Node{n: n, alg: w.Algorithm()}, nil
 }
 
-// HashRoot returns the 32-byte hash tree root of the constructed tree.
-func (w *Wrapper) HashRoot() ([32]byte, error) {
+// HashRoot returns the hash tree root of a tree of 32-byte chunks. A tree of
+// another chunk size has no 32-byte root: it reports
+// sszutils.ErrChunkSizeMismatch, and HashRootTo returns its root.
+func (w *Wrapper) HashRoot() (root [32]byte, err error) {
+	if chunk := w.ChunkSize(); chunk != len(root) {
+		if err = w.walkErr; err == nil {
+			err = sszutils.NewSszErrorf(sszutils.ErrChunkSizeMismatch, "the root of the tree is %d bytes", chunk)
+		}
+		return root, err
+	}
+	_, err = w.HashRootTo(root[:0])
+	return root, err
+}
+
+// HashRootTo appends the hash tree root of the constructed tree, one chunk,
+// to buf and returns the extended slice. On an error buf is returned as it
+// is.
+func (w *Wrapper) HashRootTo(buf []byte) ([]byte, error) {
 	n, err := w.rootNode()
 	if err != nil {
-		return [32]byte{}, err
+		return buf, err
 	}
 	h := hashingOf(w.Algorithm())
 	if err := n.finalize(&h); err != nil {
 		w.setWalkErr(err)
 
-		return [32]byte{}, err
+		return buf, err
 	}
 
-	return [32]byte(nodeValue(n, &h)), nil
+	return append(buf, nodeValue(n, &h)...), nil
 }
 
 // Hash returns the last chunk of the walker's state -- the latest reduction
@@ -656,8 +778,8 @@ func (w *Wrapper) HashRoot() ([32]byte, error) {
 // HashErr, read after Hash, is nil.
 func (w *Wrapper) Hash() []byte {
 	start := 0
-	if len(w.buf) > 32 {
-		start = len(w.buf) - 32
+	if chunk := w.ChunkSize(); len(w.buf) > chunk {
+		start = len(w.buf) - chunk
 	}
 	w.materialize(start, len(w.buf))
 	return w.buf[start:]

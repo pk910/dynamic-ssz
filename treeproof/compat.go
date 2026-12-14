@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"unsafe"
 
 	"github.com/pk910/dynamic-ssz/hasher"
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -17,9 +18,13 @@ import (
 // Wrapper, and the hash function options. It exists for code written against
 // earlier releases.
 
-// joins reports whether the node can become part of a tree of alg: a subtree
-// with branches has to be built for a compatible Algorithm.
+// joins reports whether the node can become part of a tree of alg: its value
+// has to be a chunk of the tree's size, and a subtree with branches has to be
+// built for a compatible Algorithm.
 func (n *Node) joins(alg *hasher.Algorithm) error {
+	if n.Algorithm().ChunkSize() != alg.ChunkSize() {
+		return sszutils.NewSszError(sszutils.ErrHashAlgorithmMismatch, "the node holds chunks of another size than the tree it is added to")
+	}
 	if !n.IsLeaf() && !n.Algorithm().Compatible(alg) {
 		return sszutils.NewSszError(sszutils.ErrHashAlgorithmMismatch, "the subtree was built for another hash algorithm than the tree it is added to")
 	}
@@ -62,26 +67,28 @@ func build(opts []Option, leaves []*Node, builder func(leaves []*node) (*node, e
 }
 
 // NewNodeWithValue initializes a leaf node holding a copy of value, zero
-// padded to the full 32-byte chunk. Copying is what makes the node
-// independent of the caller's buffer: retaining a reference would let a
+// padded to the full chunk of the tree's Algorithm. Copying is what makes the
+// node independent of the caller's buffer: retaining a reference would let a
 // later mutation of a reused scratch buffer silently change every tree and
-// root built from it. A value longer than 32 bytes panics — a leaf cannot
+// root built from it. A value longer than a chunk panics — a leaf cannot
 // hold it, and truncating would silently corrupt every root built from the
 // node; use LeafFromBytes to merkleize longer input into a subtree.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
 func NewNodeWithValue(value []byte, opts ...Option) *Node {
-	if len(value) > 32 {
-		panic(fmt.Sprintf("NewNodeWithValue: value length %d exceeds the 32-byte leaf chunk", len(value)))
+	alg := algorithmOf(opts)
+	if chunk := alg.ChunkSize(); len(value) > chunk {
+		panic(fmt.Sprintf("NewNodeWithValue: value length %d exceeds the %d-byte leaf chunk", len(value), chunk))
 	}
-	return &Node{n: newLeaf(value), alg: algorithmOf(opts)}
+	return &Node{n: newLeaf(value, alg.ChunkSize()), alg: alg}
 }
 
 // NewEmptyNode creates an empty (zero-padding) tree node from the root of a
 // zero subtree of the tree's Algorithm. Empty nodes represent unused
 // positions in the binary tree. A root that is no zero subtree root of the
-// Algorithm makes an empty node that keeps the root and has nothing below it.
+// Algorithm makes an empty node that keeps the root, cut or zero padded to
+// one chunk, and has nothing below it.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
@@ -90,8 +97,8 @@ func NewEmptyNode(zeroOrderHash []byte, opts ...Option) *Node {
 	if depth, ok := alg.ZeroHashLevel(zeroOrderHash); ok {
 		return &Node{n: emptyNode(depth), alg: alg}
 	}
-	n := &node{hasValue: true, isEmpty: true}
-	copy(n.value[:], zeroOrderHash)
+	n := newLeaf(zeroOrderHash, alg.ChunkSize())
+	n.left = &rooted
 	return &Node{n: n, alg: alg}
 }
 
@@ -118,13 +125,13 @@ func NewNodeWithLR(left, right *Node, opts ...Option) *Node {
 
 // TreeFromChunks constructs a tree from leaf values.
 // The number of leaves should be a power of 2, and every chunk must be exactly
-// 32 bytes: a shorter chunk would be zero-extended and a longer one
-// truncated. Either way distinct inputs would collide.
+// one chunk of the tree's Algorithm: a shorter one would be zero-extended and
+// a longer one truncated. Either way distinct inputs would collide.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
 func TreeFromChunks(chunks [][]byte, opts ...Option) (*Node, error) {
-	root, err := treeFromChunks(chunks)
+	root, err := treeFromChunks(chunks, algorithmOf(opts).ChunkSize())
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +197,7 @@ func TreeFromNodesWithMixin(leaves []*Node, num, limit int, opts ...Option) (*No
 // into a Wrapper.
 func TreeFromNodesWithMixin64(leaves []*Node, num, limit uint64, opts ...Option) (*Node, error) {
 	return build(opts, leaves, func(nodes []*node) (*node, error) {
-		return treeFromNodesWithMixinChecked64(nodes, num, limit)
+		return treeFromNodesWithMixinChecked64(nodes, num, limit, algorithmOf(opts).ChunkSize())
 	})
 }
 
@@ -212,7 +219,7 @@ func TreeFromNodesProgressiveWithMixin(leaves []*Node, num int, opts ...Option) 
 // into a Wrapper.
 func TreeFromNodesProgressiveWithMixin64(leaves []*Node, num uint64, opts ...Option) (*Node, error) {
 	return build(opts, leaves, func(nodes []*node) (*node, error) {
-		return treeFromNodesProgressiveWithMixin64(nodes, num)
+		return treeFromNodesProgressiveWithMixin64(nodes, num, algorithmOf(opts).ChunkSize())
 	})
 }
 
@@ -222,21 +229,24 @@ func TreeFromNodesProgressiveWithMixin64(leaves []*Node, num uint64, opts ...Opt
 // into a Wrapper.
 func TreeFromNodesProgressiveWithActiveFields(leaves []*Node, activeFields []byte, opts ...Option) (*Node, error) {
 	return build(opts, leaves, func(nodes []*node) (*node, error) {
-		return treeFromNodesProgressiveWithActiveFields(nodes, activeFields)
+		return treeFromNodesProgressiveWithActiveFields(nodes, activeFields, algorithmOf(opts).ChunkSize())
 	})
 }
 
-// LeafFromUint64 creates a 32-byte leaf node from a uint64 value, encoded as
-// little-endian in the first 8 bytes with the remaining 24 bytes zero-padded.
+// LeafFromUint64 creates a leaf node of one chunk from a uint64 value,
+// encoded as little-endian in the first 8 bytes with the remaining bytes
+// zero-padded.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
 func LeafFromUint64(i uint64, opts ...Option) *Node {
-	return &Node{n: leafFromUint64(i), alg: algorithmOf(opts)}
+	alg := algorithmOf(opts)
+	return &Node{n: leafFromUint64(i, alg.ChunkSize()), alg: alg}
 }
 
-// LeafFromUint32 creates a 32-byte leaf node from a uint32 value, encoded as
-// little-endian in the first 4 bytes with the remaining 28 bytes zero-padded.
+// LeafFromUint32 creates a leaf node of one chunk from a uint32 value,
+// encoded as little-endian in the first 4 bytes with the remaining bytes
+// zero-padded.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
@@ -244,8 +254,9 @@ func LeafFromUint32(i uint32, opts ...Option) *Node {
 	return LeafFromUint64(uint64(i), opts...)
 }
 
-// LeafFromUint16 creates a 32-byte leaf node from a uint16 value, encoded as
-// little-endian in the first 2 bytes with the remaining 30 bytes zero-padded.
+// LeafFromUint16 creates a leaf node of one chunk from a uint16 value,
+// encoded as little-endian in the first 2 bytes with the remaining bytes
+// zero-padded.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
@@ -253,8 +264,8 @@ func LeafFromUint16(i uint16, opts ...Option) *Node {
 	return LeafFromUint64(uint64(i), opts...)
 }
 
-// LeafFromUint8 creates a 32-byte leaf node from a uint8 value, stored in the
-// first byte with the remaining 31 bytes zero-padded.
+// LeafFromUint8 creates a leaf node of one chunk from a uint8 value, stored
+// in the first byte with the remaining bytes zero-padded.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
@@ -262,8 +273,9 @@ func LeafFromUint8(i uint8, opts ...Option) *Node {
 	return LeafFromUint64(uint64(i), opts...)
 }
 
-// LeafFromBool creates a 32-byte leaf node from a boolean value, encoded as
-// 0x01 (true) or 0x00 (false) in the first byte with 31 bytes zero-padded.
+// LeafFromBool creates a leaf node of one chunk from a boolean value, encoded
+// as 0x01 (true) or 0x00 (false) in the first byte with the remaining bytes
+// zero-padded.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
@@ -274,19 +286,20 @@ func LeafFromBool(b bool, opts ...Option) *Node {
 	return LeafFromUint64(0, opts...)
 }
 
-// LeafFromBytes creates a tree node from a byte slice. A slice of up to 32
-// bytes becomes a single leaf, right-padded with zeros, and a longer slice is
-// split into 32-byte chunks that are merkleized into a subtree so the node
-// still hashes to a single 32-byte root.
+// LeafFromBytes creates a tree node from a byte slice. A slice of up to one
+// chunk becomes a single leaf, right-padded with zeros, and a longer slice is
+// split into chunks that are merkleized into a subtree so the node still
+// hashes to a single root.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
 func LeafFromBytes(b []byte, opts ...Option) *Node {
-	return &Node{n: leafFromBytes(b), alg: algorithmOf(opts)}
+	alg := algorithmOf(opts)
+	return &Node{n: leafFromBytes(b, alg.ChunkSize()), alg: alg}
 }
 
-// EmptyLeaf creates a leaf node containing 32 zero bytes, representing an
-// empty or unset value in the Merkle tree.
+// EmptyLeaf creates a leaf node of one zero chunk, representing an empty or
+// unset value in the Merkle tree.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
@@ -294,9 +307,9 @@ func EmptyLeaf(opts ...Option) *Node {
 	return &Node{n: emptyNode(0), alg: algorithmOf(opts)}
 }
 
-// LeavesFromUint64 packs a slice of uint64 values into leaf nodes, with 4
-// values per 32-byte leaf (8 bytes each, little-endian). The final leaf is
-// zero-padded if the number of items is not a multiple of 4.
+// LeavesFromUint64 packs a slice of uint64 values into leaf nodes, with as
+// many values per leaf as fit a chunk (8 bytes each, little-endian): four in
+// a 32-byte leaf. A leaf is zero-padded past its values.
 //
 // Deprecated: build the tree with DynSsz.GetTree or by walking the value
 // into a Wrapper.
@@ -305,16 +318,19 @@ func LeavesFromUint64(items []uint64, opts ...Option) []*Node {
 		return []*Node{}
 	}
 	alg := algorithmOf(opts)
+	chunk := alg.ChunkSize()
+	perLeaf := chunk / 8
 
-	numLeaves := (len(items)*8 + 31) / 32
-	buf := make([]byte, numLeaves*32)
-	for i, v := range items {
-		binary.LittleEndian.PutUint64(buf[i*8:(i+1)*8], v)
-	}
-
-	leaves := make([]*Node, numLeaves)
-	for i := 0; i < numLeaves; i++ {
-		leaves[i] = &Node{n: newLeaf(buf[i*32 : (i+1)*32]), alg: alg}
+	var buf [8]byte
+	leaves := make([]*Node, (len(items)+perLeaf-1)/perLeaf)
+	for i := range leaves {
+		leaf := newLeaf(nil, chunk)
+		value := unsafe.Slice(leaf.value, chunk)
+		for j, v := range items[i*perLeaf : min((i+1)*perLeaf, len(items))] {
+			binary.LittleEndian.PutUint64(buf[:], v)
+			copy(value[j*8:], buf[:])
+		}
+		leaves[i] = &Node{n: leaf, alg: alg}
 	}
 
 	return leaves
@@ -390,7 +406,7 @@ func (w *Wrapper) AddNode(n *Node) {
 func (w *Wrapper) addNode(n *node) {
 	w.alignForNode()
 	off := len(w.buf)
-	w.buf = append(w.buf, zeroChunk[:]...)
+	w.buf = sszutils.AppendZeroPadding(w.buf, w.ChunkSize())
 	w.nodes = append(w.nodes, nodeRef{off: off, node: n})
 }
 
@@ -398,31 +414,31 @@ func (w *Wrapper) addNode(n *node) {
 //
 // Deprecated: write the value with the Put and Append methods.
 func (w *Wrapper) AddUint64(i uint64) {
-	w.addNode(leafFromUint64(i))
+	w.addNode(leafFromUint64(i, w.ChunkSize()))
 }
 
 // AddUint32 adds a uint32 as a leaf node.
 //
 // Deprecated: write the value with the Put and Append methods.
 func (w *Wrapper) AddUint32(i uint32) {
-	w.addNode(leafFromUint64(uint64(i)))
+	w.addNode(leafFromUint64(uint64(i), w.ChunkSize()))
 }
 
 // AddUint16 adds a uint16 as a leaf node.
 //
 // Deprecated: write the value with the Put and Append methods.
 func (w *Wrapper) AddUint16(i uint16) {
-	w.addNode(leafFromUint64(uint64(i)))
+	w.addNode(leafFromUint64(uint64(i), w.ChunkSize()))
 }
 
 // AddUint8 adds a uint8 as a leaf node.
 //
 // Deprecated: write the value with the Put and Append methods.
 func (w *Wrapper) AddUint8(i uint8) {
-	w.addNode(leafFromUint64(uint64(i)))
+	w.addNode(leafFromUint64(uint64(i), w.ChunkSize()))
 }
 
-// AddBytes adds a byte slice as a leaf node (<=32 bytes) or as a subtree of
+// AddBytes adds a byte slice as a leaf node (up to one chunk) or as a subtree of
 // its chunks. An empty value is a leaf of zeros, the meaning this method has
 // carried since v1: it builds a tree from values, so every value it is given
 // takes a place in the leaf order. PutBytes, the walker operation, is the one
@@ -431,8 +447,8 @@ func (w *Wrapper) AddUint8(i uint8) {
 //
 // Deprecated: write the value with the Put and Append methods.
 func (w *Wrapper) AddBytes(b []byte) {
-	if len(b) <= 32 {
-		w.addNode(leafFromBytes(b))
+	if chunk := w.ChunkSize(); len(b) <= chunk {
+		w.addNode(newLeaf(b, chunk))
 		return
 	}
 	w.alignForNode()
@@ -485,8 +501,8 @@ func (w *Wrapper) CommitProgressiveWithActiveFields(i int, activeFields []byte) 
 func (w *Wrapper) AddEmpty() { w.addEmpty() }
 
 // treeFromChunks constructs a tree from leaf values, which have to be a power
-// of two many chunks of exactly 32 bytes.
-func treeFromChunks(chunks [][]byte) (*node, error) {
+// of two many chunks of exactly the given size.
+func treeFromChunks(chunks [][]byte, chunk int) (*node, error) {
 	numLeaves := len(chunks)
 	if numLeaves == 0 {
 		return nil, errors.New("cannot create tree from empty chunks")
@@ -497,20 +513,20 @@ func treeFromChunks(chunks [][]byte) (*node, error) {
 
 	leaves := make([]*node, numLeaves)
 	for i, c := range chunks {
-		if len(c) != 32 {
-			return nil, fmt.Errorf("chunk %d has length %d, want 32", i, len(c))
+		if len(c) != chunk {
+			return nil, fmt.Errorf("chunk %d has length %d, want %d", i, len(c), chunk)
 		}
-		leaves[i] = newLeaf(c)
+		leaves[i] = newLeaf(c, chunk)
 	}
 	return treeFromNodes(leaves, numLeaves)
 }
 
 // treeFromNodesWithMixinChecked64 constructs a tree from leaf nodes and mixes
 // in num, refusing more leaves than a non-zero limit holds.
-func treeFromNodesWithMixinChecked64(leaves []*node, num, limit uint64) (*node, error) {
+func treeFromNodesWithMixinChecked64(leaves []*node, num, limit uint64, chunk int) (*node, error) {
 	if count := uint64(len(leaves)); limit > 0 && count > limit {
 		return nil, sszutils.ErrChunkLimitFn(count, limit)
 	}
 
-	return treeFromNodesWithMixin64(leaves, num, limit)
+	return treeFromNodesWithMixin64(leaves, num, limit, chunk)
 }
