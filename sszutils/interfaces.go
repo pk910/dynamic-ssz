@@ -187,8 +187,9 @@ const DefaultChunkSize = 32
 // PackedTreeType returns the flags of a scope that packs basic values of size
 // bytes each, to be combined with the shape of the scope
 // (TreeTypeBinary|PackedTreeType(8)). The size is a power of two of up to 64
-// bytes; any other size gives TreeTypePacked without a size.
-func PackedTreeType(size int) TreeType {
+// bytes; any other size gives TreeTypePacked without a size. It is taken as
+// a type descriptor holds it.
+func PackedTreeType(size int64) TreeType {
 	if size <= 0 || size > 64 || size&(size-1) != 0 {
 		return TreeTypePacked
 	}

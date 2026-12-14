@@ -9,10 +9,10 @@ import "testing"
 // A packed scope names the size of its values next to its shape, and the
 // flags come apart again as they went in.
 func TestPackedTreeType(t *testing.T) {
-	for _, size := range []int{1, 2, 4, 8, 16, 32, 64} {
+	for _, size := range []int64{1, 2, 4, 8, 16, 32, 64} {
 		for _, shape := range []TreeType{TreeTypeNone, TreeTypeBinary, TreeTypeProgressive} {
 			treeType := shape | PackedTreeType(size)
-			if treeType&TreeTypePacked == 0 || treeType.PackedSize() != size || treeType.Shape() != shape {
+			if treeType&TreeTypePacked == 0 || int64(treeType.PackedSize()) != size || treeType.Shape() != shape {
 				t.Errorf("shape %d with values of %d bytes: packed %v, size %d, shape %d",
 					shape, size, treeType&TreeTypePacked != 0, treeType.PackedSize(), treeType.Shape())
 			}
@@ -20,7 +20,7 @@ func TestPackedTreeType(t *testing.T) {
 	}
 
 	// A size that is no power of two of up to 64 bytes is not named.
-	for _, size := range []int{-8, 0, 3, 12, 65, 128} {
+	for _, size := range []int64{-8, 0, 3, 12, 65, 128, 1 << 40} {
 		if treeType := TreeTypeBinary | PackedTreeType(size); treeType != TreeTypeBinary|TreeTypePacked || treeType.PackedSize() != 0 {
 			t.Errorf("values of %d bytes: type %#x, size %d", size, treeType, treeType.PackedSize())
 		}

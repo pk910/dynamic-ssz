@@ -692,7 +692,7 @@ func (ctx *ReflectionCtx) buildRootFromVector(sourceType *ssztypes.TypeDescripto
 	packed := packedSize > 0
 	treeType := sszutils.TreeTypeBinary
 	if packed {
-		treeType |= sszutils.PackedTreeType(int(packedSize))
+		treeType |= sszutils.PackedTreeType(packedSize)
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -810,7 +810,7 @@ func (ctx *ReflectionCtx) buildRootFromList(sourceType *ssztypes.TypeDescriptor,
 	}
 	itemSize := packedElemSize(sourceType.ElemDesc)
 	if itemSize > 0 {
-		treeType |= sszutils.PackedTreeType(int(itemSize))
+		treeType |= sszutils.PackedTreeType(itemSize)
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -1029,7 +1029,7 @@ func (ctx *ReflectionCtx) buildRootFromOptional(sourceType *ssztypes.TypeDescrip
 	packed := packedSize > 0
 	treeType := sszutils.TreeTypeBinary
 	if packed {
-		treeType |= sszutils.PackedTreeType(int(packedSize))
+		treeType |= sszutils.PackedTreeType(packedSize)
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -1113,7 +1113,8 @@ func packedElemSize(elemDesc *ssztypes.TypeDescriptor) int64 {
 // when it fills exactly one chunk of the walker.
 func (ctx *ReflectionCtx) hashBulkElements(elem *ssztypes.TypeDescriptor, value reflect.Value, n int, hh sszutils.HashWalker) int {
 	isUint64 := elem.SszType == ssztypes.SszUint64Type
-	if n == 0 || (!isUint64 && elem.Size != int64(hh.ChunkSize())) {
+	chunk := hh.ChunkSize()
+	if n == 0 || (!isUint64 && elem.Size != int64(chunk)) {
 		return 0
 	}
 	ptr := ctx.bulkElements(elem, value)
@@ -1125,7 +1126,7 @@ func (ctx *ReflectionCtx) hashBulkElements(elem *ssztypes.TypeDescriptor, value 
 		if isUint64 {
 			sszutils.HashUint64Slice(hh, unsafe.Slice((*uint64)(ptr), n)[i:end])
 		} else {
-			hh.Append(unsafe.Slice((*byte)(ptr), n*int(elem.Size))[i*int(elem.Size) : end*int(elem.Size)])
+			hh.Append(unsafe.Slice((*byte)(ptr), n*chunk)[i*chunk : end*chunk])
 		}
 		if end%256 == 0 {
 			hh.Collapse()

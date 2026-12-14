@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3481,26 +3482,26 @@ func TestHasherChunkSizes(t *testing.T) {
 					}
 
 					check(t, name+" as vector", refChunkTree(packed, chunk, 0), func(h *Hasher) {
-						idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(size))
+						idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(int64(size)))
 						appendValues(h)
 						h.Merkleize(idx)
 					})
 
 					limit := sszutils.PackedChunkLimit(chunk, 1000, uint64(count), uint64(size))
 					check(t, name+" as list", refChunkMixIn(refChunkTree(packed, chunk, limit), uint64(count)), func(h *Hasher) {
-						idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(size))
+						idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(int64(size)))
 						appendValues(h)
 						h.MerkleizeWithMixin(idx, uint64(count), limit)
 					})
 
 					check(t, name+" as progressive list", refChunkMixIn(refChunkProgressive(packed, chunk, 0), uint64(count)), func(h *Hasher) {
-						idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.PackedTreeType(size))
+						idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.PackedTreeType(int64(size)))
 						appendValues(h)
 						h.MerkleizeProgressiveWithMixin(idx, uint64(count))
 					})
 
 					check(t, name+" as progressive vector", refChunkProgressive(packed, chunk, 0), func(h *Hasher) {
-						idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.PackedTreeType(size))
+						idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.PackedTreeType(int64(size)))
 						appendValues(h)
 						h.MerkleizeProgressive(idx)
 					})
@@ -3770,7 +3771,12 @@ func TestHasherChunkCount(t *testing.T) {
 		if (h.recip == 0) != (chunk > maxRecipChunk) {
 			t.Fatalf("chunk %d: recip %d", chunk, h.recip)
 		}
-		for _, n := range []int{0, 1, chunk - 1, chunk, chunk + 1, 2*chunk - 1, 1<<20 - 1, 1 << 20, 1<<32 - 1, 1 << 32, 1<<40 + 12345, 1<<47 - 1, 1<<48 - 1} {
+		for _, length := range []uint64{0, 1, uint64(chunk) - 1, uint64(chunk), uint64(chunk) + 1, 2*uint64(chunk) - 1, 1<<20 - 1, 1 << 20, 1<<31 - 1, 1<<32 - 1, 1 << 32, 1<<40 + 12345, 1<<47 - 1, 1<<48 - 1} {
+			if length > math.MaxInt-uint64(chunk) {
+				// no buffer of this platform is that long
+				continue
+			}
+			n := int(length)
 			for _, m := range []int{n, n / chunk * chunk, n/chunk*chunk + chunk - 1} {
 				if got := h.chunks(m); got != m/chunk {
 					t.Fatalf("chunk %d: chunks(%d) = %d, want %d", chunk, m, got, m/chunk)
