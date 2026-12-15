@@ -2394,6 +2394,27 @@ func TestWrapperRefusesUnsizedWalks(t *testing.T) {
 	}
 }
 
+// A packed scope whose values do not fit in a chunk is refused, as
+// hasher.Hasher refuses it.
+func TestWrapperRefusesPackedValuesLargerThanAChunk(t *testing.T) {
+	for _, chunk := range []int{32, 36, 40, 48, 64} {
+		alg := chunkAlgorithm(t, chunk)
+		w := NewWrapper(WithAlgorithm(alg))
+		idx := w.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(64))
+		w.Append(make([]byte, 64))
+		w.Merkleize(idx)
+		_, err := w.HashRootTo(nil)
+		switch {
+		case chunk == 32 || chunk == 64:
+			if err != nil {
+				t.Errorf("chunk %d: %v", chunk, err)
+			}
+		case !errors.Is(err, sszutils.ErrChunkSizeMismatch):
+			t.Errorf("chunk %d: err = %v, want ErrChunkSizeMismatch", chunk, err)
+		}
+	}
+}
+
 // Laying packed values out in chunks takes the subtree roots of the region
 // as the bytes the hasher holds there.
 func TestWrapperSpreadsOverSubtreeRoots(t *testing.T) {

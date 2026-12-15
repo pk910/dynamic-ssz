@@ -3700,6 +3700,26 @@ func TestHasherRootSizes(t *testing.T) {
 	}
 }
 
+// A packed scope whose values do not fit in a chunk cannot be laid out in
+// chunks of that size: the hasher refuses it instead of failing.
+func TestHasherRefusesPackedValuesLargerThanAChunk(t *testing.T) {
+	for _, chunk := range []int{32, 36, 40, 48, 64} {
+		h := NewHasherWithAlgorithm(chunkAlgorithm(t, chunk))
+		idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(64))
+		h.Append(make([]byte, 64))
+		h.Merkleize(idx)
+		_, err := h.HashRootTo(nil)
+		switch {
+		case chunk == 32 || chunk == 64:
+			if err != nil {
+				t.Errorf("chunk %d: %v", chunk, err)
+			}
+		case !errors.Is(err, sszutils.ErrChunkSizeMismatch):
+			t.Errorf("chunk %d: err = %v, want ErrChunkSizeMismatch", chunk, err)
+		}
+	}
+}
+
 // Code written for chunks of 32 bytes names no value size for its packed
 // scopes and computes its chunk limits for 32 bytes. A hasher of 32-byte
 // chunks takes it as it is; a hasher of another chunk size refuses what it

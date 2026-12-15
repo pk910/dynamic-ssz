@@ -201,6 +201,8 @@ func (w *Wrapper) StartTree(treeType sszutils.TreeType) int {
 		switch size := treeType.PackedSize(); {
 		case size == 0:
 			w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed scope names no value size"))
+		case size > chunk:
+			w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed value is larger than a chunk"))
 		case chunk%size != 0:
 			scope.spread = uint8(size)
 		}
