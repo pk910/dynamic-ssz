@@ -67,7 +67,7 @@ func verifyProof(alg *hasher.Algorithm, root []byte, proof *Proof) (bool, error)
 			copy(tmp[:32], node[:])
 			copy(tmp[32:], sibling[:])
 		}
-		if err := alg.HashPair(&node, &tmp); err != nil {
+		if err := alg.HashPair(node[:], tmp[:]); err != nil {
 			return false, err
 		}
 	}
@@ -282,7 +282,7 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 		copy(tmp[:32], left[:])
 		copy(tmp[32:], right[:])
 		var parentHash [32]byte
-		if err := alg.HashPair(&parentHash, &tmp); err != nil {
+		if err := alg.HashPair(parentHash[:], tmp[:]); err != nil {
 			return false, err
 		}
 
@@ -364,7 +364,7 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 				copy(tmp[:32], currentLevel[i+1].hash[:])
 				copy(tmp[32:], currentNode.hash[:])
 				nextLevel = append(nextLevel, indexedChunk{index: parentIndex})
-				if hashErr := alg.HashPair(&nextLevel[len(nextLevel)-1].hash, &tmp); hashErr != nil {
+				if hashErr := alg.HashPair(nextLevel[len(nextLevel)-1].hash[:], tmp[:]); hashErr != nil {
 					return true, false, hashErr
 				}
 				i += 2
@@ -392,7 +392,7 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 			}
 
 			nextLevel = append(nextLevel, indexedChunk{index: parentIndex})
-			if hashErr := alg.HashPair(&nextLevel[len(nextLevel)-1].hash, &tmp); hashErr != nil {
+			if hashErr := alg.HashPair(nextLevel[len(nextLevel)-1].hash[:], tmp[:]); hashErr != nil {
 				return true, false, hashErr
 			}
 			i++

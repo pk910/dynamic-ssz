@@ -33,13 +33,9 @@ type hashTreeRootContext struct {
 	exprVars       *exprVarGenerator
 	staticSizeVars *staticSizeVarGenerator
 	usedDynSpecs   bool
-	// otherHashDynSpecs is set when the specs are used by nothing but a
-	// branch taken under another hash than SHA256. The type keeps its static
-	// methods then: they pass the global specs on.
-	otherHashDynSpecs bool
-	valVarCounter     int
-	indexCounter      int
-	recursion         *recursionBound
+	valVarCounter  int
+	indexCounter   int
+	recursion      *recursionBound
 	// depthAware is set while emitting a type that lies on a recursive cycle,
 	// where the body runs inside a depth-carrying method and can pass the depth
 	// on to a cyclic child.
@@ -113,10 +109,6 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 	if genDynamicFn && !ctx.usedDynSpecs && viewName == "" {
 		genStaticFn = true
 	}
-	if ctx.otherHashDynSpecs {
-		ctx.usedDynSpecs = true
-	}
-
 	// Static hash tree root function
 	if genStaticFn {
 		hasherAlias := typePrinter.AddImport("github.com/pk910/dynamic-ssz/hasher", "hasher")
@@ -295,13 +287,15 @@ func (ctx *hashTreeRootContext) hashUsesFastSsz(desc *ssztypes.TypeDescriptor, i
 // scope may leave only its packed bytes and is padded to a leaf afterwards;
 // inside a packed scope it appends those bytes and the scope packs them.
 //
-// An argument-less HashTreeRoot method computes its root with SHA256. A
-// custom type answers for its root whatever it does to produce it, and a
-// root that takes no hashing is the same under every algorithm, so both are
-// hashed through the method always. Any other type is hashed through it by a
-// SHA256 walker only: another walker gets the spec-aware method of the type
-// where it has one, which takes the walker, and is refused otherwise, as the
-// reflection engine refuses it.
+// An argument-less HashTreeRoot method returns the root alone, computed with
+// SHA256, and leaves no tree of the type on the walker. It is the last
+// choice: a type with a spec-aware hash method is hashed through that, which
+// takes the walker, unless static generation forbids the call. A custom type
+// answers for its root whatever it does to produce it, and a root that takes
+// no hashing is the same under every algorithm, so both are hashed through
+// the method under every hash. Any other type is hashed through it by a
+// SHA256 walker only and refused by another, as the reflection engine
+// refuses it.
 func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, isRoot, isView, pack bool) (done bool, err error) {
 	padDelegate := !pack && (packedElemSize(desc) > 0 || desc.SszType == ssztypes.SszCustomType)
 	appendPackedStart := func() {}
@@ -330,10 +324,12 @@ func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, var
 	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicHashRoot != 0 && !isRoot && !isView {
 		// The static hasher is taken on the same condition as the static
 		// marshaler, unmarshaler and sizer: the child has one and no size or
-		// limit below it depends on the spec. A custom type is reached through
-		// its spec-aware hasher whenever it has one, as its other operations
-		// are.
-		if !ctx.options.WithoutDynamicExpressions && (!useFastSsz || desc.SszType == ssztypes.SszCustomType) {
+		// limit below it depends on the spec. Only a HashTreeRootWith is one
+		// here: it takes the walker, where an argument-less HashTreeRoot
+		// returns the root without the tree below it. A custom type is
+		// reached through its spec-aware hasher whenever it has one, as its
+		// other operations are.
+		if !ctx.options.WithoutDynamicExpressions && (!useFastSsz || !isFastsszHashWith || desc.SszType == ssztypes.SszCustomType) {
 			appendPackedStart()
 			ctx.hashDynamic(desc, varName, typePath, indent, padDelegate)
 			appendPackedCheck()
@@ -366,23 +362,9 @@ func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, var
 		case desc.SszType == ssztypes.SszCustomType || desc.RootIsChunk():
 			ctx.appendCode(indent, "if root, err := %s.HashTreeRoot(); err != nil {\n\treturn %s\n} else {\n\thh.AppendBytes32(root[:])\n}\n", varName, typePath.getErrorWith("err"))
 		default:
-			rootCall := fmt.Sprintf("if root, err := %s.HashTreeRoot(); err != nil {\n\treturn %s\n} else {\n\thh.AppendBytes32(root[:])\n}\n", varName, typePath.getErrorWith("err"))
-			if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicHashRoot != 0 && !ctx.options.WithoutDynamicExpressions {
-				// The specs are used under another hash alone, so the type
-				// keeps the static methods it has without them.
-				ctx.appendCode(indent, "if %s {\n", ctx.sha256Walker())
-				ctx.appendCode(indent+1, rootCall)
-				ctx.appendCode(indent, "} else {\n")
-				usedDynSpecs := ctx.usedDynSpecs
-				ctx.hashDynamic(desc, varName, typePath, indent+1, padDelegate)
-				ctx.usedDynSpecs = usedDynSpecs
-				ctx.otherHashDynSpecs = true
-				ctx.appendCode(indent, "}\n")
-			} else {
-				refusal := fmt.Sprintf("sszutils.NewSszError(sszutils.ErrHashAlgorithmMismatch, %q)", describeDescriptor(desc)+" has only an argument-less HashTreeRoot(), which hashes with SHA256")
-				ctx.appendCode(indent, "if !%s {\n\treturn %s\n}\n", ctx.sha256Walker(), typePath.getErrorWith(refusal))
-				ctx.appendCode(indent, rootCall)
-			}
+			refusal := fmt.Sprintf("sszutils.NewSszError(sszutils.ErrHashAlgorithmMismatch, %q)", describeDescriptor(desc)+" has only an argument-less HashTreeRoot(), which hashes with SHA256")
+			ctx.appendCode(indent, "if !%s {\n\treturn %s\n}\n", ctx.sha256Walker(), typePath.getErrorWith(refusal))
+			ctx.appendCode(indent, "if root, err := %s.HashTreeRoot(); err != nil {\n\treturn %s\n} else {\n\thh.AppendBytes32(root[:])\n}\n", varName, typePath.getErrorWith("err"))
 		}
 		return true, nil
 	}

@@ -350,6 +350,15 @@ Extra []uint64   `ssz-type:"list,uint64,uint32" ssz-max:"8"`  // the trailing ui
 A limit on a fixed-length dimension is still rejected: a vector has no
 capacity to bound.
 
+The surplus, and such a limit, do not change the encoding, but they still
+count as tags the field adds: a type with its own SSZ methods is then described
+inline from its fields, like any field whose tags override the type, and its
+methods are not called:
+
+```go
+A Inner `ssz-type:"container,uint32"` // same bytes, but Inner's own methods are not called
+```
+
 #### Excluding a field
 
 `ssz-type:"-"` removes a field from the SSZ layout entirely: it is not

@@ -8901,3 +8901,28 @@ func BenchmarkTypeCacheLookup(b *testing.B) {
 		})
 	})
 }
+
+// The store of published descriptors holds *typeEntry values only. A value of
+// another type is no descriptor to a lookup and no type to a listing, and
+// asking for the entry it stands in for is a broken invariant.
+func TestTypeCacheForeignStoreValue(t *testing.T) {
+	tc := NewTypeCache(nil)
+	typ := reflect.TypeOf(uint64(0))
+	tc.published.Store(TypeWord(typ), "not an entry")
+
+	if desc := tc.lookupPublished(typ, typ); desc != nil {
+		t.Errorf("lookup returned %v for a foreign store value", desc)
+	}
+	if types := tc.GetAllTypes(); len(types) != 0 {
+		t.Errorf("listing returned %v for a foreign store value", types)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Error("entryFor accepted a foreign store value")
+		}
+	}()
+	tc.buildMu.Lock()
+	defer tc.buildMu.Unlock()
+	tc.entryFor(typ)
+}

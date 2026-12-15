@@ -209,6 +209,15 @@ type testHashUnannotated []uint64
 // pointer, follows later registrations, and costs no lookup while no
 // annotation names a hash.
 func TestLookupHashAnnotation(t *testing.T) {
+	// Start without the registrations of an earlier run (-count), which
+	// would make the calls below return before they set hashAnnotated.
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[testHashAnnotated](),
+		reflect.TypeFor[testHashAnnotatedLater](),
+		reflect.TypeFor[testHashUnannotated](),
+	} {
+		typeAnnotations.Delete(typ)
+	}
 	was := hashAnnotated.Swap(false)
 	defer hashAnnotated.CompareAndSwap(false, was)
 

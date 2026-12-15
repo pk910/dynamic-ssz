@@ -184,17 +184,28 @@ func (ctx *unmarshalContext) getIndexVar() (string, func()) {
 	}
 }
 
+// isBulkUint64Elem reports whether elemDesc is a plain uint64 element, so a
+// slice of them marshals and unmarshals as one block of little-endian words. A
+// type with its own SSZ methods is reached through them.
+func isBulkUint64Elem(elemDesc *ssztypes.TypeDescriptor) bool {
+	return elemDesc.SszType == ssztypes.SszUint64Type && elemDesc.Kind == reflect.Uint64 &&
+		elemDesc.GoTypeFlags&(ssztypes.GoTypeFlagIsTime|ssztypes.GoTypeFlagIsPointer) == 0 &&
+		elemDesc.SszCompatFlags == 0
+}
+
 // isBulkBytesElem reports whether elemDesc is a byte-array element whose Go
 // value is laid out exactly as its SSZ encoding, so a slice of them marshals
 // and unmarshals with a single memory copy: a plain (non-pointer, non-string)
 // byte vector whose declared length equals the Go array length and does not
 // come from a size expression. A bitvector validates its padding bits per
-// element, and an array longer than its declared length, or sized by a spec
-// value, would be copied at its Go width.
+// element, an array longer than its declared length, or sized by a spec
+// value, would be copied at its Go width, and a type with its own SSZ methods
+// is reached through them.
 func isBulkBytesElem(elemDesc *ssztypes.TypeDescriptor) bool {
 	if elemDesc.Kind != reflect.Array ||
 		elemDesc.SszType != ssztypes.SszVectorType ||
 		elemDesc.GoTypeFlags&ssztypes.GoTypeFlagIsByteArray == 0 ||
+		elemDesc.SszCompatFlags != 0 ||
 		elemDesc.GoTypeFlags&(ssztypes.GoTypeFlagIsPointer|ssztypes.GoTypeFlagIsString) != 0 ||
 		elemDesc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagHasSizeExpr) != 0 {
 		return false
@@ -1062,7 +1073,7 @@ func (ctx *unmarshalContext) unmarshalVector(desc *ssztypes.TypeDescriptor, varN
 		expandSlice()
 
 		// bulk uint64 lists
-		if desc.ElemDesc.SszType == ssztypes.SszUint64Type && desc.ElemDesc.Kind == reflect.Uint64 && desc.ElemDesc.GoTypeFlags&(ssztypes.GoTypeFlagIsTime|ssztypes.GoTypeFlagIsPointer) == 0 {
+		if isBulkUint64Elem(desc.ElemDesc) {
 			ctx.appendCode(indent, "sszutils.UnmarshalUint64Slice(%s[:%s], buf)\n", indexValueVar, intLitStr(limitVar))
 			return nil
 		}
@@ -1210,7 +1221,7 @@ func (ctx *unmarshalContext) unmarshalList(desc *ssztypes.TypeDescriptor, varNam
 		}
 
 		// bulk uint64 lists
-		if desc.ElemDesc.SszType == ssztypes.SszUint64Type && desc.ElemDesc.Kind == reflect.Uint64 && desc.ElemDesc.GoTypeFlags&(ssztypes.GoTypeFlagIsTime|ssztypes.GoTypeFlagIsPointer) == 0 {
+		if isBulkUint64Elem(desc.ElemDesc) {
 			ctx.appendCode(indent, "itemCount := len(buf) / 8\n")
 			errCode := "sszutils.ErrListNotAlignedFn(len(buf), 8)"
 			ctx.appendCode(indent, "if len(buf)%%8 != 0 {\n\treturn %s\n}\n", typePath.getErrorWith(errCode))

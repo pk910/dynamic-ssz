@@ -191,6 +191,88 @@ func TestReflectFrontendBulkByteElems(t *testing.T) {
 	}
 }
 
+// checkedKey and checkedNum have their own SSZ methods, which refuse a zero
+// value.
+type checkedKey [48]byte
+
+func (k *checkedKey) SizeSSZ() int { return 48 }
+
+func (k *checkedKey) MarshalSSZTo(buf []byte) ([]byte, error) {
+	if *k == (checkedKey{}) {
+		return nil, errors.New("zero key")
+	}
+	return append(buf, k[:]...), nil
+}
+
+func (k *checkedKey) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != 48 {
+		return errors.New("bad key size")
+	}
+	copy(k[:], buf)
+	if *k == (checkedKey{}) {
+		return errors.New("zero key")
+	}
+	return nil
+}
+
+type checkedNum uint64
+
+func (n *checkedNum) SizeSSZ() int { return 8 }
+
+func (n *checkedNum) MarshalSSZTo(buf []byte) ([]byte, error) {
+	if *n == 0 {
+		return nil, errors.New("zero num")
+	}
+	return binary.LittleEndian.AppendUint64(buf, uint64(*n)), nil
+}
+
+func (n *checkedNum) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != 8 {
+		return errors.New("bad num size")
+	}
+	*n = checkedNum(binary.LittleEndian.Uint64(buf))
+	if *n == 0 {
+		return errors.New("zero num")
+	}
+	return nil
+}
+
+type checkedElemsHolder struct {
+	KV [4]checkedKey
+	KL []checkedKey `ssz-max:"8"`
+	NV [4]checkedNum
+	NL []checkedNum `ssz-max:"8"`
+	R  [4][32]byte
+	U  [4]uint64
+}
+
+// An element with its own SSZ methods is marshaled and unmarshaled through
+// them, not copied in bulk, so their checks still run. Plain elements are
+// still copied in bulk.
+func TestGenerateBulkElemsOwnMethods(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[checkedElemsHolder](), WithCreateEncoderFn(), WithCreateDecoderFn()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	// Only R and U are copied in bulk, once per method.
+	for _, call := range []string{"MarshalFixedBytesSlice", "UnmarshalFixedBytesSlice", "MarshalUint64Slice", "UnmarshalUint64Slice", "EncodeUint64Slice", "DecodeUint64Slice"} {
+		if n := strings.Count(code, "sszutils."+call+"("); n != 1 {
+			t.Errorf("%s emitted %d times, want 1", call, n)
+		}
+	}
+	// The four checked fields call the element's methods in the buffer and the
+	// stream code.
+	for _, call := range []string{`\[\w+\]\.MarshalSSZTo\(`, `\[\w+\]\.UnmarshalSSZ\(`} {
+		if n := len(regexp.MustCompile(call).FindAllString(code, -1)); n != 8 {
+			t.Errorf("%s emitted %d times, want 8", call, n)
+		}
+	}
+}
+
 func TestGenerateLimitlessListRoot(t *testing.T) {
 	t.Run("HashRefused", func(t *testing.T) {
 		cg := NewCodeGenerator(nil)
@@ -3752,6 +3834,114 @@ func TestShallowFloorFrontEndParity(t *testing.T) {
 	}
 	if parsed.MinSize != 71 || cached.MinSize != 71 {
 		t.Fatalf("MinSize: parser %d, type cache %d, want the declared 71 on both", parsed.MinSize, cached.MinSize)
+	}
+}
+
+// Types of this package shaped like SpecPairHolder and SpecPairHolderParent,
+// for the reflect front end.
+type (
+	reflectSpecPairHolder struct {
+		A    uint64
+		Elem *tests.SpecPairElem
+	}
+	reflectSpecPairHolderParent struct {
+		X      uint64
+		Holder *reflectSpecPairHolder
+	}
+)
+
+// A variable-size type described without its subtree may take sizes and
+// limits from the spec, so both front ends describe it as carrying a spec
+// expression. A type that holds it only through a child of the same run is
+// then not served by that child's static methods, which run under the global
+// specs: every spec-aware method of the parent passes its spec set on.
+func TestDelegatedDynamicChildKeepsSpecSet(t *testing.T) {
+	scope := loadTestsPackage(t).Types.Scope()
+	lookup := func(name string) types.Type {
+		obj := scope.Lookup(name)
+		if obj == nil {
+			t.Fatalf("%s not found", name)
+		}
+		return obj.Type()
+	}
+	elem := types.NewPointer(lookup("SpecPairElem"))
+	if !NewParser().fullyDelegatesSSZ(elem) {
+		t.Skip("generated code not present; SpecPairElem delegates nothing")
+	}
+	resolver := func(t types.Type) string {
+		if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		if named, ok := types.Unalias(t).(*types.Named); ok && named.Obj().Name() == "SpecPairElem" {
+			tag, _ := sszutils.LookupAnnotation(reflect.TypeFor[tests.SpecPairElem]())
+			return tag
+		}
+		return ""
+	}
+
+	p := NewParser()
+	p.AnnotationResolver = resolver
+	parsed, err := p.GetTypeDescriptor(elem, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("parser: %v", err)
+	}
+	generating := ssztypes.NewTypeCache(nil)
+	generating.DisableSpecResolution()
+	cached, err := generating.GetTypeDescriptor(reflect.TypeFor[*tests.SpecPairElem](), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("type cache: %v", err)
+	}
+	if parsed.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr == 0 || cached.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr == 0 {
+		t.Fatalf("spec expression flag: parser %v, type cache %v, want it on both",
+			parsed.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr != 0, cached.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr != 0)
+	}
+
+	check := func(t *testing.T, code, parent string) {
+		t.Helper()
+		for _, method := range []string{
+			"MarshalSSZDyn(ds sszutils.DynamicSpecs, ",
+			"UnmarshalSSZDyn(ds sszutils.DynamicSpecs, ",
+			"SizeSSZDyn(ds sszutils.DynamicSpecs)",
+			"HashTreeRootWithDyn(ds sszutils.DynamicSpecs, ",
+		} {
+			if want := "func (t *" + parent + ") " + method; !strings.Contains(code, want) {
+				t.Errorf("generated code lacks %q: the method drops its spec set", want)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts []CodeGeneratorOption
+	}{
+		{"default", nil},
+		{"legacy", []CodeGeneratorOption{WithCreateLegacyFn()}},
+	} {
+		t.Run("go/types/"+tc.name, func(t *testing.T) {
+			cg := NewCodeGenerator(nil)
+			cg.SetAnnotationResolver(resolver)
+			cg.BuildFile("gen_holder.go", append(tc.opts,
+				WithGoTypesType(lookup("SpecPairHolder")),
+				WithGoTypesType(lookup("SpecPairHolderParent")),
+			)...)
+			files, err := cg.GenerateToMap()
+			if err != nil {
+				t.Fatalf("GenerateToMap failed: %v", err)
+			}
+			check(t, files["gen_holder.go"], "SpecPairHolderParent")
+		})
+		t.Run("reflect/"+tc.name, func(t *testing.T) {
+			cg := NewCodeGenerator(nil)
+			cg.BuildFile("gen_holder.go", append(tc.opts,
+				WithReflectType(reflect.TypeFor[reflectSpecPairHolder]()),
+				WithReflectType(reflect.TypeFor[reflectSpecPairHolderParent]()),
+			)...)
+			files, err := cg.GenerateToMap()
+			if err != nil {
+				t.Fatalf("GenerateToMap failed: %v", err)
+			}
+			check(t, files["gen_holder.go"], "reflectSpecPairHolderParent")
+		})
 	}
 }
 

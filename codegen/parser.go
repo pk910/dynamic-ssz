@@ -1167,7 +1167,11 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 					desc.SszTypeFlags |= ssztypes.SszTypeFlagHasSizeExpr
 				}
 			case "false":
-				desc.SszTypeFlags |= ssztypes.SszTypeFlagIsDynamic
+				// A delegated type is not traversed, so what a size or limit
+				// below it takes from the spec is not seen. It is treated as
+				// carrying a spec expression, and the types that hold it are
+				// not served by a static method that baked the values in.
+				desc.SszTypeFlags |= ssztypes.SszTypeFlagIsDynamic | ssztypes.SszTypeFlagHasMaxExpr
 			default:
 				return nil, fmt.Errorf("invalid ssz-static value %q for type %v (must be \"true\" or \"false\")", staticStr, originalType)
 			}

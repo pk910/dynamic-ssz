@@ -56,7 +56,7 @@ func GetZeroHash(depth int) []byte {
 // GetZeroHashes returns the full array of precomputed SHA256 zero hashes for
 // all 65 merkle tree depth levels.
 func GetZeroHashes() [65][32]byte {
-	return SHA256.ZeroHashes()
+	return SHA256.zero().hashes
 }
 
 func logfn(format string, a ...any) {
