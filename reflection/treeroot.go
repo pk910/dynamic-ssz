@@ -133,6 +133,12 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 			sourceValuePtr := getPtr(sourceValue)
 
 			if sourceType.SszCompatFlags&ssztypes.SszCompatFlagFastsszHashRootWith != 0 && sourceType.HashTreeRootWithMethod != nil {
+				// A method over a walker interface without ChunkSize lays out
+				// chunks of sszutils.DefaultChunkSize bytes, so it has no root
+				// under a walker of another chunk size.
+				if sourceType.SszCompatFlags&ssztypes.SszCompatFlagFixedChunkHashRootWith != 0 && hh.ChunkSize() != sszutils.DefaultChunkSize {
+					return sszutils.NewSszErrorf(sszutils.ErrChunkSizeMismatch, "%s has a HashTreeRootWith over a walker interface without ChunkSize, which lays out %d-byte chunks", sourceType.Type, sszutils.DefaultChunkSize)
+				}
 				results := sourceType.HashTreeRootWithMethod.Func.Call([]reflect.Value{sourceValuePtr, reflect.ValueOf(hh)})
 				if len(results) > 0 && !results[0].IsNil() {
 					// The compat gate only admits methods whose return type is

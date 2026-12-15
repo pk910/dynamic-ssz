@@ -11387,3 +11387,109 @@ func TestHashTreeRootToDeclaredHash(t *testing.T) {
 		t.Errorf("SHA256 root by the call option: %x, %v", root, err)
 	}
 }
+
+// legacyWalker stands for the walker interface of a third-party library: it
+// has what a hash method laid out for 32-byte chunks calls, and no ChunkSize.
+type legacyWalker interface {
+	Index() int
+	Append(b []byte)
+	Merkleize(indx int)
+}
+
+// legacyRoots hashes its two roots as a method written against legacyWalker
+// does: appended as the 32-byte chunks they are.
+type legacyRoots struct{ R [2][32]byte }
+
+func (l *legacyRoots) HashTreeRootWith(hh legacyWalker) error {
+	indx := hh.Index()
+	hh.Append(l.R[0][:])
+	hh.Append(l.R[1][:])
+	hh.Merkleize(indx)
+	return nil
+}
+
+// sizedRoots is legacyRoots with a method over the walker of this library,
+// which gives every root a chunk of the walker's size.
+type sizedRoots struct{ R [2][32]byte }
+
+func (s *sizedRoots) HashTreeRootWith(hh sszutils.HashWalker) error {
+	indx := hh.StartTree(sszutils.TreeTypeBinary)
+	hh.PutBytes(s.R[0][:])
+	hh.PutBytes(s.R[1][:])
+	hh.Merkleize(indx)
+	return nil
+}
+
+// plainRoots is the same value without a hash method.
+type plainRoots struct{ R [2][32]byte }
+
+// A HashTreeRootWith over a walker interface without ChunkSize lays out
+// 32-byte chunks: it is called by a walker of 32-byte chunks and refused by
+// one of another chunk size, where a method over the walker of this library
+// is called by both.
+func TestHashTreeRootWithFixedChunks(t *testing.T) {
+	roots := [2][32]byte{{1, 31: 2}, {3, 31: 4}}
+	legacy := &struct {
+		X uint64
+		L legacyRoots
+	}{X: 7, L: legacyRoots{R: roots}}
+	sized := &struct {
+		X uint64
+		L sizedRoots
+	}{X: 7, L: sizedRoots{R: roots}}
+	plain := &struct {
+		X uint64
+		L plainRoots
+	}{X: 7, L: plainRoots{R: roots}}
+	wide := WithHashAlgorithm(wideHash)
+
+	for name, ds := range map[string]*DynSsz{
+		"reflection":         NewDynSsz(nil),
+		"without delegation": NewDynSsz(nil, WithNoDelegation()),
+	} {
+		want, err := ds.HashTreeRoot(plain)
+		if err != nil {
+			t.Fatalf("%s: plain root: %v", name, err)
+		}
+		for kind, value := range map[string]any{"legacy": legacy, "sized": sized} {
+			if got, rootErr := ds.HashTreeRoot(value); rootErr != nil || got != want {
+				t.Errorf("%s: %s root %x, %v; want %x", name, kind, got, rootErr, want)
+			}
+		}
+
+		wantWide, err := ds.HashTreeRootTo(plain, nil, wide)
+		if err != nil {
+			t.Fatalf("%s: plain root of 40-byte chunks: %v", name, err)
+		}
+		if got, rootErr := ds.HashTreeRootTo(sized, nil, wide); rootErr != nil || !bytes.Equal(got, wantWide) {
+			t.Errorf("%s: sized root of 40-byte chunks %x, %v; want %x", name, got, rootErr, wantWide)
+		}
+
+		for kind, value := range map[string]any{"holder": legacy, "value": &legacy.L} {
+			if _, rootErr := ds.HashTreeRootTo(value, nil, wide); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) {
+				t.Errorf("%s: legacy %s under 40-byte chunks: err = %v, want ErrChunkSizeMismatch", name, kind, rootErr)
+			}
+			if _, treeErr := ds.GetTree(value, wide); !errors.Is(treeErr, sszutils.ErrChunkSizeMismatch) {
+				t.Errorf("%s: legacy %s tree of 40-byte chunks: err = %v, want ErrChunkSizeMismatch", name, kind, treeErr)
+			}
+			for walker, hw := range map[string]sszutils.HashWalker{
+				"hasher":  hasher.NewHasherWithAlgorithm(wideHash),
+				"wrapper": treeproof.NewWrapper(treeproof.WithAlgorithm(wideHash)),
+			} {
+				if walkErr := ds.HashTreeRootWith(value, hw, wide); !errors.Is(walkErr, sszutils.ErrChunkSizeMismatch) {
+					t.Errorf("%s: legacy %s walked by a %s of 40-byte chunks: err = %v, want ErrChunkSizeMismatch", name, kind, walker, walkErr)
+				}
+			}
+		}
+	}
+
+	// Without the method the value is walked, under any chunk size.
+	walked := NewDynSsz(nil, WithNoFastSsz())
+	wantWide, err := walked.HashTreeRootTo(plain, nil, wide)
+	if err != nil {
+		t.Fatalf("plain root of 40-byte chunks: %v", err)
+	}
+	if got, rootErr := walked.HashTreeRootTo(legacy, nil, wide); rootErr != nil || !bytes.Equal(got, wantWide) {
+		t.Errorf("legacy root of 40-byte chunks without its method %x, %v; want %x", got, rootErr, wantWide)
+	}
+}

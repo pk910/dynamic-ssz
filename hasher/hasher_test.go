@@ -3786,6 +3786,133 @@ func TestHasherChunkCount(t *testing.T) {
 				}
 			}
 		}
+		for _, n := range []int{-1, -chunk + 1, -chunk, -chunk - 1, -1 << 20, math.MinInt} {
+			if got := h.chunks(n); got != 0 {
+				t.Fatalf("chunk %d: chunks(%d) = %d, want 0", chunk, n, got)
+			}
+		}
+	}
+}
+
+// A scope closed below one that is still open leaves that one beginning past
+// the end of the buffer. It holds nothing: a hint on it reduces nothing and
+// grows nothing, with and without background hashing, and the walk ends
+// reporting the scope that was never closed.
+func TestHasherScopeClosedBelowOpenScope(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	defer DisableAsyncHashing()
+
+	walks := map[string]func(h *Hasher, outer int){
+		"binary scope": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeBinary)
+			h.PutUint64(3)
+			h.PutUint64(4)
+			h.Merkleize(outer)
+			h.Collapse()
+		},
+		"progressive scope": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeProgressive)
+			h.PutUint64(3)
+			h.PutUint64(4)
+			h.Merkleize(outer)
+			h.Collapse()
+		},
+		"packed scope appended to": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+			h.AppendUint64(3)
+			h.Merkleize(outer)
+			h.AppendUint64(4)
+			h.Collapse()
+		},
+		"collapsed binary scope": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeBinary)
+			for i := 0; i < 600; i++ {
+				h.PutUint64(uint64(i))
+			}
+			h.Collapse()
+			h.Merkleize(outer)
+			h.PutUint64(5)
+			h.Collapse()
+		},
+		"progressive scope behind its roots": func(h *Hasher, outer int) {
+			inner := h.StartTree(sszutils.TreeTypeProgressive)
+			for i := 0; i < 600; i++ {
+				h.PutUint64(uint64(i))
+			}
+			h.Collapse()
+			h.Merkleize(inner + h.ChunkSize())
+			h.Collapse()
+		},
+	}
+	for _, chunk := range []int{32, 40} {
+		alg := SHA256Native
+		if chunk != sszutils.DefaultChunkSize {
+			alg = chunkAlgorithm(t, chunk)
+		}
+		for _, async := range []bool{false, true} {
+			DisableAsyncHashing()
+			if async {
+				EnableAsyncHashing(2)
+			}
+			for name, walk := range walks {
+				h := NewHasherWithAlgorithm(alg)
+				h.SetAsyncHashing(async)
+				before := cap(h.buf)
+				outer := h.StartTree(sszutils.TreeTypeBinary)
+				h.PutUint64(1)
+				h.PutUint64(2)
+				walk(h, outer)
+				if cap(h.buf) != before {
+					t.Errorf("chunk %d, async %v, %s: buffer grew from %d to %d bytes", chunk, async, name, before, cap(h.buf))
+				}
+				if _, err := h.HashRootTo(nil); err == nil || err.Error() != "unfinished hashing scopes" {
+					t.Errorf("chunk %d, async %v, %s: err = %v, want the unfinished scopes", chunk, async, name, err)
+				}
+			}
+		}
+	}
+}
+
+// A scope reduced in another shape than it was opened for is refused whether
+// its values fill the chunks of the hasher evenly or are laid out in chunks
+// when it closes.
+func TestHasherPackedScopeShape(t *testing.T) {
+	closes := map[string]struct {
+		shape sszutils.TreeType
+		close func(h *Hasher, idx int)
+	}{
+		"binary as progressive":               {sszutils.TreeTypeBinary, func(h *Hasher, idx int) { h.MerkleizeProgressive(idx) }},
+		"binary as progressive with mixin":    {sszutils.TreeTypeBinary, func(h *Hasher, idx int) { h.MerkleizeProgressiveWithMixin(idx, 4) }},
+		"binary as progressive active fields": {sszutils.TreeTypeBinary, func(h *Hasher, idx int) { h.MerkleizeProgressiveWithActiveFields(idx, []byte{1}) }},
+		"progressive as binary":               {sszutils.TreeTypeProgressive, func(h *Hasher, idx int) { h.Merkleize(idx) }},
+		"progressive as binary with mixin":    {sszutils.TreeTypeProgressive, func(h *Hasher, idx int) { h.MerkleizeWithMixin(idx, 4, 8) }},
+	}
+	for _, chunk := range []int{32, 40} {
+		alg := SHA256Native
+		if chunk != sszutils.DefaultChunkSize {
+			alg = chunkAlgorithm(t, chunk)
+		}
+		// Values of 8 bytes fill a chunk of 40 bytes evenly, values of 16 do
+		// not.
+		for _, size := range []int64{8, 16} {
+			for name, tc := range closes {
+				h := NewHasherWithAlgorithm(alg)
+				idx := h.StartTree(tc.shape | sszutils.PackedTreeType(size))
+				h.Append(make([]byte, 64))
+				tc.close(h, idx)
+				if err := h.HashErr(); !errors.Is(err, sszutils.ErrScopeShapeMismatch) {
+					t.Errorf("chunk %d, values of %d bytes, %s: err = %v, want ErrScopeShapeMismatch", chunk, size, name, err)
+				}
+
+				// A scope opened without a shape takes either reduction.
+				h = NewHasherWithAlgorithm(alg)
+				idx = h.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(size))
+				h.Append(make([]byte, 64))
+				tc.close(h, idx)
+				if err := h.HashErr(); errors.Is(err, sszutils.ErrScopeShapeMismatch) {
+					t.Errorf("chunk %d, values of %d bytes, undeclared scope closed like %q: err = %v", chunk, size, name, err)
+				}
+			}
+		}
 	}
 }
 

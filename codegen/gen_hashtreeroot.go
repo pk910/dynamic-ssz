@@ -349,6 +349,10 @@ func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, var
 		case isFastsszHashWith:
 			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "HashTreeRootWith")
 			appendPackedStart()
+			if desc.SszCompatFlags&ssztypes.SszCompatFlagFixedChunkHashRootWith != 0 {
+				refusal := fmt.Sprintf("sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, %q)", fmt.Sprintf("%s has a HashTreeRootWith over a walker interface without ChunkSize, which lays out %d-byte chunks", describeDescriptor(desc), sszutils.DefaultChunkSize))
+				ctx.appendCode(indent, "if hh.ChunkSize() != sszutils.DefaultChunkSize {\n\treturn %s\n}\n", typePath.getErrorWith(refusal))
+			}
 			ctx.appendCode(indent, "if err := %s.%s(hh%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
 			if padDelegate {
 				ctx.appendCode(indent, "hh.FillUpTo32()\n")

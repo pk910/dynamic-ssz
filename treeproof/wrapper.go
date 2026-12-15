@@ -121,8 +121,10 @@ func (w *Wrapper) ChunkSize() int {
 // emptyChunk is one zero chunk of sszutils.DefaultChunkSize bytes.
 var emptyChunk [sszutils.DefaultChunkSize]byte
 
-// chunks returns the number of whole chunks in n bytes.
+// chunks returns the number of whole chunks in n bytes, and none for a
+// region that ends before it begins.
 func (w *Wrapper) chunks(n int) int {
+	n = max(n, 0)
 	if w.extra == 0 {
 		return int(uint(n) / sszutils.DefaultChunkSize)
 	}

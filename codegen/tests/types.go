@@ -2129,6 +2129,58 @@ type ForeignHashWithHolder struct {
 
 var ForeignHashWithHolder_Payload = ForeignHashWithHolder{F: ForeignHashWith{A: 0x0102030405060708}, Y: 9}
 
+// LegacyWalker stands for the walker interface of a third-party library: it
+// has what a hash method laid out for 32-byte chunks calls, and no ChunkSize.
+type LegacyWalker interface {
+	Index() int
+	Append(b []byte)
+	Merkleize(indx int)
+}
+
+// ForeignLegacyRoots hashes its two roots as a method written against
+// LegacyWalker does: appended as the 32-byte chunks they are.
+type ForeignLegacyRoots struct{ R [2][32]byte }
+
+func (f *ForeignLegacyRoots) HashTreeRootWith(hh LegacyWalker) error {
+	indx := hh.Index()
+	hh.Append(f.R[0][:])
+	hh.Append(f.R[1][:])
+	hh.Merkleize(indx)
+	return nil
+}
+
+type ForeignLegacyRootsHolder struct {
+	X uint64
+	L ForeignLegacyRoots
+}
+
+var ForeignLegacyRootsHolder_Payload = ForeignLegacyRootsHolder{
+	X: 7,
+	L: ForeignLegacyRoots{R: [2][32]byte{{1, 31: 2}, {3, 31: 4}}},
+}
+
+// ForeignSizedRoots is ForeignLegacyRoots with a method over the walker of
+// this library, which gives every root a chunk of the walker's size.
+type ForeignSizedRoots struct{ R [2][32]byte }
+
+func (f *ForeignSizedRoots) HashTreeRootWith(hh sszutils.HashWalker) error {
+	indx := hh.StartTree(sszutils.TreeTypeBinary)
+	hh.PutBytes(f.R[0][:])
+	hh.PutBytes(f.R[1][:])
+	hh.Merkleize(indx)
+	return nil
+}
+
+type ForeignSizedRootsHolder struct {
+	X uint64
+	L ForeignSizedRoots
+}
+
+var ForeignSizedRootsHolder_Payload = ForeignSizedRootsHolder{
+	X: 7,
+	L: ForeignSizedRoots{R: [2][32]byte{{1, 31: 2}, {3, 31: 4}}},
+}
+
 // ForeignRootOnlyList carries the fastssz method set without a
 // HashTreeRootWith, over a list without a limit: its structure has no hash
 // tree root, so its root is the one its method gives.

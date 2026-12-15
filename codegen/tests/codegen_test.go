@@ -7476,6 +7476,51 @@ func TestCodegenRootOnlyChildWithoutStructureRoot(t *testing.T) {
 	}
 }
 
+// A child whose HashTreeRootWith takes a walker interface without ChunkSize
+// is hashed by its method under 32-byte chunks and has no root under another
+// chunk size, with both engines. A child whose method takes the walker of
+// this library is hashed by it under either.
+func TestCodegenFixedChunkChild(t *testing.T) {
+	legacy := ForeignLegacyRootsHolder_Payload
+	sized := ForeignSizedRootsHolder_Payload
+	plain := struct {
+		X uint64
+		L struct{ R [2][32]byte }
+	}{X: legacy.X}
+	plain.L.R = legacy.L.R
+	wide := dynssz.WithHashAlgorithm(WideHash)
+
+	walked := dynssz.NewDynSsz(nil)
+	want, err := walked.HashTreeRoot(&plain)
+	if err != nil {
+		t.Fatalf("plain root: %v", err)
+	}
+	wantWide, err := walked.HashTreeRootTo(&plain, nil, wide)
+	if err != nil {
+		t.Fatalf("plain root of 40-byte chunks: %v", err)
+	}
+
+	for name, ds := range map[string]*dynssz.DynSsz{
+		"generated":  dynssz.NewDynSsz(nil),
+		"reflection": dynssz.NewDynSsz(nil, dynssz.WithNoDelegation()),
+	} {
+		for kind, value := range map[string]any{"legacy": &legacy, "sized": &sized} {
+			if root, rootErr := ds.HashTreeRoot(value); rootErr != nil || root != want {
+				t.Errorf("%s %s: root %x, %v; want %x", name, kind, root, rootErr, want)
+			}
+		}
+		if root, rootErr := ds.HashTreeRootTo(&sized, nil, wide); rootErr != nil || !bytes.Equal(root, wantWide) {
+			t.Errorf("%s sized under 40-byte chunks: root %x, %v; want %x", name, root, rootErr, wantWide)
+		}
+		if _, rootErr := ds.HashTreeRootTo(&legacy, nil, wide); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) {
+			t.Errorf("%s legacy under 40-byte chunks: err = %v, want ErrChunkSizeMismatch", name, rootErr)
+		}
+		if _, treeErr := ds.GetTree(&legacy, wide); !errors.Is(treeErr, sszutils.ErrChunkSizeMismatch) {
+			t.Errorf("%s legacy tree of 40-byte chunks: err = %v, want ErrChunkSizeMismatch", name, treeErr)
+		}
+	}
+}
+
 // A child with an argument-less HashTreeRoot() and a limit expression is
 // walked under another hash by both engines, whether the expression resolves
 // to the static limit or to another one.

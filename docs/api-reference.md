@@ -431,7 +431,12 @@ A custom type that should follow the algorithm implements
 
 A child that implements `HashTreeRootWith(hh)` or
 `HashTreeRootWithDyn(ds, hh)` hashes into the walker and works under every
-algorithm.
+algorithm of 32-byte chunks. Under an algorithm of another chunk size the
+method has to be one that can ask the walker for it: its parameter is the
+library's `HashWalker`, or another interface with `ChunkSize()`. A
+`HashTreeRootWith(hh)` over a walker interface without `ChunkSize()`, such as
+fastssz's `ssz.HashWalker`, lays out 32-byte chunks, so hashing fails with
+`ErrChunkSizeMismatch` there, on both engines.
 
 The package-level `hasher.GetZeroHash`, `hasher.FastHasherPool`,
 `hasher.DefaultHasherPool` and `hasher.WithDefaultHasher` are those of SHA-256.
@@ -550,6 +555,8 @@ of `HashTreeRoot()` when its parameter is an interface that the library's
 `HashWalker` satisfies (such as fastssz's `ssz.HashWalker`). The
 `HashTreeRootWith(*ssz.Hasher)` form that `sszgen` emits by default takes a
 concrete foreign type, so it is not called; `HashTreeRoot()` is used instead.
+A method whose parameter interface has no `ChunkSize()` is called by a walker
+of 32-byte chunks only (see [hash algorithms](#hash-algorithms)).
 
 Hash methods are called wherever the value sits. A list or vector of basic
 values opens a packed walker scope (`StartTree` with `sszutils.TreeTypePacked`

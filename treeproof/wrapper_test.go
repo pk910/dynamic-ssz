@@ -2419,3 +2419,60 @@ func TestWrapperSpreadsOverSubtreeRoots(t *testing.T) {
 		t.Errorf("root %x, %v; want %x", got, rootErr, want)
 	}
 }
+
+// A region that ends before it begins holds no chunks, in a tree of any chunk
+// size.
+func TestWrapperChunkCount(t *testing.T) {
+	for _, chunk := range []int{32, 40} {
+		w := NewWrapper(WithAlgorithm(chunkAlgorithm(t, chunk)))
+		for _, n := range []int{-1, -chunk, -chunk - 1, -1 << 20} {
+			if got := w.chunks(n); got != 0 {
+				t.Errorf("chunk %d: chunks(%d) = %d, want 0", chunk, n, got)
+			}
+		}
+		if got := w.chunks(3*chunk + 1); got != 3 {
+			t.Errorf("chunk %d: chunks(%d) = %d, want 3", chunk, 3*chunk+1, got)
+		}
+	}
+}
+
+// A scope reduced in another shape than it was opened for is refused by the
+// tree as hasher.Hasher refuses it, whether its values fill the chunks evenly
+// or are laid out in chunks when it closes.
+func TestWrapperPackedScopeShape(t *testing.T) {
+	closes := map[string]struct {
+		shape   sszutils.TreeType
+		refused bool
+		close   func(hw sszutils.HashWalker, idx int)
+	}{
+		"binary as progressive":                {sszutils.TreeTypeBinary, true, func(hw sszutils.HashWalker, idx int) { hw.MerkleizeProgressive(idx) }},
+		"binary as progressive with mixin":     {sszutils.TreeTypeBinary, true, func(hw sszutils.HashWalker, idx int) { hw.MerkleizeProgressiveWithMixin(idx, 4) }},
+		"binary as progressive active fields":  {sszutils.TreeTypeBinary, true, func(hw sszutils.HashWalker, idx int) { hw.MerkleizeProgressiveWithActiveFields(idx, []byte{1}) }},
+		"progressive as binary":                {sszutils.TreeTypeProgressive, true, func(hw sszutils.HashWalker, idx int) { hw.Merkleize(idx) }},
+		"progressive as binary with mixin":     {sszutils.TreeTypeProgressive, true, func(hw sszutils.HashWalker, idx int) { hw.MerkleizeWithMixin(idx, 4, 8) }},
+		"undeclared as progressive":            {sszutils.TreeTypeNone, false, func(hw sszutils.HashWalker, idx int) { hw.MerkleizeProgressive(idx) }},
+		"undeclared as progressive with mixin": {sszutils.TreeTypeNone, false, func(hw sszutils.HashWalker, idx int) { hw.MerkleizeProgressiveWithMixin(idx, 4) }},
+		"undeclared as binary":                 {sszutils.TreeTypeNone, false, func(hw sszutils.HashWalker, idx int) { hw.Merkleize(idx) }},
+		"binary as binary":                     {sszutils.TreeTypeBinary, false, func(hw sszutils.HashWalker, idx int) { hw.Merkleize(idx) }},
+		"progressive as progressive":           {sszutils.TreeTypeProgressive, false, func(hw sszutils.HashWalker, idx int) { hw.MerkleizeProgressive(idx) }},
+	}
+	for _, chunk := range []int{32, 40} {
+		alg := chunkAlgorithm(t, chunk)
+		for _, size := range []int64{8, 16} {
+			for name, tc := range closes {
+				walkers := map[string]sszutils.HashWalker{
+					"hasher":  hasher.NewHasherWithAlgorithm(alg),
+					"wrapper": NewWrapper(WithAlgorithm(alg)),
+				}
+				for walker, hw := range walkers {
+					idx := hw.StartTree(tc.shape | sszutils.PackedTreeType(size))
+					hw.Append(make([]byte, 64))
+					tc.close(hw, idx)
+					if err := hw.HashErr(); errors.Is(err, sszutils.ErrScopeShapeMismatch) != tc.refused {
+						t.Errorf("chunk %d, values of %d bytes, %s, %s: err = %v, refusal wanted: %v", chunk, size, name, walker, err, tc.refused)
+					}
+				}
+			}
+		}
+	}
+}

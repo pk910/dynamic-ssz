@@ -55,7 +55,8 @@ const maxTreeDepth = 40
 // to half as many at the next depth. This cascades without memory movement.
 type treeLayer struct {
 	bufIdx      int  // byte offset where this scope started
-	incremental bool // true if opened via StartTree() with a tree shape, which the reduction must match; supports collapse
+	incremental bool // true if the scope supports collapse: opened via StartTree() with a tree shape, and its values need no laying out when it closes
+	declared    bool // true if opened via StartTree() with a tree shape, which the reduction must match
 	legacy      bool // true if opened via Index(): reduced in place, never deferred into the parent
 	collapsed   bool // true once at least one binary batch has been collapsed
 	progressive bool // true if using progressive tree shape
@@ -283,8 +284,11 @@ func (h *Hasher) ChunkSize() int {
 // buffer length of 48 bits up to this size.
 const maxRecipChunk = 1 << 16
 
-// chunks returns the number of whole chunks in n bytes.
+// chunks returns the number of whole chunks in n bytes. A region that ends
+// before it begins, which a scope closed below an open one leaves behind,
+// holds none.
 func (h *Hasher) chunks(n int) int {
+	n = max(n, 0)
 	if h.recip == 0 {
 		return n / h.chunk
 	}
@@ -1249,6 +1253,7 @@ func (h *Hasher) StartTree(treeType sszutils.TreeType) int {
 	layer := h.pushLayer()
 	layer.bufIdx = idx
 	layer.incremental = treeType != sszutils.TreeTypeNone
+	layer.declared = layer.incremental
 	layer.legacy = false
 	layer.progressive = treeType == sszutils.TreeTypeProgressive
 	layer.packed = packed
@@ -1290,6 +1295,7 @@ func (h *Hasher) Index() int {
 	layer := h.pushLayer()
 	layer.bufIdx = idx
 	layer.incremental = false
+	layer.declared = false
 	layer.legacy = true
 	return idx
 }
@@ -2066,7 +2072,7 @@ func (h *Hasher) MerkleizeProgressive(indx int) {
 		if layer.spread != 0 {
 			h.spreadValues(indx, int(layer.spread))
 		}
-		if !layer.progressive && layer.incremental {
+		if !layer.progressive && layer.declared {
 			h.setHashErr(sszutils.ErrScopeShapeMismatch)
 		}
 		if layer.pendCount > 0 {
@@ -2116,7 +2122,7 @@ func (h *Hasher) MerkleizeProgressiveWithMixin(indx int, num uint64) {
 		if layer.spread != 0 {
 			h.spreadValues(indx, int(layer.spread))
 		}
-		if !layer.progressive && layer.incremental {
+		if !layer.progressive && layer.declared {
 			h.setHashErr(sszutils.ErrScopeShapeMismatch)
 		}
 		if layer.pendCount > 0 {
@@ -2159,7 +2165,7 @@ func (h *Hasher) MerkleizeProgressiveWithActiveFields(indx int, activeFields []b
 		if layer.spread != 0 {
 			h.spreadValues(indx, int(layer.spread))
 		}
-		if !layer.progressive && layer.incremental {
+		if !layer.progressive && layer.declared {
 			h.setHashErr(sszutils.ErrScopeShapeMismatch)
 		}
 		if layer.pendCount > 0 {
