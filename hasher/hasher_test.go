@@ -3833,7 +3833,7 @@ func TestHasherScopeClosedBelowOpenScope(t *testing.T) { //nolint:paralleltest /
 			h.PutUint64(5)
 			h.Collapse()
 		},
-		"progressive scope behind its roots": func(h *Hasher, outer int) {
+		"progressive scope behind its roots": func(h *Hasher, _ int) {
 			inner := h.StartTree(sszutils.TreeTypeProgressive)
 			for i := 0; i < 600; i++ {
 				h.PutUint64(uint64(i))
