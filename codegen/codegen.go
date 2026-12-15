@@ -121,6 +121,9 @@ type CodeGeneratorOptions struct {
 	// filled in before emitting a type, so the emitters can read the floor a
 	// delegated type declared (see delegateFloor).
 	annotationResolver func(types.Type) string
+	// staticFlags collects the flags of the static methods the emitters gave
+	// the type.
+	staticFlags ssztypes.SszCompatFlag
 }
 
 // CodeGeneratorTypeOption specifies a type to include in code generation with its specific options.
@@ -193,6 +196,16 @@ type CodeGeneratorTypeOptions struct {
 
 	// IsViewOnly marks this type as view-only (only generates view methods)
 	IsViewOnly bool
+
+	// compatKeys are the keys the type's compat flags are registered under.
+	compatKeys []string
+	// descriptors are the descriptors that stand for the type in the analyzed
+	// types, and holds the requested types its own descriptors hold.
+	descriptors []*ssztypes.TypeDescriptor
+	holds       []*CodeGeneratorTypeOptions
+	// code and annotations are the type's part of the generated file.
+	code        string
+	annotations string
 }
 
 // CodeGeneratorFileOptions contains the configuration for generating a complete Go source file.
@@ -687,6 +700,8 @@ func WithViewOnly() CodeGeneratorOption {
 type fileGenerationRequest struct {
 	FileName string
 	Options  *CodeGeneratorFileOptions
+
+	typePrinter *TypePrinter
 }
 
 // CodeGenerator manages batch generation of SSZ methods for multiple types across multiple files.
@@ -1014,10 +1029,14 @@ func (cg *CodeGenerator) GenerateToMap() (map[string]string, error) {
 		return nil, fmt.Errorf("failed to analyze types: %w", err)
 	}
 
+	if err := cg.emitTypes(); err != nil {
+		return nil, err
+	}
+
 	// generate code for each file
 	results := make(map[string]string)
 	for _, file := range cg.files {
-		code, err := cg.generateFile(file.Options.Package, file.Options)
+		code, err := cg.generateFile(file.typePrinter, file.Options)
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate code for %s: %w", file.FileName, err)
 		}

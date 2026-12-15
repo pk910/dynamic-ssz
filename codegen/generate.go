@@ -13,6 +13,7 @@ import (
 	"go/types"
 	"math/bits"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,9 +151,18 @@ func (cg *CodeGenerator) analyzeTypes() error {
 	for _, file := range cg.files {
 		for _, t := range file.Options.Types {
 			typeKey, _, _ := getTypeName(t)
-			compatFlags := getCompatFlags(t)
+			// Which static methods a type is given is known once its code is
+			// emitted. Every one it may be given is registered, so the
+			// descriptors are built as for a type that has them all, and
+			// settleStaticFlags drops the ones it was not given.
+			compatFlags := getCompatFlags(t) | staticMethodFlags(t)
 
-			cg.compatFlags[typeKey] = compatFlags
+			t.compatKeys = t.compatKeys[:0]
+			register := func(key string) {
+				cg.compatFlags[key] = compatFlags
+				t.compatKeys = append(t.compatKeys, key)
+			}
+			register(typeKey)
 
 			// Reflection-driven generation resolves compat flags through the type
 			// cache, which keys by package-qualified names; register that key as
@@ -160,23 +170,23 @@ func (cg *CodeGenerator) analyzeTypes() error {
 			qualifiedKey := ""
 			if t.ReflectType != nil {
 				if qualifiedKey = qualifiedReflectName(t.ReflectType); qualifiedKey != "" {
-					cg.compatFlags[qualifiedKey] = compatFlags
+					register(qualifiedKey)
 				}
 			}
 
 			// Also set compat flags for view types (they will have view methods available)
 			for _, viewType := range t.ViewGoTypesTypes {
 				viewKey := fmt.Sprintf("%v|%v", typeKey, getGoTypesTypeName(viewType))
-				cg.compatFlags[viewKey] = compatFlags
+				register(viewKey)
 			}
 
 			for _, viewType := range t.ViewReflectTypes {
 				viewKey := fmt.Sprintf("%v|%v", typeKey, getReflectTypeName(viewType))
-				cg.compatFlags[viewKey] = compatFlags
+				register(viewKey)
 
 				if qualifiedKey != "" {
 					if qualifiedView := qualifiedReflectName(viewType); qualifiedView != "" {
-						cg.compatFlags[fmt.Sprintf("%v|%v", qualifiedKey, qualifiedView)] = compatFlags
+						register(fmt.Sprintf("%v|%v", qualifiedKey, qualifiedView))
 					}
 				}
 			}
@@ -542,10 +552,7 @@ func dataCompatFlags(opts *CodeGeneratorOptions) ssztypes.SszCompatFlag {
 		}
 	}
 	if !opts.NoHashTreeRoot && (opts.CreateLegacyFn || opts.WithoutDynamicExpressions) {
-		if opts.CreateLegacyFn {
-			flags |= ssztypes.SszCompatFlagFastsszHashRoot
-		}
-		flags |= ssztypes.SszCompatFlagFastsszHashRootWith
+		flags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
 	}
 	return flags
 }
@@ -852,21 +859,11 @@ func packageScopeNames(t types.Type) []string {
 //   - Organized import statements
 //   - Variable declarations for error handling
 //   - Generated SSZ methods for all specified types
-func (cg *CodeGenerator) generateFile(packagePath string, opts *CodeGeneratorFileOptions) (string, error) {
+func (cg *CodeGenerator) generateFile(typePrinter *TypePrinter, opts *CodeGeneratorFileOptions) (string, error) {
 	if len(opts.Types) == 0 {
 		return "", fmt.Errorf("no types requested for generation")
 	}
 
-	typePrinter := NewTypePrinter(packagePath)
-	typePrinter.AddAlias("github.com/pk910/dynamic-ssz", "dynssz")
-	// Reserve the target package's top-level identifiers so a generated import
-	// alias (e.g. sszutils, hasher, binary, dynssz) never collides with one.
-	for _, t := range opts.Types {
-		if names := packageScopeNames(t.GoTypesType); names != nil {
-			typePrinter.ReserveNames(names)
-			break
-		}
-	}
 	codeBuilder := strings.Builder{}
 	annotationsBuilder := strings.Builder{}
 	hashParts := [][]byte{}
@@ -885,84 +882,22 @@ func (cg *CodeGenerator) generateFile(packagePath string, opts *CodeGeneratorFil
 		if t.Descriptor == nil {
 			return "", fmt.Errorf("type %s has no descriptor", t.TypeName)
 		}
-		if t.IsViewOnly && len(t.ViewDescriptors) == 0 {
-			return "", fmt.Errorf("type %s is view-only but declares no view types; add views or drop the view-only flag", t.TypeName)
-		}
 
-		// A recursive descriptor graph is only emittable when every cycle can be
-		// broken by a delegated method call; verify before emission so an
-		// unsupported shape produces a clear error instead of unbounded recursion.
-		// A generated child is reached through its static MarshalSSZTo either when
-		// fastssz delegation is enabled, or when WithoutDynamicExpressions forces
-		// the static path regardless of NoFastSsz. Dynamic* delegation only
-		// terminates a cycle when the emitter actually calls those methods, which
-		// it never does under WithoutDynamicExpressions (dynamic-only children are
-		// inlined there).
-		staticDelegation := !t.Options.NoFastSsz || t.Options.WithoutDynamicExpressions
-		dynamicDelegation := !t.Options.WithoutDynamicExpressions
-		if err := validateEmittableGraph(t.Descriptor, staticDelegation, dynamicDelegation); err != nil {
-			return "", fmt.Errorf("cannot generate code for %s: %w", t.TypeName, err)
-		}
-		for _, viewDesc := range t.ViewDescriptors {
-			if err := validateEmittableGraph(viewDesc, staticDelegation, dynamicDelegation); err != nil {
-				return "", fmt.Errorf("cannot generate code for view of %s: %w", t.TypeName, err)
-			}
-		}
-
-		t.Options.generated = cg.compatFlags
-		t.Options.annotationResolver = cg.annotationResolver
-
-		// The spec expressions of the type's methods are resolved together,
-		// by one method the DynSsz instance caches the result of, and each
-		// view's by a method of its own. They lead the type's methods, and
-		// are known once those are generated, so the methods are collected
-		// apart and appended after them.
-		set := newSpecSetGenerator(typePrinter.TypeString(t.Descriptor), typePrinter.InnerTypeString(t.Descriptor), typePrinter.InnerTypeString(t.Descriptor), "buildDynSSZSpecSet")
-		var viewSets []*specSetGenerator
-		methodsBuilder := strings.Builder{}
-
+		// The hash covers the static methods each type was given, which are
+		// settled once every type is emitted.
 		if !t.IsViewOnly {
 			hash := t.Descriptor.GetTypeHash()
 			hashParts = append(hashParts, hash[:])
-
-			err := cg.generateSSZMethods(t.Descriptor, typePrinter, &methodsBuilder, "", &t.Options, set)
-			if err != nil {
-				return "", fmt.Errorf("failed to generate code for %s: %w", t.TypeName, err)
-			}
-
-			// Declare static/dynamic so the reflection typecache can shallow-build
-			// this fully-delegated type without descending into its subtree.
-			fmt.Fprintf(&annotationsBuilder, "var _ = sszutils.Annotate[%s](`%s`)\n", typePrinter.InnerTypeString(t.Descriptor), delegateAnnotationFor(t.Descriptor, &t.Options))
 		}
-
-		// View methods bake spec expressions into their bodies; without dynamic
-		// expressions they would serve the default spec sizes to any spec-laden
-		// DynSsz (which delegates by interface assertion). Skipping them keeps
-		// the runtime on the reflection path, which sizes views correctly.
-		if len(t.ViewDescriptors) > 0 && !t.Options.WithoutDynamicExpressions {
+		if !t.Options.WithoutDynamicExpressions {
 			for _, viewDesc := range t.ViewDescriptors {
 				hash := viewDesc.GetTypeHash()
 				hashParts = append(hashParts, hash[:])
 			}
-
-			var err error
-			viewSets, err = cg.generateSSZViewMethods(t.Descriptor, t.ViewDescriptors, typePrinter, &methodsBuilder, &t.Options)
-			if err != nil {
-				return "", fmt.Errorf("failed to generate code for view types of %s: %w", t.TypeName, err)
-			}
-
-			// Each view schema type may have its own static/dynamic shape, so the
-			// annotation is emitted per view schema type (not the base type).
-			for _, viewDesc := range t.ViewDescriptors {
-				fmt.Fprintf(&annotationsBuilder, "var _ = sszutils.Annotate[%s](`%s`)\n", typePrinter.ViewTypeString(viewDesc, false), delegateAnnotationFor(viewDesc, &t.Options))
-			}
 		}
 
-		set.emit(&codeBuilder)
-		for _, viewSet := range viewSets {
-			viewSet.emit(&codeBuilder)
-		}
-		codeBuilder.WriteString(methodsBuilder.String())
+		codeBuilder.WriteString(t.code)
+		annotationsBuilder.WriteString(t.annotations)
 	}
 
 	typesHash := sha256.Sum256(bytes.Join(hashParts, []byte{}))
@@ -1071,6 +1006,303 @@ func (cg *CodeGenerator) generateFile(packagePath string, opts *CodeGeneratorFil
 	}
 
 	return formattedCode, nil
+}
+
+// emitTypes generates the methods of every requested type. Which static
+// methods a type is given is known once its code is emitted, and the types
+// that hold it call them, so a type is emitted after every requested type its
+// descriptors hold. The order is independent of the order the types are
+// listed in, which is the order generateFile assembles them in.
+func (cg *CodeGenerator) emitTypes() error {
+	files := make(map[*CodeGeneratorTypeOptions]*fileGenerationRequest)
+	types := make([]*CodeGeneratorTypeOptions, 0, len(cg.files))
+	for _, file := range cg.files {
+		file.typePrinter = newFilePrinter(file.Options)
+		for _, t := range file.Options.Types {
+			files[t] = file
+			types = append(types, t)
+		}
+	}
+
+	linkTypes(types)
+
+	for _, group := range emissionGroups(types) {
+		// Types that hold each other have no such order, so none of them is
+		// reached through a static method: they call each other's spec-aware
+		// methods, which every type has.
+		if len(group) > 1 || slices.Contains(group[0].holds, group[0]) {
+			for _, t := range group {
+				cg.settleStaticFlags(t, 0)
+			}
+		}
+
+		for _, t := range group {
+			if err := cg.emitType(t, files[t].typePrinter); err != nil {
+				return fmt.Errorf("failed to generate code for %s: %w", files[t].FileName, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// linkTypes records, for every requested type, the descriptors that stand for
+// it anywhere in the analyzed types and the requested types its own
+// descriptors hold.
+func linkTypes(types []*CodeGeneratorTypeOptions) {
+	byName := make(map[string]*CodeGeneratorTypeOptions, len(types))
+	for _, t := range types {
+		t.descriptors, t.holds = nil, nil
+		if _, name := descriptorTypeName(t.Descriptor); name != "" {
+			byName[name] = t
+		}
+	}
+
+	recorded := make(map[*ssztypes.TypeDescriptor]struct{})
+	for _, t := range types {
+		seen := make(map[*ssztypes.TypeDescriptor]struct{})
+
+		var visit func(desc *ssztypes.TypeDescriptor, isRoot bool)
+		visit = func(desc *ssztypes.TypeDescriptor, isRoot bool) {
+			if desc == nil {
+				return
+			}
+
+			_, name := descriptorTypeName(desc)
+			owner := byName[name]
+			if owner != nil {
+				if _, ok := recorded[desc]; !ok {
+					recorded[desc] = struct{}{}
+					owner.descriptors = append(owner.descriptors, desc)
+				}
+				// The type's own descriptor is where the walk starts; reached
+				// from below, it is the type holding itself.
+				if !isRoot && !slices.Contains(t.holds, owner) {
+					t.holds = append(t.holds, owner)
+				}
+			}
+
+			if _, ok := seen[desc]; ok {
+				return
+			}
+			seen[desc] = struct{}{}
+
+			if desc.ContainerDesc != nil {
+				for i := range desc.ContainerDesc.Fields {
+					visit(desc.ContainerDesc.Fields[i].Type, false)
+				}
+			}
+			visit(desc.ElemDesc, false)
+			// In selector order, so the emission order is the same every run.
+			selectors := make([]uint8, 0, len(desc.UnionVariants))
+			for selector := range desc.UnionVariants {
+				selectors = append(selectors, selector)
+			}
+			slices.Sort(selectors)
+			for _, selector := range selectors {
+				visit(desc.UnionVariants[selector], false)
+			}
+		}
+
+		visit(t.Descriptor, true)
+		for _, viewDesc := range t.ViewDescriptors {
+			visit(viewDesc, true)
+		}
+	}
+}
+
+// emissionGroups returns the types grouped and ordered for emission: types
+// that hold each other, directly or through others, share a group, and a
+// group follows every group its types hold (Tarjan's strongly connected
+// components, which come out in that order).
+func emissionGroups(types []*CodeGeneratorTypeOptions) [][]*CodeGeneratorTypeOptions {
+	index := make(map[*CodeGeneratorTypeOptions]int, len(types))
+	low := make(map[*CodeGeneratorTypeOptions]int, len(types))
+	onStack := make(map[*CodeGeneratorTypeOptions]bool, len(types))
+	stack := make([]*CodeGeneratorTypeOptions, 0, len(types))
+	groups := make([][]*CodeGeneratorTypeOptions, 0, len(types))
+
+	var visit func(t *CodeGeneratorTypeOptions)
+	visit = func(t *CodeGeneratorTypeOptions) {
+		index[t] = len(index) + 1
+		low[t] = index[t]
+		stack = append(stack, t)
+		onStack[t] = true
+
+		for _, held := range t.holds {
+			if index[held] == 0 {
+				visit(held)
+				low[t] = min(low[t], low[held])
+			} else if onStack[held] {
+				low[t] = min(low[t], index[held])
+			}
+		}
+
+		if low[t] != index[t] {
+			return
+		}
+
+		start := slices.Index(stack, t)
+		group := slices.Clone(stack[start:])
+		stack = stack[:start]
+		for _, member := range group {
+			onStack[member] = false
+		}
+		groups = append(groups, group)
+	}
+
+	for _, t := range types {
+		if index[t] == 0 {
+			visit(t)
+		}
+	}
+
+	return groups
+}
+
+// staticMethodFlags returns the flags of the static methods of every operation
+// the generator emits data methods for. Which of them the type has is decided
+// by the code this run emits for it.
+func staticMethodFlags(t *CodeGeneratorTypeOptions) ssztypes.SszCompatFlag {
+	var flags ssztypes.SszCompatFlag
+	if t.IsViewOnly {
+		return flags
+	}
+	if !t.Options.NoMarshalSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszBufferMarshaler | ssztypes.SszCompatFlagFastsszValueMarshaler
+	}
+	if !t.Options.NoUnmarshalSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszUnmarshaler
+	}
+	if !t.Options.NoSizeSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszSizer
+	}
+	if !t.Options.NoHashTreeRoot {
+		flags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
+	}
+	return flags
+}
+
+// settleStaticFlags drops, from everything that describes the type, the static
+// methods of staticMethodFlags its code does not have: emitted holds the ones
+// the emitters gave it. A method an earlier run left in the package is dropped
+// with them, so the output does not depend on it.
+func (cg *CodeGenerator) settleStaticFlags(t *CodeGeneratorTypeOptions, emitted ssztypes.SszCompatFlag) {
+	missing := staticMethodFlags(t) &^ (getCompatFlags(t) | emitted)
+	if missing == 0 {
+		return
+	}
+
+	for _, key := range t.compatKeys {
+		cg.compatFlags[key] &^= missing
+	}
+	for _, desc := range t.descriptors {
+		desc.SszCompatFlags &^= missing
+	}
+}
+
+// newFilePrinter returns the type printer of one generated file.
+func newFilePrinter(opts *CodeGeneratorFileOptions) *TypePrinter {
+	typePrinter := NewTypePrinter(opts.Package)
+	typePrinter.AddAlias("github.com/pk910/dynamic-ssz", "dynssz")
+	// Reserve the target package's top-level identifiers so a generated import
+	// alias (e.g. sszutils, hasher, binary, dynssz) never collides with one.
+	for _, t := range opts.Types {
+		if names := packageScopeNames(t.GoTypesType); names != nil {
+			typePrinter.ReserveNames(names)
+			break
+		}
+	}
+
+	return typePrinter
+}
+
+// emitType generates the methods of one type into t.code and its annotations
+// into t.annotations, for generateFile to assemble.
+func (cg *CodeGenerator) emitType(t *CodeGeneratorTypeOptions, typePrinter *TypePrinter) error {
+	codeBuilder := strings.Builder{}
+	annotationsBuilder := strings.Builder{}
+	t.Options.staticFlags = 0
+
+	if t.IsViewOnly && len(t.ViewDescriptors) == 0 {
+		return fmt.Errorf("type %s is view-only but declares no view types; add views or drop the view-only flag", t.TypeName)
+	}
+
+	// A recursive descriptor graph is only emittable when every cycle can be
+	// broken by a delegated method call; verify before emission so an
+	// unsupported shape produces a clear error instead of unbounded recursion.
+	// A generated child is reached through its static MarshalSSZTo either when
+	// fastssz delegation is enabled, or when WithoutDynamicExpressions forces
+	// the static path regardless of NoFastSsz. Dynamic* delegation only
+	// terminates a cycle when the emitter actually calls those methods, which
+	// it never does under WithoutDynamicExpressions (dynamic-only children are
+	// inlined there).
+	staticDelegation := !t.Options.NoFastSsz || t.Options.WithoutDynamicExpressions
+	dynamicDelegation := !t.Options.WithoutDynamicExpressions
+	if err := validateEmittableGraph(t.Descriptor, staticDelegation, dynamicDelegation); err != nil {
+		return fmt.Errorf("cannot generate code for %s: %w", t.TypeName, err)
+	}
+	for _, viewDesc := range t.ViewDescriptors {
+		if err := validateEmittableGraph(viewDesc, staticDelegation, dynamicDelegation); err != nil {
+			return fmt.Errorf("cannot generate code for view of %s: %w", t.TypeName, err)
+		}
+	}
+
+	t.Options.generated = cg.compatFlags
+	t.Options.annotationResolver = cg.annotationResolver
+
+	// The spec expressions of the type's methods are resolved together,
+	// by one method the DynSsz instance caches the result of, and each
+	// view's by a method of its own. They lead the type's methods, and
+	// are known once those are generated, so the methods are collected
+	// apart and appended after them.
+	set := newSpecSetGenerator(typePrinter.TypeString(t.Descriptor), typePrinter.InnerTypeString(t.Descriptor), typePrinter.InnerTypeString(t.Descriptor), "buildDynSSZSpecSet")
+	var viewSets []*specSetGenerator
+	methodsBuilder := strings.Builder{}
+
+	if !t.IsViewOnly {
+		err := cg.generateSSZMethods(t.Descriptor, typePrinter, &methodsBuilder, "", &t.Options, set)
+		if err != nil {
+			return fmt.Errorf("failed to generate code for %s: %w", t.TypeName, err)
+		}
+
+		// The view dispatchers below and the types that hold this one call
+		// the static methods it was given.
+		cg.settleStaticFlags(t, t.Options.staticFlags)
+
+		// Declare static/dynamic so the reflection typecache can shallow-build
+		// this fully-delegated type without descending into its subtree.
+		fmt.Fprintf(&annotationsBuilder, "var _ = sszutils.Annotate[%s](`%s`)\n", typePrinter.InnerTypeString(t.Descriptor), delegateAnnotationFor(t.Descriptor, &t.Options))
+	}
+
+	// View methods bake spec expressions into their bodies; without dynamic
+	// expressions they would serve the default spec sizes to any spec-laden
+	// DynSsz (which delegates by interface assertion). Skipping them keeps
+	// the runtime on the reflection path, which sizes views correctly.
+	if len(t.ViewDescriptors) > 0 && !t.Options.WithoutDynamicExpressions {
+		var err error
+		viewSets, err = cg.generateSSZViewMethods(t.Descriptor, t.ViewDescriptors, typePrinter, &methodsBuilder, &t.Options)
+		if err != nil {
+			return fmt.Errorf("failed to generate code for view types of %s: %w", t.TypeName, err)
+		}
+
+		// Each view schema type may have its own static/dynamic shape, so the
+		// annotation is emitted per view schema type (not the base type).
+		for _, viewDesc := range t.ViewDescriptors {
+			fmt.Fprintf(&annotationsBuilder, "var _ = sszutils.Annotate[%s](`%s`)\n", typePrinter.ViewTypeString(viewDesc, false), delegateAnnotationFor(viewDesc, &t.Options))
+		}
+	}
+
+	set.emit(&codeBuilder)
+	for _, viewSet := range viewSets {
+		viewSet.emit(&codeBuilder)
+	}
+	codeBuilder.WriteString(methodsBuilder.String())
+
+	t.code = codeBuilder.String()
+	t.annotations = annotationsBuilder.String()
+
+	return nil
 }
 
 // generateSSZMethods generates all SSZ methods for a single type (data or view).
