@@ -191,6 +191,74 @@ func TestReflectFrontendBulkByteElems(t *testing.T) {
 	}
 }
 
+type bulkRootsVectorHolder struct {
+	R [4][32]byte
+	O [2][48]byte `ssz-size:"2,32"`
+	L [][32]byte  `ssz-max:"8"`
+}
+
+// The streaming encoder writes a vector or list of byte arrays in one piece and
+// the streaming decoder reads a vector in one piece, when the Go array matches
+// the encoding: the [32]byte fields, not the oversized [48]byte one.
+func TestGenerateStreamingBulkByteElems(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[bulkRootsVectorHolder](), WithCreateEncoderFn(), WithCreateDecoderFn()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	// The code of one field in one generated method, from its last "Field #n
+	// 'name'" comment (a dynamic field's data comes after its offset) to the
+	// next field's comment.
+	field := func(method, name string) string {
+		start := strings.Index(code, "func (t *bulkRootsVectorHolder) "+method+"(")
+		if start < 0 {
+			t.Fatalf("%s not generated", method)
+		}
+		body := code[start:]
+		if end := strings.Index(body[1:], "\nfunc "); end >= 0 {
+			body = body[:end+1]
+		}
+		at := strings.LastIndex(body, "'"+name+"'")
+		if at < 0 {
+			t.Fatalf("%s: no field %s", method, name)
+		}
+		body = body[at:]
+		if end := strings.Index(body, "Field #"); end >= 0 {
+			body = body[:end]
+		}
+		return body
+	}
+	want := []struct {
+		method, name, call string // call == "": no bulk call in that field
+	}{
+		{"UnmarshalSSZDecoder", "R", `sszutils\.DecodeFixedBytesSlice\(dec, \w+\[:4\]\)`},
+		{"UnmarshalSSZDecoder", "O", ""},
+		{"UnmarshalSSZDecoder", "L", ""},
+		{"MarshalSSZEncoder", "R", `sszutils\.EncodeFixedBytesSlice\(enc, \w+\[:4\]\)`},
+		{"MarshalSSZEncoder", "O", ""},
+		{"MarshalSSZEncoder", "L", `sszutils\.EncodeFixedBytesSlice\(enc, \w+\[:vlen\]\)`},
+	}
+	for _, w := range want {
+		block := field(w.method, w.name)
+		if w.call == "" {
+			if strings.Contains(block, "FixedBytesSlice") {
+				t.Errorf("%s %s: bulk call emitted, want per element:\n%s", w.method, w.name, block)
+			}
+		} else if !regexp.MustCompile(w.call).MatchString(block) {
+			t.Errorf("%s %s: no %s:\n%s", w.method, w.name, w.call, block)
+		}
+	}
+	if n := strings.Count(code, "DecodeFixedBytesSlice"); n != 1 {
+		t.Errorf("DecodeFixedBytesSlice emitted %d times, want 1 (only the [32]byte vector)", n)
+	}
+	if n := strings.Count(code, "EncodeFixedBytesSlice"); n != 2 {
+		t.Errorf("EncodeFixedBytesSlice emitted %d times, want 2 (only the [32]byte fields)", n)
+	}
+}
+
 // checkedKey and checkedNum have their own SSZ methods, which refuse a zero
 // value.
 type checkedKey [48]byte
