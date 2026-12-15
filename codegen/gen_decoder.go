@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/pk910/dynamic-ssz/ssztypes"
+	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
 // decoderContext contains the state and utilities for generating unmarshal methods.
@@ -570,6 +571,9 @@ func (ctx *decoderContext) unmarshalContainer(desc *ssztypes.TypeDescriptor, var
 	}
 	errCode := fmt.Sprintf("sszutils.ErrFixedFieldsEOFFn(dec.GetLength(), %s)", uintLitArg(totalStaticSizeExpr))
 	ctx.appendCode(indent, "if %s {\n\treturn %s\n}\n", sizeCmpExpr(totalStaticSizeExpr, ">", lenExpr), typePath.getErrorWith(errCode))
+	if staticSize <= maxBufferedContainer && decodesAsBuffer(desc) {
+		return ctx.unmarshalContainerBuffer(desc, varName, typePath, indent, staticSize)
+	}
 	// Only an offset after the first checks against maxOffset (the first
 	// compares against the static size), so the bound is emitted for two or
 	// more dynamic fields. Offsets are 4-byte values, so the bound lives in
@@ -671,6 +675,66 @@ func (ctx *decoderContext) unmarshalContainer(desc *ssztypes.TypeDescriptor, var
 		ctx.appendCode(indent, "}\n")
 	}
 
+	return nil
+}
+
+// maxBufferedContainer is the largest fixed-size container the decoder reads in
+// one piece: the stream decoder's default buffer size, so the read never grows
+// a default-sized buffer.
+const maxBufferedContainer = sszutils.DefaultStreamDecoderBufSize
+
+// unmarshalDelegateFlags are the methods through which the decoder or the
+// buffer unmarshal code may hand a type to its own unmarshal code.
+const unmarshalDelegateFlags = ssztypes.SszCompatFlagFastsszUnmarshaler | ssztypes.SszCompatFlagDynamicUnmarshaler |
+	ssztypes.SszCompatFlagDynamicDecoder | ssztypes.SszCompatFlagDynamicViewUnmarshaler | ssztypes.SszCompatFlagDynamicViewDecoder
+
+// decodesAsBuffer reports whether desc, a fixed-size type, decodes the same
+// from its bytes as from the decoder: nothing in it has a spec expression, and
+// nothing below it has its own unmarshal methods (a custom type always does),
+// which the buffer code would reach through other methods than the decoder.
+func decodesAsBuffer(desc *ssztypes.TypeDescriptor) bool {
+	if desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0 {
+		return false
+	}
+	var children []*ssztypes.TypeDescriptor
+	if desc.ContainerDesc != nil {
+		for _, field := range desc.ContainerDesc.Fields {
+			children = append(children, field.Type)
+		}
+	}
+	if desc.ElemDesc != nil {
+		children = append(children, desc.ElemDesc)
+	}
+	for _, child := range children {
+		if child.SszCompatFlags&unmarshalDelegateFlags != 0 || !decodesAsBuffer(child) {
+			return false
+		}
+	}
+	return true
+}
+
+// unmarshalContainerBuffer reads a fixed-size container in one piece and
+// decodes it with the buffer unmarshal code: one decoder call instead of one
+// per field. The caller has checked the region holds size bytes.
+func (ctx *decoderContext) unmarshalContainerBuffer(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, size int64) error {
+	ctx.appendCode(indent, "{\n")
+	ctx.appendCode(indent+1, "buf, err := dec.DecodeBytesBuf(%d)\n", size)
+	ctx.appendCode(indent+1, "if err != nil {\n\treturn %s\n}\n", typePath.getErrorWith("err"))
+	bufCtx := &unmarshalContext{
+		appendCode:     ctx.appendCode,
+		typePrinter:    ctx.typePrinter,
+		options:        ctx.options,
+		exprVars:       ctx.exprVars,
+		staticSizeVars: ctx.staticSizeVars,
+		recursion:      ctx.recursion,
+		valVarCounter:  ctx.valVarCounter,
+		indexCounter:   ctx.indexCounter,
+	}
+	if err := bufCtx.unmarshalContainer(desc, varName, typePath, indent+1); err != nil {
+		return err
+	}
+	ctx.valVarCounter = bufCtx.valVarCounter
+	ctx.appendCode(indent, "}\n")
 	return nil
 }
 
