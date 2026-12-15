@@ -328,7 +328,8 @@ func verifyMultiproofGeneral(alg *hasher.Algorithm, root []byte, proof, leaves [
 // index that identifies its current position in the tree.
 type indexedChunk struct {
 	index int
-	hash  []byte
+	hash  []byte // a leaf of the caller; nil for a computed hash
+	off   int    // where a computed hash is in the scratch of the walk
 }
 
 // inlineIndexedChunkCapacity is the largest same-depth proof size handled with
@@ -373,7 +374,13 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 	if 2*levelSize > len(hashes) {
 		hashes = make([]byte, 2*levelSize)
 	}
-	nextHashes, spareHashes := hashes[:levelSize], hashes[levelSize:2*levelSize]
+	nextBase, spareBase := 0, levelSize
+	chunkOf := func(e *indexedChunk) []byte {
+		if e.hash != nil {
+			return e.hash
+		}
+		return hashes[e.off : e.off+c]
+	}
 
 	requiredProofPos := 0
 	var tmpInline [128]byte
@@ -385,7 +392,7 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 
 	for len(currentLevel) > 0 {
 		if len(currentLevel) == 1 && currentLevel[0].index == 1 {
-			return true, bytes.Equal(currentLevel[0].hash, root), nil
+			return true, bytes.Equal(chunkOf(&currentLevel[0]), root), nil
 		}
 
 		nextLevel = nextLevel[:0]
@@ -393,12 +400,13 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 		for i := 0; i < len(currentLevel); {
 			currentNode := currentLevel[i]
 			parentIndex := getParent(currentNode.index)
-			parentHash := nextHashes[len(nextLevel)*c : (len(nextLevel)+1)*c]
+			parentOff := nextBase + len(nextLevel)*c
+			parentHash := hashes[parentOff : parentOff+c]
 
 			if currentNode.index&1 == 1 && i+1 < len(currentLevel) && currentLevel[i+1].index == currentNode.index-1 {
-				copy(tmp[:c], currentLevel[i+1].hash)
-				copy(tmp[c:], currentNode.hash)
-				nextLevel = append(nextLevel, indexedChunk{index: parentIndex, hash: parentHash})
+				copy(tmp[:c], chunkOf(&currentLevel[i+1]))
+				copy(tmp[c:], chunkOf(&currentNode))
+				nextLevel = append(nextLevel, indexedChunk{index: parentIndex, off: parentOff})
 				if hashErr := alg.HashPair(parentHash, tmp); hashErr != nil {
 					return true, false, hashErr
 				}
@@ -420,13 +428,13 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 
 			if currentNode.index&1 == 1 {
 				copy(tmp[:c], proofSiblingHash)
-				copy(tmp[c:], currentNode.hash)
+				copy(tmp[c:], chunkOf(&currentNode))
 			} else {
-				copy(tmp[:c], currentNode.hash)
+				copy(tmp[:c], chunkOf(&currentNode))
 				copy(tmp[c:], proofSiblingHash)
 			}
 
-			nextLevel = append(nextLevel, indexedChunk{index: parentIndex, hash: parentHash})
+			nextLevel = append(nextLevel, indexedChunk{index: parentIndex, off: parentOff})
 			if hashErr := alg.HashPair(parentHash, tmp); hashErr != nil {
 				return true, false, hashErr
 			}
@@ -434,7 +442,7 @@ func verifyMultiproofSameDepth(alg *hasher.Algorithm, root []byte, proof, leaves
 		}
 
 		currentLevel, nextLevel = nextLevel, currentLevel[:0]
-		nextHashes, spareHashes = spareHashes, nextHashes
+		nextBase, spareBase = spareBase, nextBase
 	}
 
 	return true, false, fmt.Errorf("root was not computed during proof verification")
