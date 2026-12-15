@@ -273,6 +273,145 @@ func TestGenerateBulkElemsOwnMethods(t *testing.T) {
 	}
 }
 
+type staticLeaf struct {
+	A uint64
+	B uint64
+}
+
+type staticMid struct {
+	L staticLeaf
+	C uint64
+}
+
+type staticVar struct {
+	D []uint64 `ssz-max:"4"`
+}
+
+type staticTop struct {
+	M staticMid
+	L staticLeaf
+	V staticVar
+}
+
+type staticTopView struct {
+	M staticMid
+	V staticVar
+}
+
+type specLeaf struct {
+	V []uint64 `ssz-max:"4" dynssz-max:"SPEC_LEAF_MAX"`
+}
+
+type specTop struct {
+	S specLeaf
+	L staticLeaf
+}
+
+// A type that uses no spec value gets static methods, and a parent generated in
+// the same run reaches it through them, however deep it sits and in whatever
+// order the types are listed. A type with a spec value below it is reached
+// through its spec-aware methods where the value matters.
+func TestGenerateStaticChildrenInOneRun(t *testing.T) {
+	names := []string{"specTop", "staticTop", "staticMid", "specLeaf", "staticVar", "staticLeaf"}
+	t.Run("Reflect", func(t *testing.T) {
+		checkStaticChildren(t, []CodeGeneratorOption{
+			WithReflectType(reflect.TypeFor[specTop]()),
+			WithReflectType(reflect.TypeFor[staticTop](), WithReflectViewTypes(reflect.TypeFor[staticTopView]())),
+			WithReflectType(reflect.TypeFor[staticMid]()),
+			WithReflectType(reflect.TypeFor[specLeaf]()),
+			WithReflectType(reflect.TypeFor[staticVar]()),
+			WithReflectType(reflect.TypeFor[staticLeaf]()),
+		})
+	})
+	// dynssz-gen analyzes go/types types, which the generator wraps in a
+	// pointer the way it wraps reflect types.
+	t.Run("GoTypes", func(t *testing.T) {
+		cfg := &packages.Config{Mode: packages.NeedTypes | packages.NeedName | packages.NeedImports | packages.NeedDeps, Tests: true}
+		pkgs, err := packages.Load(cfg, "github.com/pk910/dynamic-ssz/codegen")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var opts []CodeGeneratorOption
+		for _, pkg := range pkgs {
+			if pkg.Types == nil || pkg.Types.Scope().Lookup("staticLeaf") == nil {
+				continue
+			}
+			scope := pkg.Types.Scope()
+			for _, name := range names {
+				var typeOpts []CodeGeneratorOption
+				if name == "staticTop" {
+					typeOpts = append(typeOpts, WithGoTypesViewTypes(scope.Lookup("staticTopView").Type()))
+				}
+				opts = append(opts, WithGoTypesType(scope.Lookup(name).Type(), typeOpts...))
+			}
+			break
+		}
+		if len(opts) != len(names) {
+			t.Fatal("test types not found in the loaded test package")
+		}
+		checkStaticChildren(t, opts)
+	})
+}
+
+func checkStaticChildren(t *testing.T, opts []CodeGeneratorOption) {
+	t.Helper()
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", opts...)
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	method := func(typeName, name string) string {
+		start := strings.Index(code, "func (t *"+typeName+") "+name+"(")
+		if start < 0 {
+			return ""
+		}
+		body, _, _ := strings.Cut(code[start:], "\n}\n")
+		return body
+	}
+	for _, typeName := range []string{"staticLeaf", "staticMid", "staticVar", "staticTop"} {
+		for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "SizeSSZ", "HashTreeRootWith"} {
+			body := method(typeName, name)
+			if body == "" || strings.Contains(body, "GetGlobalDynSsz") {
+				t.Errorf("%s has no static %s of its own", typeName, name)
+			}
+		}
+	}
+	for _, call := range []string{"t.M.UnmarshalSSZ(buf)", "t.L.UnmarshalSSZ(buf)", "t.V.UnmarshalSSZ(buf)"} {
+		if !strings.Contains(method("staticTop", "UnmarshalSSZ"), call) {
+			t.Errorf("staticTop.UnmarshalSSZ lacks %s", call)
+		}
+	}
+	if !strings.Contains(method("staticTop", "SizeSSZ"), "t.V.SizeSSZ()") {
+		t.Error("staticTop.SizeSSZ does not size staticVar through its static method")
+	}
+	if !strings.Contains(method("staticMid", "UnmarshalSSZ"), "t.L.UnmarshalSSZ(buf)") {
+		t.Error("staticMid.UnmarshalSSZ does not reach staticLeaf through its static method")
+	}
+	// The spec limit is checked when marshaling and unmarshaling and mixed into
+	// the root, while the size of a list is its length either way.
+	for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "HashTreeRootWith"} {
+		if method("specLeaf", name) != "" || method("specTop", name) != "" {
+			t.Errorf("a type with a spec value below it has a static %s", name)
+		}
+	}
+	// Each pass analyzes the views again, and each dispatcher switches on a
+	// view once.
+	dispatchers := regexp.MustCompile(`func \(t \*staticTop\) \w+DynView\(`).FindAllStringIndex(code, -1)
+	if cases := strings.Count(code, "case *staticTopView:"); len(dispatchers) == 0 || cases != len(dispatchers) {
+		t.Errorf("%d view dispatchers switch on staticTopView %d times", len(dispatchers), cases)
+	}
+
+	unmarshal := method("specTop", "UnmarshalSSZDyn")
+	for _, call := range []string{"t.S.UnmarshalSSZDyn(ds, buf)", "t.L.UnmarshalSSZ(buf)"} {
+		if !strings.Contains(unmarshal, call) {
+			t.Errorf("specTop.UnmarshalSSZDyn lacks %s", call)
+		}
+	}
+}
+
 func TestGenerateLimitlessListRoot(t *testing.T) {
 	t.Run("HashRefused", func(t *testing.T) {
 		cg := NewCodeGenerator(nil)

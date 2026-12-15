@@ -121,6 +121,9 @@ type CodeGeneratorOptions struct {
 	// filled in before emitting a type, so the emitters can read the floor a
 	// delegated type declared (see delegateFloor).
 	annotationResolver func(types.Type) string
+	// staticFlags collects the fastssz flags of the static methods the
+	// emitters gave the type.
+	staticFlags ssztypes.SszCompatFlag
 }
 
 // CodeGeneratorTypeOption specifies a type to include in code generation with its specific options.
@@ -740,6 +743,10 @@ type CodeGenerator struct {
 	// warnings holds non-fatal problems found while generating, keyed by message
 	// so a type analyzed for several files is reported once.
 	warnings map[string]struct{}
+
+	// staticFlags holds the fastssz flags of the static methods each type
+	// was given by the generation passes so far.
+	staticFlags map[*CodeGeneratorTypeOptions]ssztypes.SszCompatFlag
 }
 
 // SetAnnotationResolver registers a resolver that returns the merged ssz
@@ -778,6 +785,7 @@ func NewCodeGenerator(typeCache *ssztypes.TypeCache) *CodeGenerator {
 	return &CodeGenerator{
 		files:         make([]*fileGenerationRequest, 0),
 		compatFlags:   map[string]ssztypes.SszCompatFlag{},
+		staticFlags:   map[*CodeGeneratorTypeOptions]ssztypes.SszCompatFlag{},
 		extendedTypes: typeCache != nil && typeCache.ExtendedTypes,
 		typeCaches:    make(map[analysisMode]*ssztypes.TypeCache, 1),
 		parsers:       make(map[analysisMode]*Parser, 1),
@@ -1007,6 +1015,56 @@ func (cg *CodeGenerator) BuildFile(fileName string, opts ...CodeGeneratorOption)
 func (cg *CodeGenerator) GenerateToMap() (map[string]string, error) {
 	if len(cg.files) == 0 {
 		return nil, fmt.Errorf("no types requested for generation")
+	}
+
+	// A type's static methods are known only once its code is emitted, so a
+	// parent in the same pass calls the child's spec-aware methods. Generation
+	// repeats with the static methods found so far until no new one appears.
+	//
+	// The analysis wraps each type in a pointer, so each pass starts from the
+	// types as they were requested.
+	type requested struct {
+		reflectType reflect.Type
+		goTypesType types.Type
+	}
+	requestedTypes := map[*CodeGeneratorTypeOptions]requested{}
+	for _, file := range cg.files {
+		for _, t := range file.Options.Types {
+			requestedTypes[t] = requested{t.ReflectType, t.GoTypesType}
+		}
+	}
+
+	for {
+		for t, r := range requestedTypes {
+			t.ReflectType, t.GoTypesType = r.reflectType, r.goTypesType
+		}
+		results, err := cg.generatePass()
+		if err != nil {
+			return nil, err
+		}
+
+		grown := false
+		for t := range requestedTypes {
+			if emitted := t.Options.staticFlags &^ getCompatFlags(t); emitted&^cg.staticFlags[t] != 0 {
+				cg.staticFlags[t] |= emitted
+				grown = true
+			}
+		}
+		if !grown {
+			return results, nil
+		}
+
+		cg.typeCaches = make(map[analysisMode]*ssztypes.TypeCache, 1)
+		cg.parsers = make(map[analysisMode]*Parser, 1)
+	}
+}
+
+// generatePass analyzes the types and generates the code of every file.
+func (cg *CodeGenerator) generatePass() (map[string]string, error) {
+	for _, file := range cg.files {
+		for _, t := range file.Options.Types {
+			t.ViewDescriptors = nil
+		}
 	}
 
 	// analyze types

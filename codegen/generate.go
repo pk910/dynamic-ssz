@@ -150,7 +150,7 @@ func (cg *CodeGenerator) analyzeTypes() error {
 	for _, file := range cg.files {
 		for _, t := range file.Options.Types {
 			typeKey, _, _ := getTypeName(t)
-			compatFlags := getCompatFlags(t)
+			compatFlags := getCompatFlags(t) | cg.staticFlags[t]
 
 			cg.compatFlags[typeKey] = compatFlags
 
@@ -542,10 +542,7 @@ func dataCompatFlags(opts *CodeGeneratorOptions) ssztypes.SszCompatFlag {
 		}
 	}
 	if !opts.NoHashTreeRoot && (opts.CreateLegacyFn || opts.WithoutDynamicExpressions) {
-		if opts.CreateLegacyFn {
-			flags |= ssztypes.SszCompatFlagFastsszHashRoot
-		}
-		flags |= ssztypes.SszCompatFlagFastsszHashRootWith
+		flags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
 	}
 	return flags
 }
