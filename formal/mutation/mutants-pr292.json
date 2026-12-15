@@ -1,0 +1,98 @@
+{
+ "suites": {
+  "hasher": "cd hasher && HASHER_TRACE_WALKS=1000 go test -tags dynssz_smallhash -count=1 -timeout 1800s -run 'TestFormalTrace$' ."
+ },
+ "mutants": [
+  {
+   "id": "q-drain-skips-flush",
+   "file": "hasher/async.go",
+   "old": "\tif indx < h.queuedEnd {\n\t\th.flushQueued()",
+   "new": "\tif false && indx < h.queuedEnd {\n\t\th.flushQueued()",
+   "suites": [
+    "hasher"
+   ],
+   "note": "a scope reaching below the queued holes no longer fills them before its region is read"
+  },
+  {
+   "id": "q-collapse-skips-flush",
+   "file": "hasher/hasher.go",
+   "old": "\t\tif from < h.queuedEnd {\n\t\t\th.flushQueued()",
+   "new": "\t\tif false && from < h.queuedEnd {\n\t\t\th.flushQueued()",
+   "suites": [
+    "hasher"
+   ],
+   "note": "survives: every path into collapseToNode runs drainJobsFor on an index at or below the region first (Merkleize/MerkleizeWithMixin/Collapse: drainJobsFor(indx); progressive rounds: drainJobsFor(layer.bufIdx)), which already fills the holes below it; the guard only matters for a scope closed out of order, which the walk discipline excludes",
+   "equivalent": true
+  },
+  {
+   "id": "q-across-off-by-one",
+   "file": "hasher/hasher.go",
+   "old": "(lo > 0 && off[lo-1]+32 > start)",
+   "new": "(lo > 0 && off[lo-1]+32 >= start)",
+   "suites": [
+    "hasher"
+   ],
+   "note": "a hole ending exactly at the run start counts as crossing it"
+  },
+  {
+   "id": "q-shift-wrong",
+   "file": "hasher/hasher.go",
+   "old": "\t\tfor i := sort.SearchInts(off, from); i < len(off); i++ {\n\t\t\toff[i] -= by\n\t\t}\n\t}\n\toff := d.climbs.off",
+   "new": "\t\tfor i := sort.SearchInts(off, from); i < len(off); i++ {\n\t\t\toff[i] -= by - 32\n\t\t}\n\t}\n\toff := d.climbs.off",
+   "suites": [
+    "hasher"
+   ],
+   "note": "holes behind a reduced run shifted by one chunk too little"
+  },
+  {
+   "id": "q-firsterr-no-flush",
+   "file": "hasher/hasher.go",
+   "old": "func (h *Hasher) firstHashErr(err error) {\n\th.flushQueued()",
+   "new": "func (h *Hasher) firstHashErr(err error) {",
+   "suites": [
+    "hasher"
+   ],
+   "note": "a failure is recorded before the queued entries are hashed"
+  },
+  {
+   "id": "q-climb-pick",
+   "file": "hasher/hasher.go",
+   "old": "\t\t\tif q.meta[order[j]].depth > level {",
+   "new": "\t\t\tif q.meta[order[j]].depth >= level {",
+   "suites": [
+    "hasher"
+   ],
+   "note": "a list already at its depth climbs one level too far"
+  },
+  {
+   "id": "q-carry-split",
+   "file": "hasher/hasher.go",
+   "old": "\t\t\tc.off = append(c.off, q.off[lo:hi]...)\n\t\t\tq.in = append(q.in[:lo*size], q.in[hi*size:]...)",
+   "new": "\t\t\tc.off = append(c.off, q.off[lo:hi]...)\n\t\t\tq.in = append(q.in[:lo*size], q.in[(hi-1)*size:]...)",
+   "suites": [
+    "hasher"
+   ],
+   "note": "splitting a queue at the run boundary keeps one entry's bytes on the wrong side"
+  },
+  {
+   "id": "q-small-threshold",
+   "file": "hasher/hasher.go",
+   "old": "\th.queuedEnd = indx + 32\n\n\tif len(q.off) >= smallFlushCount &&",
+   "new": "\th.queuedEnd = indx + 32\n\n\tif len(q.off) > smallFlushCount &&",
+   "suites": [
+    "hasher"
+   ],
+   "note": "the small queue flushes one entry late"
+  },
+  {
+   "id": "q-climb-threshold",
+   "file": "hasher/hasher.go",
+   "old": "takes the entries with it.\n\tif len(q.off) >= smallFlushCount &&",
+   "new": "takes the entries with it.\n\tif len(q.off) > smallFlushCount &&",
+   "suites": [
+    "hasher"
+   ],
+   "note": "the climb queue flushes one entry late"
+  }
+ ]
+}

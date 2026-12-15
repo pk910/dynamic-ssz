@@ -23,16 +23,6 @@ import (
 // Compile-time check to ensure Hasher implements HashWalker interface
 var _ sszutils.HashWalker = (*Hasher)(nil)
 
-// incrementalBatchSize is the number of same-depth chunks to accumulate before
-// collapsing them into the next depth level. Must be a power of 2.
-// 256 chunks = 128 pairs per hash call, fits in L1 cache, good cgo amortization.
-const incrementalBatchSize = 256
-
-// smallFlushCount is the number of entries of one queue, small reductions of
-// one width or list climbs, that are hashed together when nothing else
-// flushes them first.
-const smallFlushCount = 256
-
 // maxTreeDepth is the maximum supported tree depth for incremental hashing.
 // 40 levels covers trees up to 2^40 ≈ 1 trillion leaves.
 const maxTreeDepth = 40
@@ -745,9 +735,23 @@ func reduceSmall(fn HashFn, in []byte, n, size int) error {
 // flushQueued reduces everything queued and writes the roots into their
 // holes. The queues are empty before a failure is recorded, so recording it
 // does not come back here.
+// traceLimitHook, when set by a test, observes a chunk-limit failure where
+// it is raised.
+var traceLimitHook func(h *Hasher, layer *treeLayer, where string, chunks, limit uint64)
+
+// traceProgHook, when set by a test, observes a progressive close whose
+// remainder exceeds the group it is reduced into (the chunk-limit failure).
+var traceProgHook func(h *Hasher, layer *treeLayer, subtreeStart, activeChunks int)
+
+// traceFlushHook, when set by a test, observes every flush of the queues.
+var traceFlushHook func()
+
 func (h *Hasher) flushQueued() {
 	if h.queuedEnd == 0 {
 		return
+	}
+	if traceFlushHook != nil {
+		traceFlushHook()
 	}
 	err := h.queued.reduce(h.hash, h.zero)
 	h.queued.fill(h.buf, 0)
@@ -1329,7 +1333,7 @@ func (h *Hasher) maybeCollapseProgressive(layer *treeLayer) {
 	// consumption waits for a later round: it would move (or read) the node
 	// holes while the reductions are still in flight.
 	ast := h.asyncShared()
-	if ast != nil && layer.progressiveLevel >= 8 && h.precollapseCapRun(ast, layer) {
+	if ast != nil && layer.progressiveLevel >= asyncPrecollapseLevel && h.precollapseCapRun(ast, layer) {
 		return
 	}
 
@@ -1573,6 +1577,9 @@ func (h *Hasher) collapseToNode(layer *treeLayer, indx, bufEnd int, limit uint64
 			chunks += uint64(layer.counts[d]) << uint(d)
 		}
 		if chunks > limit {
+			if traceLimitHook != nil {
+				traceLimitHook(h, layer, "collapseToNode", uint64(chunks), limit)
+			}
 			h.setHashErr(sszutils.ErrChunkLimitFn(chunks, limit))
 		}
 	}
@@ -1678,6 +1685,9 @@ func (h *Hasher) collapseProgressiveLayer(layer *treeLayer, indx int) {
 
 	if activeChunks > 0 {
 		baseSize := progressiveBaseSize(layer.progressiveLevel)
+		if traceProgHook != nil && uint64(activeChunks) > baseSize {
+			traceProgHook(h, layer, subtreeStart, activeChunks)
+		}
 
 		// Sync collapse state: maybeCollapseProgressive above always sets
 		// collapsed=true when there are active chunks (level 0 has baseSize=1,
@@ -2093,6 +2103,9 @@ func (h *Hasher) merkleizeNode(dst, input []byte, limit uint64) (node []byte, le
 	// surplus comes from a hash method leaving more than one leaf per value;
 	// that is the method's contract to keep, not checked here.
 	if count > limit {
+		if traceLimitHook != nil {
+			traceLimitHook(h, nil, "merkleizeNode", count, limit)
+		}
 		h.setHashErr(sszutils.ErrChunkLimitFn(count, limit))
 		limit = count
 	}
