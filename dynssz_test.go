@@ -11206,10 +11206,10 @@ type wideHashContainer struct {
 	A uint64
 	B [40]byte    // one chunk as it is
 	C [48]byte    // two chunks
-	D []uint64    `ssz-max:"12"`                      // five values a chunk
+	D []uint64    `ssz-max:"20"`                      // five values a chunk
 	E [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`  // two values a chunk, eight bytes left empty
 	F [][4]uint64 `ssz-type:"?,uint256" ssz-size:"3"` // one value a chunk
-	G []byte      `ssz-type:"bitlist" ssz-max:"700"`  // 320 bits a chunk
+	G []byte      `ssz-type:"bitlist" ssz-max:"600"`  // 320 bits a chunk
 	H [][40]byte  `ssz-max:"4"`                       // elements of one chunk each
 	I [][32]byte  `ssz-max:"4"`                       // elements below one chunk
 	J []uint16    `ssz-type:"progressive-list"`       // twenty values a chunk
@@ -11262,10 +11262,10 @@ func wideHashContainerRoot() []byte {
 		wideChunk(words(v.A)...),
 		v.B[:],
 		wideTree(2, v.C[:40], wideChunk(v.C[40:]...)),
-		wideMixIn(wideTree(3, wideChunk(words(1, 2, 3, 4, 5)...), wideChunk(words(6, 7)...)), 7),
+		wideMixIn(wideTree(4, wideChunk(words(1, 2, 3, 4, 5)...), wideChunk(words(6, 7)...)), 7),
 		wideMixIn(wideTree(3, wideChunk(words(1, 2, 3, 4)...), wideChunk(words(5, 6)...)), 3),
 		wideTree(3, wideChunk(words(1)...), wideChunk(words(2)...), wideChunk(words(3)...)),
-		wideMixIn(wideTree(3, wideChunk(0xff, 0xff, 0x01)), 17),
+		wideMixIn(wideTree(2, wideChunk(0xff, 0xff, 0x01)), 17),
 		wideMixIn(wideTree(4, v.H[0][:], v.H[1][:]), 2),
 		wideMixIn(wideTree(4, wideChunk(7), wideChunk(8), wideChunk(9)), 3),
 		wideMixIn(progressive, 45),
@@ -11343,7 +11343,7 @@ func TestHashTreeRootTo(t *testing.T) {
 		t.Errorf("nil source: root %x, %v", root, rootErr)
 	}
 	over := newWideHashContainer()
-	over.D = make([]uint64, 13)
+	over.D = make([]uint64, 21)
 	if root, rootErr := ds.HashTreeRootTo(over, prefix, wide); rootErr == nil || !bytes.Equal(root, prefix) {
 		t.Errorf("list over its limit: root %x, %v", root, rootErr)
 	}
