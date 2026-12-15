@@ -476,7 +476,7 @@ func asymmetricBranch(alg *hasher.Algorithm, proof *treeproof.Proof) bool {
 			copy(pair[:32], node[:])
 			copy(pair[32:], h)
 		}
-		if err := alg.HashPair(&node, &pair); err != nil {
+		if err := alg.HashPair(node[:], pair[:]); err != nil {
 			return false
 		}
 	}

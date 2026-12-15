@@ -1,4 +1,4 @@
-import SszCert.Hasher.Model
+import SszCert.Hasher.ModelQ
 
 /-!
 # hasher-model
@@ -13,18 +13,20 @@ the hash, so any function serves; this one keeps traces fast).
 
 Input lines:
 
-* `P <batch> <asyncMin> <cap> <capDepth> <active> <precollapseLevel> <ring>`
+* `P <batch> <asyncMin> <cap> <capDepth> <active> <precollapseLevel> <ring> <smallFlush>`
   — set thresholds and reset;
 * `R` — reset;
 * an operation: `st <none|binary|progressive> <packed 0|1>`, `ix`,
-  `lf <hex64>`, `co <a>`, `mz <a>`, `mm <num> <limit> <a>`, `mp <a>`,
+  `lf <hex64>`, `ls <hex64> <wide 0|1> <a>` (a 33..128-byte put: the root
+  of the padded value, queued), `co <a>`, `mz <a>`, `mm <num> <limit> <a>`, `mp <a>`,
   `mpm <num> <a>`, `mpa <hex64> <a>` (`<a>`: async 0|1);
 * `HR` — print the root (`ROOT <hex64>` or `NOROOT <reason>`).
 
 Every operation answers one line: the rendered state.
 -/
 
-open Ssz.Hasher
+open Ssz.HasherQ
+open Ssz.Hasher (Cell Layer Params Ctx TreeType Node Job)
 
 def mix (a b : UInt64) : UInt64 :=
   let x := a * 0x9E3779B97F4A7C15 + b + 0x632BE59BD9B4E019
@@ -66,8 +68,11 @@ def renderLayer (l : Layer UInt64) : String :=
 def render (s : St UInt64) : String :=
   let layers := " ".intercalate (s.stack.reverse.map renderLayer)
   let jobs := "[" ++ ",".intercalate (s.jobs.map (fun j => s!"{j.dst}+{j.out.length}")) ++ "]"
-  let err := match s.err with | some e => s!" ERR {e}" | none => ""
-  s!"B{renderCells s.base} {layers} J{jobs} H{b2s s.hashErr.isSome}{err}"
+  let queued := "[" ++ ",".intercalate ((s.queue.map (·.dst)).mergeSort.map toString) ++ "]"
+  let err := match s.err with
+    | some e => s!" ERR {e}"
+    | none => if s.choices ≠ [] then " ERR unconsumed decisions" else ""
+  s!"B{renderCells s.base} {layers} J{jobs} Q{queued} H{b2s s.hashErr.isSome}{err}"
 
 def parseOp (ws : List String) : Option (Op UInt64) :=
   let a (x : String) : Bool := x == "1"
@@ -77,6 +82,7 @@ def parseOp (ws : List String) : Option (Op UInt64) :=
     some (.startTree tt (a p))
   | ["ix"] => some .index
   | ["lf", v] => some (.leaf (parseHex64 v))
+  | ["ls", v, w, x] => some (.leafSmall (parseHex64 v) (a w) (a x))
   | ["co", x] => some (.collapse (a x))
   | ["mz", x] => some (.merkleize (a x))
   | ["mm", n, l, x] => some (.merkleizeMixin n.toNat! l.toNat! (a x))
@@ -93,9 +99,9 @@ partial def loop (stdin stdout : IO.FS.Stream) (P : Params) (s : St UInt64) : IO
   | [] => loop stdin stdout P s
   | "P" :: rest =>
     match rest.map String.toNat! with
-    | [b, am, c, cd, ac, pl, r] =>
+    | [b, am, c, cd, ac, pl, r, sf] =>
       loop stdin stdout { batch := b, asyncMin := am, cap := c, capDepth := cd, active := ac,
-                          precollapseLevel := pl, ring := r } {}
+                          precollapseLevel := pl, ring := r, smallFlush := sf } {}
     | _ => stdout.putStrLn "ERR params"; stdout.flush; loop stdin stdout P s
   | ["R"] => loop stdin stdout P {}
   | ["HR"] =>
@@ -106,9 +112,14 @@ partial def loop (stdin stdout : IO.FS.Stream) (P : Params) (s : St UInt64) : IO
         s!"NOROOT err={s'.err} herr={s'.hashErr} layers={s'.stack.length} base={s'.base.length}"
     stdout.putStrLn out; stdout.flush; loop stdin stdout P s
   | _ =>
+    -- A last word `/<decisions>` carries the runner-dependent decisions
+    -- the Go hasher took during the call.
+    let (ws, choices) := match ws.getLast? with
+      | some w => if w.startsWith "/" then (ws.dropLast, w.toList.drop 1) else (ws, [])
+      | none => (ws, [])
     match parseOp ws with
     | some op =>
-      let s := s.step (ctxOf P) op
+      let s := ({ s with choices := choices } : St UInt64).step (ctxOf P) op
       stdout.putStrLn (render s); stdout.flush
       loop stdin stdout P s
     | none => stdout.putStrLn s!"ERR badop {line.trimAscii}"; stdout.flush; loop stdin stdout P s

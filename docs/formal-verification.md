@@ -179,6 +179,12 @@ certified from the runtime descriptors under each preset; see
   synchronization points), and the multi-hasher pool. Misuse (a close that
   does not fit the scope, or more chunks than a mix-in's limit) is outside
   the theorem; Go reports it as an error.
+* The queued hasher of PR 292 (deferred small values and climbs with holes
+  in the buffer) has its own model (`Hasher/ModelQ.lean`) held to Go by the
+  same trace and by queue mutants; `Hasher/Lazy.lean` proves that flushing
+  the queue is the identity on the eager view and the simulation for the
+  leaf operations, with the remaining operations stated as one open
+  obligation (`step_sim_rest`).
 * `treeproof` proof compression is outside the oracles' surface.
 
 See [`formal/README.md`](../formal/README.md) for the full account, including

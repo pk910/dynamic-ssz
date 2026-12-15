@@ -41,4 +41,9 @@ const (
 	// (4^level chunks) are multiples of lazyFlushChunks, so cap-aligned
 	// pre-collapse nodes never straddle a group boundary.
 	asyncPrecollapseLevel = 8
+
+	// smallFlushCount is the number of entries of one queue, small reductions
+	// of one width or list climbs, that are hashed together when nothing
+	// else flushes them first.
+	smallFlushCount = 256
 )

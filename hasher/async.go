@@ -7,70 +7,6 @@ import (
 	"sync/atomic"
 )
 
-// Async hashing offloads large, self-contained subtree reductions to
-// background goroutines while the main goroutine keeps walking the value and
-// appending chunks. It is disabled by default and enabled process-wide via
-// EnableAsyncHashing.
-//
-// The unit of background work is a contiguous, power-of-two-chunk region of
-// the buffer whose reduction result has a known size: either a complete
-// aligned subtree (reduced to a single root) or a run of deferred element
-// subtrees (reduced to one root per element). The region's bytes are copied
-// into an input buffer from a bounded free list, a single-chunk (or
-// per-element) hole is left in the hasher's buffer, and a goroutine reduces
-// the copy level by level with wide hash calls. The reduction result lands
-// at the front of the input buffer; the worker cannot write it into the
-// hasher's buffer directly because appends may reallocate the backing array
-// while the job runs — only the hole's offset is stable, not its address.
-// drainJobs copies the results into the holes and runs before any operation
-// that reads or restructures a region that may contain holes.
-//
-// All per-job state lives in a fixed FIFO ring of slots owned by the hasher,
-// so steady-state hashing allocates nothing: slots and their done channels
-// are reused, input buffers cycle through the free list, and jobs are
-// spawned as plain method goroutines. A slot is occupied from enqueue until
-// drain and the ring drains its oldest entry when full, so outstanding jobs
-// are bounded by the ring size (twice the worker count). At most workers of
-// them are incomplete at any moment (the semaphore is held for the duration
-// of the reduction), which keeps the oldest entry of a full ring cheap to
-// wait on.
-const (
-	// asyncMinChunks is the minimum region width (in 32-byte chunks) worth
-	// handing to a background reduction; smaller regions reduce inline.
-	asyncMinChunks = 8192
-
-	// lazyFlushChunks is the pending-run width at which Collapse flushes
-	// deferred subtrees when async hashing is enabled. Runs this wide reduce
-	// in a single background job. With async hashing disabled, Collapse
-	// flushes on every call and the pending run stays at the cadence the
-	// caller collapses with.
-	lazyFlushChunks = 32768
-
-	// asyncActiveChunks is the active-region width at which Collapse runs
-	// progressive group finalization when async hashing is enabled.
-	// Deferring finalization gives element-root jobs time to complete in the
-	// background, so the drain at finalization rarely waits.
-	asyncActiveChunks = 131072
-
-	// asyncBufSize is the size of every job input buffer. Jobs are capped
-	// at lazyFlushChunks, so all buffers are interchangeable and no other
-	// size ever needs allocating: wider regions reduce as a sequence of
-	// cap-sized jobs whose remainder carries over to the next round.
-	asyncBufSize = lazyFlushChunks * 32
-	// asyncSpareSize is the capacity job buffers are made with. A run
-	// handed to a job leaves with the array it was written in, and a job
-	// buffer becomes the hasher's (see enqueue): beyond the run itself it
-	// has room for an eighth of a run in front of the next one, which is
-	// the roots and holes a walk has there. A run with more in front of it
-	// is copied.
-	asyncSpareSize = asyncBufSize + asyncBufSize/8
-
-	// asyncCapDepth is the subtree depth a full cap-sized reduction
-	// produces: a lazyFlushChunks-wide run of leaves becomes one node at
-	// this depth.
-	asyncCapDepth = 15
-)
-
 // asyncShared is the process-wide async hashing state. sem bounds concurrent
 // reductions: a runner holds a slot while it reduces a job. admit bounds the
 // jobs handed to runners and not yet reduced, running or waiting, to twice
@@ -247,21 +183,68 @@ func (h *Hasher) enqueueRun(st *asyncShared, start, width, outChunks int) {
 // is a run in an array much larger than a job buffer: a walk that appended a
 // large value whole keeps the array it grew for it, where handing it over
 // would have it grow one again for the next such value.
+// traceJobHook, when set by a test, observes the decisions enqueue takes
+// that depend on the runners' progress: 'd' for the oldest job drained to
+// make room, 'i' for a run reduced on the walking goroutine, 'j' for a run
+// handed to a job. The per-operation trace against the model feeds them to
+// the model, which is stated for every sequence of decisions.
+var traceJobHook func(ev byte)
+
+// traceJobPolicy, when set by a test, makes the decisions instead of the
+// runners' progress: at every point where enqueue would consult it, the
+// policy answers 'd' (drain the oldest job and ask again), 'i' (reduce the
+// run on the walking goroutine) or 'j' (hand the run to a job, draining
+// whatever that takes). The trace samples decision sequences this way and
+// hands each to the model.
+var traceJobPolicy func() byte
+
+func traceJob(ev byte) {
+	if traceJobHook != nil {
+		traceJobHook(ev)
+	}
+}
+
 func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, run bool) {
+	if traceJobPolicy != nil {
+		for {
+			switch traceJobPolicy() {
+			case 'd':
+				if h.jobCount == 0 {
+					continue
+				}
+				traceJob('d')
+				h.drainOldestJob()
+				continue
+			case 'i':
+				traceJob('i')
+				h.reduceInline(start, width, outChunks, dstOff, run)
+				return
+			default:
+				for h.jobCount >= len(h.jobRing) && h.jobCount > 0 {
+					traceJob('d')
+					h.drainOldestJob()
+				}
+			}
+			break
+		}
+	}
 	// The walk never waits for a runner. With every admission taken, the ring
 	// full of jobs still running or no job buffer free, it reduces the run
 	// here, as a job would, and goes on; so it does with a job the handoff
 	// queue has no room for.
 	for h.jobCount >= len(h.jobRing) && h.jobCount > 0 && len(h.jobRing[h.jobHead].done) > 0 {
+		traceJob('d')
 		h.drainOldestJob()
 	}
 	if h.jobCount >= len(h.jobRing) && h.jobCount > 0 {
+		traceJob('i')
 		h.reduceInline(start, width, outChunks, dstOff, run)
 		return
 	}
 	select {
 	case st.admit <- struct{}{}:
 	default:
+		traceJob('i')
 		h.reduceInline(start, width, outChunks, dstOff, run)
 		return
 	}
@@ -289,6 +272,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	end := start + need
 	var ok bool
 	if spare, tokened, ok = h.getJobBuf(st, need); !ok {
+		traceJob('i')
 		h.reduceInline(start, width, outChunks, dstOff, run)
 		return
 	}
@@ -354,6 +338,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 		slot.done <- struct{}{}
 	}
 	handedOff = true
+	traceJob('j')
 }
 
 // asyncJobRunner is a persistent worker goroutine: it reduces handed-off
@@ -436,10 +421,11 @@ func (h *Hasher) getJobBuf(st *asyncShared, need int) (spare asyncSpare, tokened
 		if h.jobCount == 0 {
 			return asyncSpare{buf: make([]byte, need)}, false, true
 		}
-		if len(h.jobRing[h.jobHead].done) == 0 {
+		if len(h.jobRing[h.jobHead].done) == 0 && traceJobPolicy == nil {
 			// The tokens sit in jobs that are still running.
 			return asyncSpare{}, false, false
 		}
+		traceJob('d')
 		h.drainOldestJob()
 	}
 }

@@ -21,7 +21,7 @@ import time
 
 here = os.path.dirname(os.path.abspath(__file__))
 repo = os.path.abspath(os.path.join(here, "..", ".."))
-cfg = json.load(open(os.path.join(here, "mutants.json")))
+cfg = json.load(open(os.environ.get("MUTANTS", os.path.join(here, "mutants.json"))))
 only = set(sys.argv[1:])
 
 env = dict(os.environ)

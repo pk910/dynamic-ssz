@@ -74,9 +74,9 @@ func algorithmByName(tb testing.TB, name string) *hasher.Algorithm {
 			}
 			return alg
 		}
-		swapped := must(hasher.AlgorithmFor(swappedSha256))
-		keccak := must(hasher.AlgorithmFor(keccaktree.HashByteSlice))
-		generic := must(hasher.AlgorithmFor(plainSha256))
+		swapped := must(hasher.AlgorithmFor(swappedSha256, 32))
+		keccak := must(hasher.AlgorithmFor(keccaktree.HashByteSlice, 32))
+		generic := must(hasher.AlgorithmFor(plainSha256, 32))
 		for name, alg := range map[string]*hasher.Algorithm{"sha256-swapped": swapped, "keccak256": keccak} {
 			if _, ok := hasher.AlgorithmByName(name); !ok {
 				if err := hasher.RegisterAlgorithm(name, alg); err != nil {
@@ -139,18 +139,18 @@ func TestAlgorithmProperties(t *testing.T) {
 	}
 	for name, alg := range algs {
 		zero := alg.ZeroHashes()
-		if zero[0] != [32]byte{} {
+		if !bytes.Equal(zero[0], make([]byte, 32)) {
 			t.Errorf("%s: ZeroHash(0) is %x, want the zero chunk", name, zero[0])
 		}
 		for d := 0; d < 64; d++ {
-			var pair [64]byte
-			copy(pair[:32], zero[d][:])
-			copy(pair[32:], zero[d][:])
-			var parent [32]byte
-			if err := alg.HashPair(&parent, &pair); err != nil {
+			pair := make([]byte, 64)
+			copy(pair[:32], zero[d])
+			copy(pair[32:], zero[d])
+			parent := make([]byte, 32)
+			if err := alg.HashPair(parent, pair); err != nil {
 				t.Fatalf("%s: HashPair: %v", name, err)
 			}
-			if parent != zero[d+1] {
+			if !bytes.Equal(parent, zero[d+1]) {
 				t.Errorf("%s: ZeroHash(%d) is not the pair hash of ZeroHash(%d)", name, d+1, d)
 			}
 			if !bytes.Equal(alg.ZeroHash(d), zero[d][:]) {
@@ -178,13 +178,13 @@ func TestAlgorithmProperties(t *testing.T) {
 	if algs["sha256"].Native() != hasher.SHA256Native || algs["keccak256"].Native() != algs["keccak256"] {
 		t.Error("Native: the built-in SHA-256 maps to SHA256Native, a caller-made algorithm to itself")
 	}
-	if again, err := hasher.AlgorithmFor(swappedSha256); err != nil || again != algs["sha256-swapped"] {
+	if again, err := hasher.AlgorithmFor(swappedSha256, 32); err != nil || again != algs["sha256-swapped"] {
 		t.Errorf("AlgorithmFor of the same function gives another handle (%v)", err)
 	}
-	if again, err := hasher.AlgorithmFor(keccaktree.HashByteSlice); err != nil || again != algs["keccak256"] {
+	if again, err := hasher.AlgorithmFor(keccaktree.HashByteSlice, 32); err != nil || again != algs["keccak256"] {
 		t.Errorf("AlgorithmFor(keccaktree.HashByteSlice) gives another handle (%v)", err)
 	}
-	if _, err := hasher.AlgorithmFor(nil); err == nil {
+	if _, err := hasher.AlgorithmFor(nil, 32); err == nil {
 		t.Error("AlgorithmFor(nil) succeeded")
 	}
 	if alg, ok := hasher.AlgorithmByName("sha256"); !ok || alg != hasher.SHA256 {
@@ -209,16 +209,16 @@ func TestAlgorithmProperties(t *testing.T) {
 	}); err != nil || !ran {
 		t.Errorf("WithNamedHasher(keccak256) did not run with a keccak256 walker (%v)", err)
 	}
-	var pair [64]byte
+	pair := make([]byte, 64)
 	pair[0], pair[32] = 1, 2
-	var out [32]byte
-	if err := algs["keccak256"].HashPair(&out, &pair); err != nil {
+	out := make([]byte, 32)
+	if err := algs["keccak256"].HashPair(out, pair); err != nil {
 		t.Fatal(err)
 	}
 	if got := hex.EncodeToString(out[:]); got != "4d4453a7d68209f18749bd417e8ede31a7869bee89327e0fb663b0e9129e4a23" {
 		t.Errorf("keccak256 pair hash = %s", got)
 	}
-	if err := algs["sha256-swapped"].HashPair(&out, &pair); err != nil {
+	if err := algs["sha256-swapped"].HashPair(out, pair); err != nil {
 		t.Fatal(err)
 	}
 	if got := hex.EncodeToString(out[:]); got != "95e73e8616bb927bb074ee055b1223f3a085f7100c97468d92e63a1c87af1c1a" {

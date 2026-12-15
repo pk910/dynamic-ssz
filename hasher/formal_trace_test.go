@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	rdebug "runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,8 +70,8 @@ func TestFormalTrace(t *testing.T) {
 	t.Cleanup(DisableAsyncHashing)
 
 	m := startModel(t, modelPath)
-	m.ask(fmt.Sprintf("P %d %d %d %d %d %d %d", incrementalBatchSize, asyncMinChunks, lazyFlushChunks,
-		asyncCapDepth, asyncActiveChunks, asyncPrecollapseLevel, 2*workers), false)
+	m.ask(fmt.Sprintf("P %d %d %d %d %d %d %d %d", incrementalBatchSize, asyncMinChunks, lazyFlushChunks,
+		asyncCapDepth, asyncActiveChunks, asyncPrecollapseLevel, 2*workers, smallFlushCount), false)
 
 	rng := rand.New(rand.NewSource(seed))
 	totalOps := 0
@@ -125,7 +127,7 @@ func mixHash(dst, input []byte) error {
 // roots are computed from mixHash itself, which is the table the model pads
 // with.
 var mixAlgorithm = sync.OnceValue(func() *Algorithm {
-	alg, err := AlgorithmFor(mixHash)
+	alg, err := AlgorithmFor(mixHash, 32)
 	if err != nil {
 		panic(err)
 	}
@@ -184,6 +186,12 @@ type traceOp struct {
 	// skip: the model step has no Go counterpart yet (a dangling packed
 	// half chunk the close pads); the next call is compared.
 	skip bool
+	// keep, when set, receives the decisions the Go call of this op forced
+	// instead of the model op carrying them; take, when set, supplies the
+	// decisions of a model-only op from such a store (one enqueue's worth:
+	// d* followed by i or j).
+	keep *[]byte
+	take func() []byte
 }
 
 type walkRun struct {
@@ -319,6 +327,51 @@ func (g *walkGen) items(depth, n int, packed bool, collapseP int) int {
 	if packed {
 		var half []byte
 		chunks := 0
+		if asyncBufSize <= 4096 && g.rng.Intn(4) == 0 {
+			// Content wider than a job buffer opening the scope is appended a
+			// buffer at a time with a Collapse behind each piece (appendRuns);
+			// the model sees the chunks and the collapses. Only at the small
+			// thresholds: at production a piece is 32768 chunks, each a model
+			// op over a megabyte of state.
+			m := asyncBufSize/32 + 1 + g.rng.Intn(3*asyncBufSize/32)
+			// Half the time the content ends on a half chunk, which stays
+			// raw behind the pieces like any other partial chunk.
+			extra := 16 * g.rng.Intn(2)
+			b := make([]byte, m*32+extra)
+			g.rng.Read(b)
+			a := g.async()
+			piece := asyncBufSize / 32
+			var rec []byte
+			take := func() []byte {
+				i := 0
+				for i < len(rec) && rec[i] == 'd' {
+					i++
+				}
+				if i < len(rec) {
+					i++
+				}
+				grp := rec[:i]
+				rec = rec[i:]
+				return grp
+			}
+			for c := 0; c < m; c++ {
+				fp := chunkFP(b[c*32 : c*32+32])
+				op := traceOp{model: fmt.Sprintf("lf %016x", fp), apply: func(r *walkRun) {}, skip: true}
+				if c == 0 {
+					op.apply = func(r *walkRun) { r.h.SetAsyncHashing(a); r.h.Append(b) }
+					op.keep = &rec
+				}
+				g.ops = append(g.ops, op)
+				if (c+1)%piece == 0 && c+1 < m {
+					g.ops = append(g.ops, traceOp{model: "co " + b01(a), apply: func(r *walkRun) {}, skip: true, take: take})
+				}
+			}
+			g.ops[len(g.ops)-1].skip = false
+			chunks += m
+			if extra > 0 {
+				half = append([]byte(nil), b[m*32:]...)
+			}
+		}
 		for i := 0; i < n; i++ {
 			c := g.leafChunk()
 			h1 := append([]byte(nil), c[:16]...)
@@ -380,9 +433,17 @@ func (g *walkGen) items(depth, n int, packed bool, collapseP int) int {
 
 func (g *walkGen) leaf() {
 	if g.rng.Intn(6) == 0 {
-		// Longer values are merkleized in place to one chunk.
+		// Longer values are merkleized to one chunk: 33..128 bytes through
+		// the queue of small reductions (a hole until a flush), longer ones
+		// in place.
 		b := make([]byte, 1+g.rng.Intn(200))
 		g.rng.Read(b)
+		if len(b) > 32 && len(b) <= 128 {
+			a := g.async()
+			g.emit(fmt.Sprintf("ls %016x %s %s", refBytesRoot(b), b01(len(b) > 64), b01(a)),
+				func(r *walkRun) { r.h.SetAsyncHashing(a); r.h.PutBytes(b) })
+			return
+		}
 		g.emit(fmt.Sprintf("lf %016x", refBytesRoot(b)), func(r *walkRun) { r.h.PutBytes(b) })
 		return
 	}
@@ -464,27 +525,65 @@ func runWalk(t *testing.T, m *modelProc, w int, ops []traceOp) bool {
 	r := &walkRun{h: h}
 	m.ask("R", false)
 	var history []string
+	prev := ""
+	var decisions []byte
+	traceJobHook = func(ev byte) { decisions = append(decisions, ev) }
+	// The runner-dependent decisions are drawn here, not left to timing:
+	// mostly jobs, sometimes a drain or an inline reduction.
+	policySeed, _ := strconv.ParseInt(os.Getenv("HASHER_TRACE_POLICY_SEED"), 10, 64)
+	prng := rand.New(rand.NewSource(int64(w)*7919 + 1 + policySeed))
+	traceJobPolicy = func() byte {
+		switch prng.Intn(6) {
+		case 0:
+			return 'd'
+		case 1:
+			return 'i'
+		default:
+			return 'j'
+		}
+	}
+	defer func() { traceJobHook = nil; traceJobPolicy = nil }()
 	for i, op := range ops {
+		decisions = decisions[:0]
+		if os.Getenv("HASHER_TRACE_DEBUG") == fmt.Sprintf("%d:%d", w, i) {
+			traceFlushHook = func() { fmt.Fprintf(os.Stderr, "flushQueued from:\n%s\n", rdebug.Stack()) }
+		} else {
+			traceFlushHook = nil
+		}
 		op.apply(r)
+		if op.keep != nil {
+			*op.keep = append((*op.keep)[:0], decisions...)
+			decisions = decisions[:0]
+		}
+		if op.take != nil {
+			decisions = append(decisions[:0], op.take()...)
+		}
 		if op.model == "" {
 			continue
 		}
-		history = append(history, op.model)
-		want := m.ask(op.model, true)
+		// The decisions the runners' progress forced during the call go to
+		// the model as the operation's last word.
+		modelOp := op.model
+		if len(decisions) > 0 {
+			modelOp += " /" + string(decisions)
+		}
+		history = append(history, modelOp)
+		want := m.ask(modelOp, true)
 		if op.skip {
 			continue
 		}
 		got := renderHasher(h)
 		if strings.Contains(want, " ERR ") || strings.HasPrefix(want, "ERR") {
-			t.Errorf("walk %d op %d (%s): the model flags a protocol violation:\n  model: %s\n  go:    %s\n  ops: %s",
-				w, i, op.model, want, got, strings.Join(history, " ; "))
+			t.Errorf("walk %d op %d (%s): the model flags a protocol violation:\n  before: %s\n  model: %s\n  go:    %s\n  ops: %s",
+				w, i, op.model, prev, want, got, strings.Join(history, " ; "))
 			return false
 		}
 		if got != want {
-			t.Errorf("walk %d op %d (%s): STATE DIVERGENCE\n  model: %s\n  go:    %s\n  ops: %s",
-				w, i, op.model, want, got, strings.Join(history, " ; "))
+			t.Errorf("walk %d op %d (%s): STATE DIVERGENCE\n  before: %s\n  model: %s\n  go:    %s\n  ops: %s",
+				w, i, op.model, prev, want, got, strings.Join(history, " ; "))
 			return false
 		}
+		prev = got
 	}
 	root, err := h.HashRoot()
 	want := m.ask("HR", true)
@@ -503,6 +602,23 @@ func runWalk(t *testing.T, m *modelProc, w int, ops []traceOp) bool {
 // format (HasherModel.lean, render).
 func renderHasher(h *Hasher) string {
 	holes := map[int]bool{}
+	// The holes of the queued reductions (deferred): small values and climbs.
+	var queued []int
+	for class := range h.queued.small {
+		for _, off := range h.queued.small[class].off {
+			holes[off/32] = true
+			queued = append(queued, off/32)
+		}
+	}
+	for _, off := range h.queued.climbs.off {
+		holes[off/32] = true
+		queued = append(queued, off/32)
+	}
+	sort.Ints(queued)
+	qs := make([]string, len(queued))
+	for i, q := range queued {
+		qs[i] = strconv.Itoa(q)
+	}
 	var jobs []string
 	for i := 0; i < h.jobCount; i++ {
 		j := &h.jobRing[(h.jobHead+i)%len(h.jobRing)]
@@ -580,6 +696,6 @@ func renderHasher(h *Hasher) string {
 		}
 		layers = append(layers, fmt.Sprintf("L{%s}%sN[%s]%s%s", flags, prog, strings.Join(nodes, ","), k, pend))
 	}
-	return fmt.Sprintf("B%s %s J[%s] H%s", cells(0, baseEnd), strings.Join(layers, " "),
-		strings.Join(jobs, ","), b01(h.hashErr != nil))
+	return fmt.Sprintf("B%s %s J[%s] Q[%s] H%s", cells(0, baseEnd), strings.Join(layers, " "),
+		strings.Join(jobs, ","), strings.Join(qs, ","), b01(h.hashErr != nil))
 }

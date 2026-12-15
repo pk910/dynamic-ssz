@@ -126,6 +126,24 @@ of `hasher.go`/`async.go` that the Go hasher is held to call by call):
   job's enqueue, as Go (which updates its buffer in place) does.
 * Not covered: misuse (a close that does not fit the scope, chunks beyond a
   mix-in's limit), which Go reports as an error.
+* The queued hasher (deferred small values and climbs, PR 292):
+  `Hasher/ModelQ.lean` is the model with the three queues — a small put
+  (33..128 bytes) or a closed list's climb and length mix-in leaves a
+  one-chunk hole and queues its value; the queues are flushed at exactly
+  Go's points (per-queue thresholds, before an error is recorded, before
+  `HashRoot`, before a synchronous flush, before any read or move of a
+  region reaching below `queuedEnd`, and when a run handed to a job crosses
+  them; entries behind a reduced run travel with it or are shifted). The
+  decisions that depend on the runners' progress (drain, inline, job) are
+  an explicit input, so the model is stated for every interleaving.
+  `Hasher/Lazy.lean` relates it to the eager model above: a lazy state
+  whose holes are filled is an eager state (`toEager`); `toEager_flushQueued`
+  proves the flush is the identity on that view and keeps both errors, and
+  `step_sim` is proved for `index`, `leaf` and the small put (`leafSmall`:
+  hole, queue entry, possible flush, fresh ids); the other operations are
+  one stated obligation (`step_sim_rest`, `sorry`, reported by
+  `audit-axioms.sh`). The model's fidelity to Go is held by the trace link
+  and the queue mutants (`mutation/mutants-pr292.json`).
 
 ## What is linked
 
@@ -250,13 +268,21 @@ hashing switched per call, partial packed chunks) run on the real hasher
 and on the Lean model, and after **every call** the complete reduction
 state is compared: per scope its progressive roots and level, every node
 with its depth, the counted prefix, the deferred run and the tail, and the
-in-flight jobs with their hole positions. The model flags a hole read or
+in-flight jobs with their hole positions, and the queued reductions with
+their holes. The decisions enqueue takes that depend on the runners'
+progress (drain the oldest job, reduce inline, hand to a job) are recorded
+by a hook and handed to the model with the operation, or drawn by a policy
+so that every ordering is sampled; `appendRuns` (content wider than a job
+buffer opening a packed scope) is covered with its decisions routed to the
+model's collapses. The model flags a hole read or
 moved before its drain and a scratch write over a live chunk. The
 `dynssz_smallhash` build tag shrinks the thresholds (`hasher/params*.go`)
 so that every batching and async path is reached; production thresholds
 run as a second pass.
 
-`mutation/run.py` plants each bug of `mutation/mutants.json` (decoders,
+`mutation/run.py` plants each bug of `mutation/mutants.json` (or of the
+file `MUTANTS` names, e.g. `mutants-pr292.json`: the queue's flush points,
+hole shifts and carry split) (decoders,
 generated code, hasher batching, progressive consumption, deferred runs,
 mixins, async root compatibility and pre-collapse, proof generation) in a
 copy of the tree and requires the links to kill it.

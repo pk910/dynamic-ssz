@@ -51,6 +51,9 @@ structure Params where
   precollapseLevel : Nat := 8
   /-- Job ring size (twice the worker count): a full ring drains its oldest. -/
   ring : Nat := 8
+  /-- `smallFlushCount` (the queued hasher, `ModelQ`): entries of one queue
+      that are hashed together when nothing else flushes them. -/
+  smallFlush : Nat := 256
   deriving Repr
 
 /-- A chunk of the buffer: a value, or one chunk of an in-flight job's hole.
