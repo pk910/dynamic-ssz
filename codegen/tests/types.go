@@ -6819,11 +6819,11 @@ var WideHash, OddHash = func() (wide, odd *hasher.Algorithm) {
 // bytes, and its packed values fill chunks of that size.
 type HashWide struct {
 	A     uint64
-	B     []uint16    `ssz-max:"64"`
+	B     []uint16    `ssz-max:"80"`
 	C     [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`
 	D     [40]byte
 	E     [][40]byte `ssz-max:"8"`
-	Bits  []byte     `ssz-type:"bitlist" ssz-max:"400"`
+	Bits  []byte     `ssz-type:"bitlist" ssz-max:"600"`
 	Inner HashAnnotatedInner
 }
 
@@ -6832,11 +6832,11 @@ var _ = sszutils.Annotate[HashWide](`ssz-hash:"dummy-320"`)
 // HashWidePlain has the layout of HashWide and declares no hash.
 type HashWidePlain struct {
 	A     uint64
-	B     []uint16    `ssz-max:"64"`
+	B     []uint16    `ssz-max:"80"`
 	C     [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`
 	D     [40]byte
 	E     [][40]byte `ssz-max:"8"`
-	Bits  []byte     `ssz-type:"bitlist" ssz-max:"400"`
+	Bits  []byte     `ssz-type:"bitlist" ssz-max:"600"`
 	Inner HashAnnotatedInner
 }
 

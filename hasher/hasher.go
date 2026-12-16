@@ -1265,13 +1265,15 @@ func (h *Hasher) StartTree(treeType sszutils.TreeType) int {
 
 // startPacked completes a packed scope of a hasher whose chunks are not of
 // sszutils.DefaultChunkSize bytes: the scope has to name the size of its
-// values, and one whose values do not fill a chunk evenly is reduced when it
-// closes.
+// values, which a chunk must hold, and one whose values do not fill a chunk
+// evenly is reduced when it closes.
 func (h *Hasher) startPacked(layer *treeLayer, size int) {
 	layer.sized = size != 0
 	switch {
 	case size == 0:
 		h.setHashErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed scope names no value size"))
+	case size > h.chunk:
+		h.setHashErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed value is larger than a chunk"))
 	case h.chunk%size != 0:
 		layer.spread = uint8(size)
 		layer.incremental = false

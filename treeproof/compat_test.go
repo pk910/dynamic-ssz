@@ -463,6 +463,33 @@ func TestTreeFromNodesProgressiveWithActiveFields(t *testing.T) {
 	}
 }
 
+// TreeFromChunks and LeafFromBytes allocate their leaves together: the
+// allocations do not grow with the number of chunks.
+func TestLeafBuildersAllocateLeavesTogether(t *testing.T) {
+	allocs := func(n int) (fromChunks, fromBytes float64) {
+		chunks := make([][]byte, n)
+		for i := range chunks {
+			chunks[i] = bytes.Repeat([]byte{byte(i)}, 32)
+		}
+		data := bytes.Repeat([]byte{7}, n*32)
+		fromChunks = testing.AllocsPerRun(10, func() {
+			if _, err := TreeFromChunks(chunks); err != nil {
+				t.Fatal(err)
+			}
+		})
+		fromBytes = testing.AllocsPerRun(10, func() { LeafFromBytes(data) })
+		return fromChunks, fromBytes
+	}
+	small1, small2 := allocs(64)
+	large1, large2 := allocs(1024)
+	if small1 != large1 {
+		t.Errorf("TreeFromChunks allocations grow with the chunks: %v for 64, %v for 1024", small1, large1)
+	}
+	if small2 != large2 {
+		t.Errorf("LeafFromBytes allocations grow with the chunks: %v for 64, %v for 1024", small2, large2)
+	}
+}
+
 func TestLeafFromBytesLargeThan32(t *testing.T) {
 	// Oversized input is merkleized into a subtree instead of panicking, and the
 	// chunk structure is recorded as real child nodes.

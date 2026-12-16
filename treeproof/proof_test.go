@@ -1817,3 +1817,32 @@ func TestVerifyMultiproofLargeSameDepth(t *testing.T) {
 		}
 	}
 }
+
+// Verifying a multiproof of leaves on one level holds the hashes it computes
+// on the stack, so it does not allocate.
+func TestVerifyMultiproofSameDepthDoesNotAllocate(t *testing.T) {
+	chunks := make([][]byte, 16)
+	for i := range chunks {
+		chunks[i] = make([]byte, 32)
+		chunks[i][0] = byte(i + 1)
+	}
+	tree, err := TreeFromChunks(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tree.Hash()
+	for _, indices := range [][]int{{16, 19}, {16, 17, 22}, {18, 25, 31}} {
+		multi, err := tree.ProveMulti(indices)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			if ok, verifyErr := VerifyMultiproof(root, multi.Hashes, multi.Leaves, multi.Indices); !ok || verifyErr != nil {
+				t.Fatalf("indices %v: verified = %v, %v", indices, ok, verifyErr)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("indices %v: %.0f allocations, want 0", indices, allocs)
+		}
+	}
+}
