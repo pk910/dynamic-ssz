@@ -511,13 +511,12 @@ func treeFromChunks(chunks [][]byte, chunk int) (*node, error) {
 		return nil, errors.New("number of leaves should be a power of 2")
 	}
 
-	leaves := make([]*node, numLeaves)
 	for i, c := range chunks {
 		if len(c) != chunk {
 			return nil, fmt.Errorf("chunk %d has length %d, want %d", i, len(c), chunk)
 		}
-		leaves[i] = newLeaf(c, chunk)
 	}
+	leaves := newLeaves(numLeaves, chunk, func(i int) []byte { return chunks[i] })
 	return treeFromNodes(leaves, numLeaves)
 }
 

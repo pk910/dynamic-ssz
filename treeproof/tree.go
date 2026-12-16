@@ -1005,6 +1005,22 @@ func (n *node) proveMulti(h *hashing, indices []int) (*Multiproof, error) {
 	return proof, nil
 }
 
+// newLeaves makes count leaves of the given chunk size with the values
+// value(i), as one block of nodes and one block of values: a leaf held on its
+// own keeps both blocks alive, as the leaves of a Wrapper region do.
+func newLeaves(count, chunk int, value func(i int) []byte) []*node {
+	leaves := make([]*node, count)
+	block := make([]node, count)
+	values := make([]byte, count*chunk)
+	for i := range leaves {
+		v := values[i*chunk : (i+1)*chunk]
+		copy(v, value(i))
+		block[i].value = &v[0]
+		leaves[i] = &block[i]
+	}
+	return leaves
+}
+
 // leafFromUint64 creates a leaf of a tree of the given chunk size from a
 // uint64 value, encoded as little-endian in the first 8 bytes.
 func leafFromUint64(i uint64, chunk int) *node {
@@ -1023,11 +1039,9 @@ func leafFromBytes(b []byte, chunk int) *node {
 	}
 
 	numChunks := (l + chunk - 1) / chunk
-	leaves := make([]*node, numChunks)
-	for i := range leaves {
-		start := i * chunk
-		leaves[i] = newLeaf(b[start:min(start+chunk, l)], chunk)
-	}
+	leaves := newLeaves(numChunks, chunk, func(i int) []byte {
+		return b[i*chunk : min((i+1)*chunk, l)]
+	})
 
 	// limit is a power of two, so treeFromNodes never returns an error here.
 	root, _ := treeFromNodes(leaves, int(sszutils.NextPowerOfTwo(uint64(numChunks))))
