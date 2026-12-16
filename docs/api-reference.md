@@ -398,11 +398,13 @@ packed scope (`sszutils.PackedTreeType(size)`) and asks the walker for its
 chunk size where it computes a chunk limit (`sszutils.PackedChunkLimit`,
 `sszutils.BitlistChunkLimit` with `hh.ChunkSize()`). Code from a
 generator that predates chunk sizes does neither, so its chunk limits are
-those of 32-byte chunks. A walker of another chunk size refuses it instead of
-answering with the root of another tree: hashing fails with
-`ErrChunkSizeMismatch` at a packed scope without a value size and at a list
-limit on a scope that does not vouch for it. Regenerate such code before
-hashing with an algorithm of another chunk size.
+those of 32-byte chunks. Regenerate such code before hashing with an algorithm
+of another chunk size. A walker of another chunk size refuses what it can tell
+apart: hashing fails with `ErrChunkSizeMismatch` at a packed scope without a
+value size and at a list limit on a scope that does not vouch for it. Code
+that lays packed values out in a tree scope of its own, as the generators
+before v1.4.0 do, looks like a list of one chunk per element, so its root is
+that of another tree and no error reports it.
 
 Regenerate generated code before hashing with another algorithm. Code from a
 generator that predates hash algorithms calls the argument-less
