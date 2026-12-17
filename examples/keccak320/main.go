@@ -5,7 +5,8 @@
 // than 32 bytes: keccak320, whose digests, and with them every node, leaf and
 // root of a tree, are 40 bytes. The hash comes from
 // github.com/pk910/keccaktree and is made available to dynamic-ssz as a hash
-// algorithm of the application's own.
+// algorithm of the application's own. It is SHAKE256 with an output of 40
+// bytes, the hash of the EIP-8526 draft, so the roots are those of that draft.
 package main
 
 import (
