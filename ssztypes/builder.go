@@ -671,10 +671,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	}
 
 	if len(maxSizeHints) > 0 {
-		// A resolved limit of 0 is a "no limit" placeholder (ssz-max:"0" with the
-		// real limit supplied dynamically via dynssz-max). Spec values are already
-		// resolved at this point, so only treat a positive limit as a constraint.
-		if !maxSizeHints[0].NoValue && maxSizeHints[0].Size > 0 {
+		// A numeric zero still means no limit; only "empty" opts into a zero bound.
+		if !maxSizeHints[0].NoValue && (maxSizeHints[0].Size > 0 || maxSizeHints[0].Empty) {
 			desc.SszTypeFlags |= SszTypeFlagHasLimit
 			desc.Limit = maxSizeHints[0].Size
 		}
@@ -742,6 +740,9 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 		}
 	}
 
+	if err := ValidateEmptyMax(sszType, sizeHints, maxSizeHints); err != nil {
+		return err
+	}
 	desc.SszType = sszType
 
 	// Fully-delegated types handle every SSZ operation through their own generated
