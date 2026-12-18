@@ -754,6 +754,11 @@ func codegenInfoOf(desc *ssztypes.TypeDescriptor) (*CodegenInfo, bool) {
 	return info, ok
 }
 
+// listHasLimit distinguishes an explicit zero limit from no limit.
+func listHasLimit(desc *ssztypes.TypeDescriptor) bool {
+	return desc.Limit > 0 || desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0
+}
+
 // bigIntLimit states the payload limit of a big.Int as the generated code must
 // see it: the resolved variable where the limit comes from the spec, the
 // literal where it is fixed, and no limit where the type states none. A limit

@@ -703,6 +703,14 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	if len(typeHints) > 0 {
 		sszType = typeHints[0].Type
 	}
+	if sszType == SszEmptyProgressiveListType {
+		if (len(sizeHints) > 0 && sizeHints[0] != (SszSizeHint{Dynamic: true})) ||
+			(len(maxSizeHints) > 0 && !maxSizeHints[0].NoValue) {
+			return sszutils.NewSszError(sszutils.ErrInvalidTag, "empty-progressive-list cannot also declare an outer size or limit")
+		}
+		sszType = SszProgressiveListType
+		desc.SszTypeFlags |= SszTypeFlagHasLimit
+	}
 
 	if desc.Kind == reflect.String {
 		desc.GoTypeFlags |= GoTypeFlagIsString

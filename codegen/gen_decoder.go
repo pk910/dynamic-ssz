@@ -982,7 +982,7 @@ func (ctx *decoderContext) unmarshalList(desc *ssztypes.TypeDescriptor, varName 
 	case maxExpression != nil:
 		maxVar = ctx.exprVars.getExprVar(*maxExpression, desc.Limit)
 		hasMax = true
-	case desc.Limit > 0:
+	case listHasLimit(desc):
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:

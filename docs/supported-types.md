@@ -445,6 +445,11 @@ type State struct {
 }
 ```
 
+Use `ssz-type:"empty-progressive-list"` for a progressive list that must be
+empty, such as Gloas `Deposits`. It is still a variable-size list, with the
+same encoding and root as an empty `progressive-list`. The constraint rejects
+nonempty values; it does not change the meaning of `ssz-max:"0"`.
+
 Benefits:
 - Efficient merkle tree updates when appending
 - Reduced computation for growing lists

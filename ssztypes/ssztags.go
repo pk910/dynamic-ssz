@@ -59,6 +59,8 @@ const (
 
 	// canonical SSZ encodings expressed via Go conveniences
 	SszOptionalListType // pointer encoded as canonical List[T, 1]
+
+	SszEmptyProgressiveListType // hint for a progressive list with a zero limit
 )
 
 // IsBasic reports whether t is a basic type: a boolean or a fixed-width number.
@@ -182,6 +184,8 @@ func ParseSszType(typeStr string) (SszType, error) {
 		return SszBitvectorType, nil
 	case "progressive-list":
 		return SszProgressiveListType, nil
+	case "empty-progressive-list":
+		return SszEmptyProgressiveListType, nil
 	case "progressive-bitlist":
 		return SszProgressiveBitlistType, nil
 	case "progressive-container":
