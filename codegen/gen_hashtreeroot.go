@@ -945,7 +945,7 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 
 		hasMax = true
 		maxVar = exprVar
-	case desc.Limit > 0:
+	case listHasLimit(desc):
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:

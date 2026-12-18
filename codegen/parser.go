@@ -1274,6 +1274,14 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	if len(typeHints) > 0 {
 		sszType = typeHints[0].Type
 	}
+	if sszType == ssztypes.SszEmptyProgressiveListType {
+		if (len(sizeHints) > 0 && sizeHints[0] != (ssztypes.SszSizeHint{Dynamic: true})) ||
+			(len(maxSizeHints) > 0 && !maxSizeHints[0].NoValue) {
+			return nil, fmt.Errorf("empty-progressive-list cannot also declare an outer size or limit")
+		}
+		sszType = ssztypes.SszProgressiveListType
+		desc.SszTypeFlags |= ssztypes.SszTypeFlagHasLimit
+	}
 
 	if desc.Kind == reflect.String {
 		desc.GoTypeFlags |= ssztypes.GoTypeFlagIsString

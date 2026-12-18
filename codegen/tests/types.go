@@ -389,6 +389,12 @@ type ProgIndexOnly struct {
 
 var ProgIndexOnly_Payload = ProgIndexOnly{A: 1, B: 2, C: 3}
 
+type EmptyProgressiveLists struct {
+	Bytes []byte   `ssz-type:"empty-progressive-list"`
+	Words []uint64 `ssz-type:"empty-progressive-list"`
+	Rows  [][]byte `ssz-type:"empty-progressive-list,progressive-list" ssz-max:"?,0"`
+}
+
 // ZeroMaxList exercises ssz-max:"0", which is a "no limit" placeholder rather
 // than a limit of zero -- the real limit is expected from dynssz-max. A list
 // with no limit has no SSZ hash tree root, so the type needs extended types,

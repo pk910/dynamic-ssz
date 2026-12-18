@@ -320,7 +320,12 @@ Explicitly specifies the SSZ type for a field. When omitted, the type is auto-de
 
 **Union types**: `union` (classic spec union via `dynssz.Union[T]`, 0-based positional selectors)
 
-**Progressive types** (EIP-7916/7495): `progressive-list`, `progressive-bitlist`, `progressive-container`, `compatible-union` (EIP-8016 via `dynssz.CompatibleUnion[T]`)
+**Progressive types** (EIP-7916/7495): `progressive-list`, `empty-progressive-list`, `progressive-bitlist`, `progressive-container`, `compatible-union` (EIP-8016 via `dynssz.CompatibleUnion[T]`)
+
+`empty-progressive-list` sets a progressive list's maximum length to zero.
+Do not pair it with a size or max for the same dimension. Use `?` in that
+dimension if you need to supply a size or max for the element type.
+`ssz-max:"0"` still means no limit.
 
 **Pointer encoding**: `optional-list` — encodes a pointer as canonical `List[T, 1]`
 

@@ -70,6 +70,8 @@ types:
 
   # List, vector and optional-list shapes, including the wrappers that
   # are transparent to them.
+  - name: EmptyProgressiveLists
+    output: gen_collections.go
   - name: WrappedElemLists
     output: gen_collections.go
   - name: PlainElemLists
