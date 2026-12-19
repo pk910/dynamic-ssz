@@ -171,13 +171,11 @@ func (cg *CodeGenerator) analyzeTypes() error {
 
 			// Also set compat flags for view types (they will have view methods available)
 			for _, viewType := range t.ViewGoTypesTypes {
-				viewKey := fmt.Sprintf("%v|%v", typeKey, getGoTypesTypeName(viewType))
-				register(viewKey)
+				register(fmt.Sprintf("%v|%v", typeKey, getGoTypesTypeName(viewType)))
 			}
 
 			for _, viewType := range t.ViewReflectTypes {
-				viewKey := fmt.Sprintf("%v|%v", typeKey, getReflectTypeName(viewType))
-				register(viewKey)
+				register(fmt.Sprintf("%v|%v", typeKey, getReflectTypeName(viewType)))
 
 				if qualifiedKey != "" {
 					if qualifiedView := qualifiedReflectName(viewType); qualifiedView != "" {
@@ -463,80 +461,50 @@ func isShallowDelegatedDescriptor(desc *ssztypes.TypeDescriptor) bool {
 	}
 }
 
-// staticOp describes one operation the generator emits a static method for.
-type staticOp struct {
-	// static are the methods a type that needs no spec value is given, owned
-	// every static method of the operation the generator may emit.
-	static, owned ssztypes.SszCompatFlag
-	// dynamic and view are the spec-aware methods a holder calls where it
-	// does not call a static one.
-	dynamic, view ssztypes.SszCompatFlag
-	emitted       func(opts *CodeGeneratorOptions) bool
+// ownedStaticMethods returns every static method the generator may emit for
+// the type: what it emits decides them, not what the package holds.
+func ownedStaticMethods(opts *CodeGeneratorOptions) ssztypes.SszCompatFlag {
+	var flags ssztypes.SszCompatFlag
+	if !opts.NoMarshalSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszBufferMarshaler | ssztypes.SszCompatFlagFastsszValueMarshaler
+	}
+	if !opts.NoUnmarshalSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszUnmarshaler
+	}
+	if !opts.NoSizeSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszSizer
+	}
+	if !opts.NoHashTreeRoot {
+		flags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
+	}
+	return flags
 }
 
-var (
-	marshalOp = &staticOp{
-		static:  ssztypes.SszCompatFlagFastsszBufferMarshaler,
-		owned:   ssztypes.SszCompatFlagFastsszBufferMarshaler | ssztypes.SszCompatFlagFastsszValueMarshaler,
-		dynamic: ssztypes.SszCompatFlagDynamicMarshaler | ssztypes.SszCompatFlagDynamicEncoder,
-		view:    ssztypes.SszCompatFlagDynamicViewMarshaler | ssztypes.SszCompatFlagDynamicViewEncoder,
-		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoMarshalSSZ },
-	}
-	unmarshalOp = &staticOp{
-		static:  ssztypes.SszCompatFlagFastsszUnmarshaler,
-		owned:   ssztypes.SszCompatFlagFastsszUnmarshaler,
-		dynamic: ssztypes.SszCompatFlagDynamicUnmarshaler | ssztypes.SszCompatFlagDynamicDecoder,
-		view:    ssztypes.SszCompatFlagDynamicViewUnmarshaler | ssztypes.SszCompatFlagDynamicViewDecoder,
-		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoUnmarshalSSZ },
-	}
-	sizeOp = &staticOp{
-		static:  ssztypes.SszCompatFlagFastsszSizer,
-		owned:   ssztypes.SszCompatFlagFastsszSizer,
-		dynamic: ssztypes.SszCompatFlagDynamicSizer,
-		view:    ssztypes.SszCompatFlagDynamicViewSizer,
-		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoSizeSSZ },
-	}
-	hashOp = &staticOp{
-		static:  ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith,
-		owned:   ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith,
-		dynamic: ssztypes.SszCompatFlagDynamicHashRoot,
-		view:    ssztypes.SszCompatFlagDynamicViewHashRoot,
-		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoHashTreeRoot },
-	}
-
-	staticOps = []*staticOp{marshalOp, unmarshalOp, sizeOp, hashOp}
-)
-
-// settleStaticMethods decides which static methods every requested type is
-// given, before any code is emitted. A type has the static method of an
-// operation when its code for it needs no spec value: no size or limit it
-// reads is a spec expression, and every type it calls for the operation is
-// called through a static method. The second half depends on the types it
-// holds, so every type starts out with all of them and loses one whenever its
-// descriptor shows it needs a spec value, until nothing changes.
+// assumeStaticMethods gives every requested type all the static methods the
+// generator may emit for it, on every descriptor that stands for the type and
+// in the registered compat flags, which is where the emitters read how a held
+// type is called. A static method the package holds for such an operation is
+// replaced by them, so the output does not depend on it.
 //
-// The result is written to every descriptor that stands for a requested type
-// and to the registered compat flags, which is where the emitters read how a
-// held type is called. A static method an earlier run left in the package is
-// replaced by the result, so the output does not depend on it.
-func (cg *CodeGenerator) settleStaticMethods() {
+// The function it returns is called once the code of every type is generated.
+// It writes the static methods the emitters left each type to the same
+// places, and reports whether they left all of them.
+func (cg *CodeGenerator) assumeStaticMethods() func() bool {
 	// A view-only type is given no methods of its own.
 	requested := make([]*CodeGeneratorTypeOptions, 0, len(cg.files))
-	settled := make([]*CodeGeneratorTypeOptions, 0, len(cg.files))
 	byName := make(map[string]*CodeGeneratorTypeOptions, len(cg.files))
 	for _, file := range cg.files {
 		for _, t := range file.Options.Types {
-			requested = append(requested, t)
 			if _, name := descriptorTypeName(t.Descriptor); name != "" && !t.IsViewOnly {
 				byName[name] = t
-				settled = append(settled, t)
+				requested = append(requested, t)
 			}
 		}
 	}
 
 	// Every descriptor that stands for a requested type, anywhere below the
 	// requested types and their views.
-	standIns := make(map[*CodeGeneratorTypeOptions][]*ssztypes.TypeDescriptor, len(byName))
+	standIns := make(map[*CodeGeneratorTypeOptions][]*ssztypes.TypeDescriptor, len(requested))
 	seen := make(map[*ssztypes.TypeDescriptor]struct{})
 	var link func(desc *ssztypes.TypeDescriptor)
 	link = func(desc *ssztypes.TypeDescriptor) {
@@ -548,8 +516,8 @@ func (cg *CodeGenerator) settleStaticMethods() {
 		}
 		seen[desc] = struct{}{}
 
-		// A descriptor of the type's name that lacks the methods the type
-		// is registered with describes something around the type, such as an
+		// A descriptor of the type's name that lacks the methods the type is
+		// registered with describes something around the type, such as an
 		// optional of it, and is not called through its methods.
 		if _, name := descriptorTypeName(desc); name != "" {
 			if t := byName[name]; t != nil {
@@ -558,234 +526,55 @@ func (cg *CodeGenerator) settleStaticMethods() {
 				}
 			}
 		}
-		for _, child := range descriptorChildren(desc) {
-			link(child)
+
+		if desc.ContainerDesc != nil {
+			for i := range desc.ContainerDesc.Fields {
+				link(desc.ContainerDesc.Fields[i].Type)
+			}
+		}
+		link(desc.ElemDesc)
+		for _, variant := range desc.UnionVariants {
+			link(variant)
 		}
 	}
-	for _, t := range requested {
-		link(t.Descriptor)
-		for _, viewDesc := range t.ViewDescriptors {
-			link(viewDesc)
+	for _, file := range cg.files {
+		for _, t := range file.Options.Types {
+			link(t.Descriptor)
+			for _, viewDesc := range t.ViewDescriptors {
+				link(viewDesc)
+			}
 		}
 	}
 
-	owned := func(t *CodeGeneratorTypeOptions) ssztypes.SszCompatFlag {
-		var flags ssztypes.SszCompatFlag
-		for _, op := range staticOps {
-			if op.emitted(&t.Options) {
-				flags |= op.owned
-			}
-		}
-		return flags
-	}
-	assign := func(t *CodeGeneratorTypeOptions, flags ssztypes.SszCompatFlag) {
-		t.Options.staticMethods = flags
-		mask := owned(t)
+	assign := func(t *CodeGeneratorTypeOptions) {
+		owned := ownedStaticMethods(&t.Options)
 		for _, desc := range standIns[t] {
-			desc.SszCompatFlags = desc.SszCompatFlags&^mask | flags
+			desc.SszCompatFlags = desc.SszCompatFlags&^owned | t.Options.staticMethods
 		}
 		for _, key := range t.compatKeys {
-			cg.compatFlags[key] = cg.compatFlags[key]&^mask | flags
+			cg.compatFlags[key] = cg.compatFlags[key]&^owned | t.Options.staticMethods
 		}
 	}
 
 	// A legacy or static build emits its static methods whatever they need,
-	// and registered them up front. Any other build starts with all of them.
-	for _, t := range settled {
-		flags := getCompatFlags(t) & owned(t)
+	// and registered them up front.
+	for _, t := range requested {
+		t.Options.staticMethods = getCompatFlags(t) & ownedStaticMethods(&t.Options)
 		if !t.Options.CreateLegacyFn && !t.Options.WithoutDynamicExpressions {
-			for _, op := range staticOps {
-				if op.emitted(&t.Options) {
-					flags |= op.static
-				}
+			t.Options.staticMethods = ownedStaticMethods(&t.Options) &^ ssztypes.SszCompatFlagFastsszValueMarshaler
+		}
+		assign(t)
+	}
+
+	return func() bool {
+		settled := true
+		for _, t := range requested {
+			if cg.compatFlags[t.compatKeys[0]]&ownedStaticMethods(&t.Options) != t.Options.staticMethods {
+				assign(t)
+				settled = false
 			}
 		}
-		assign(t, flags)
-	}
-
-	for changed := true; changed; {
-		changed = false
-		for _, t := range settled {
-			if t.Options.CreateLegacyFn || t.Options.WithoutDynamicExpressions {
-				continue
-			}
-			for _, op := range staticOps {
-				if t.Options.staticMethods&op.static != 0 && op.needsSpecs(t.Descriptor, &t.Options) {
-					assign(t, t.Options.staticMethods&^op.static)
-					changed = true
-				}
-			}
-		}
-	}
-}
-
-// settledStaticMethod reports whether a type is given the static method of an
-// operation, as settleStaticMethods decided it. The emitters find out on their
-// own whether the code they wrote needs a spec value, and a static method
-// cannot take one: usedDynSpecs then contradicts the decision the types that
-// hold this one were emitted against, and generation fails.
-func settledStaticMethod(options *CodeGeneratorOptions, method ssztypes.SszCompatFlag, usedDynSpecs bool, typeName, methodName string) (bool, error) {
-	if options.staticMethods&method == 0 {
-		return false, nil
-	}
-	if usedDynSpecs {
-		return false, fmt.Errorf("%s was given a static %s, but its code needs spec values", typeName, methodName)
-	}
-	return true, nil
-}
-
-// descriptorChildren returns the descriptors directly below desc.
-func descriptorChildren(desc *ssztypes.TypeDescriptor) []*ssztypes.TypeDescriptor {
-	var children []*ssztypes.TypeDescriptor
-	if desc.ContainerDesc != nil {
-		for i := range desc.ContainerDesc.Fields {
-			children = append(children, desc.ContainerDesc.Fields[i].Type)
-		}
-	}
-	if desc.ElemDesc != nil {
-		children = append(children, desc.ElemDesc)
-	}
-	for _, variant := range desc.UnionVariants {
-		children = append(children, variant)
-	}
-	return children
-}
-
-// needsSpecs reports whether the code of the operation for the type root
-// describes needs a spec value: it reads a size or limit that is a spec
-// expression, or it calls a spec-aware method of a type below it. It follows
-// the emitters in how a type below the root is reached: through a static
-// method, through a spec-aware one, or inline, where the types below it are
-// reached in turn.
-func (op *staticOp) needsSpecs(root *ssztypes.TypeDescriptor, opts *CodeGeneratorOptions) bool {
-	seen := make(map[*ssztypes.TypeDescriptor]struct{})
-
-	// inline reports whether the code emitted for desc itself and for the
-	// types below it needs a spec value.
-	var inline func(desc *ssztypes.TypeDescriptor) bool
-	inline = func(desc *ssztypes.TypeDescriptor) bool {
-		if _, ok := seen[desc]; ok {
-			return false
-		}
-		seen[desc] = struct{}{}
-
-		if desc.SizeExpression != nil {
-			return true
-		}
-		if desc.MaxExpression != nil && (op != sizeOp || desc.SszType == ssztypes.SszBigIntType) {
-			return true
-		}
-
-		for _, child := range descriptorChildren(desc) {
-			if child == nil {
-				continue
-			}
-			if op == sizeOp {
-				reached, resolved := sizeReaches(desc, child)
-				if resolved {
-					return true
-				}
-				if !reached {
-					continue
-				}
-			}
-			switch op.reach(child, false, opts.NoFastSsz) {
-			case reachDynamic:
-				return true
-			case reachInline:
-				if inline(child) {
-					return true
-				}
-			}
-		}
-
-		return false
-	}
-
-	return inline(root)
-}
-
-// sizeReaches reports how the size code of a type takes the size of a type
-// directly below it: by reaching it as the other operations do, or, for a
-// type of static size, without reaching it. The size of such a type is a
-// constant, or it is resolved from the spec expressions below it.
-func sizeReaches(desc, child *ssztypes.TypeDescriptor) (reached, resolved bool) {
-	isStatic := child.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0
-	hasSizeExpr := child.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0
-
-	switch desc.SszType {
-	case ssztypes.SszOptionalType, ssztypes.SszTypeWrapperType:
-		return true, false
-	case ssztypes.SszOptionalListType:
-		return true, isStatic && hasSizeExpr
-	case ssztypes.SszVectorType, ssztypes.SszBitvectorType, ssztypes.SszUint128Type, ssztypes.SszUint256Type:
-		return !isStatic, isStatic && hasSizeExpr
-	default:
-		return !isStatic || hasSizeExpr || child.Size == 0, false
-	}
-}
-
-// How the code of an operation reaches a type below the one it is emitted for.
-const (
-	reachInline = iota
-	reachStatic
-	reachDynamic
-)
-
-// reach reports how the code of a type reaches the type desc describes, which
-// it holds, for the operation. It is the one place that decides it: the
-// emitters call the method it names, and settleStaticMethods follows it to
-// find out which types need a spec value.
-//
-// A static method baked its size and limit tags in and enforces them, so a
-// type with a spec expression anywhere below it is reached through a
-// spec-aware method. A static build, staticBuild, never calls one: it reaches
-// every static method there is, whatever noFastSsz says, and inlines a type
-// that has none. A custom type has no structure to inline and is reached
-// through its spec-aware method when it has one and the build may call it.
-func (op *staticOp) reach(desc *ssztypes.TypeDescriptor, staticBuild, noFastSsz bool) int {
-	flags := desc.SszCompatFlags
-	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
-		if flags&op.view != 0 {
-			return reachDynamic
-		}
-		return reachInline
-	}
-
-	isCustom := desc.SszType == ssztypes.SszCustomType
-	hasStatic := flags&op.owned != 0
-	hasSpecExpr := desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0 && !staticBuild
-	useStatic := hasStatic && !hasSpecExpr && (!noFastSsz || staticBuild)
-
-	if op == hashOp {
-		// An argument-less HashTreeRoot leaves no tree on the walker, so a
-		// type with a spec-aware hasher is hashed through that unless it has
-		// a HashTreeRootWith, and a custom type always is.
-		if isCustom {
-			useStatic = hasStatic
-		}
-		switch {
-		case flags&op.dynamic != 0 && !staticBuild && (!useStatic || flags&ssztypes.SszCompatFlagFastsszHashRootWith == 0 || isCustom):
-			return reachDynamic
-		case useStatic:
-			return reachStatic
-		default:
-			return reachInline
-		}
-	}
-
-	if isCustom {
-		useStatic = flags&op.dynamic == 0 || (staticBuild && hasStatic)
-	}
-	switch {
-	case useStatic:
-		return reachStatic
-	case staticBuild:
-		return reachInline
-	case flags&op.dynamic != 0:
-		return reachDynamic
-	default:
-		return reachInline
+		return settled
 	}
 }
 
@@ -1162,8 +951,8 @@ func packageScopeNames(t types.Type) []string {
 //
 // This internal method handles the generation of one complete Go source file,
 // including package declaration, imports, and all requested SSZ methods for
-// the specified types. It manages import organization, code formatting,
-// and ensures the generated code is valid Go.
+// the specified types. It manages import organization; the caller formats
+// the code.
 //
 // Parameters:
 //   - fileName: The target file name (used for metadata in generated code)
@@ -1171,7 +960,7 @@ func packageScopeNames(t types.Type) []string {
 //   - opts: Complete file generation options with resolved type configurations
 //
 // Returns:
-//   - string: The complete generated Go source code
+//   - string: The complete generated Go source code, unformatted
 //   - error: An error if generation fails due to code generation issues
 //
 // The generated file includes:
@@ -1391,14 +1180,7 @@ func (cg *CodeGenerator) generateFile(packagePath string, opts *CodeGeneratorFil
 	}
 	mainCodeBuilder.WriteString(generatedCode)
 
-	// Normalize the assembled file to canonical gofmt formatting so template
-	// spacing does not have to replicate gofmt's context-dependent rules.
-	formattedCode, err := formatGoSource(mainCodeBuilder.String())
-	if err != nil {
-		return "", fmt.Errorf("failed to format generated code for package %s: %w", opts.PackageName, err)
-	}
-
-	return formattedCode, nil
+	return mainCodeBuilder.String(), nil
 }
 
 // generateSSZMethods generates all SSZ methods for a single type (data or view).

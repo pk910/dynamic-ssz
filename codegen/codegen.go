@@ -121,8 +121,9 @@ type CodeGeneratorOptions struct {
 	// filled in before emitting a type, so the emitters can read the floor a
 	// delegated type declared (see delegateFloor).
 	annotationResolver func(types.Type) string
-	// staticMethods holds the static methods the type is given, as the
-	// analysis of the requested types settled them.
+	// staticMethods holds the static methods the type is given. Every one the
+	// generator may emit is assumed, and an emitter takes back the one its
+	// code needs a spec value for.
 	staticMethods ssztypes.SszCompatFlag
 }
 
@@ -1020,14 +1021,34 @@ func (cg *CodeGenerator) GenerateToMap() (map[string]string, error) {
 		return nil, fmt.Errorf("failed to analyze types: %w", err)
 	}
 
-	cg.settleStaticMethods()
+	// A type has the static method of an operation when its code for it needs
+	// no spec value, which the emitters find out, and which depends on the
+	// static methods of the types it holds. Every type starts out with all of
+	// them, the emitters take back the ones whose code needs a spec value,
+	// and the code is generated again until none is taken back.
+	settled := cg.assumeStaticMethods()
+	results := make(map[string]string, len(cg.files))
+	for {
+		for _, file := range cg.files {
+			code, err := cg.generateFile(file.Options.Package, file.Options)
+			if err != nil {
+				return nil, fmt.Errorf("failed to generate code for %s: %w", file.FileName, err)
+			}
 
-	// generate code for each file
-	results := make(map[string]string)
+			results[file.FileName] = code
+		}
+
+		if settled() {
+			break
+		}
+	}
+
+	// Normalize the files to canonical gofmt formatting so template spacing
+	// does not have to replicate gofmt's context-dependent rules.
 	for _, file := range cg.files {
-		code, err := cg.generateFile(file.Options.Package, file.Options)
+		code, err := formatGoSource(results[file.FileName])
 		if err != nil {
-			return nil, fmt.Errorf("failed to generate code for %s: %w", file.FileName, err)
+			return nil, fmt.Errorf("failed to format generated code for %s: %w", file.FileName, err)
 		}
 
 		results[file.FileName] = code

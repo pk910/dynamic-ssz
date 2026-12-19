@@ -2386,6 +2386,19 @@ type sizeOptionalHolder struct {
 	O *handSizer `ssz-type:"optional"`
 }
 
+// A file that is not valid Go cannot be formatted, and generation reports the
+// file.
+func TestGenerateToMapFormatError(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.packageName = "not a name"
+	cg.BuildFile("test.go", WithReflectType(reflect.TypeFor[SimpleTestStruct]()))
+
+	_, err := cg.GenerateToMap()
+	if err == nil || !strings.Contains(err.Error(), "failed to format generated code for test.go") {
+		t.Fatalf("expected a format error for test.go, got: %v", err)
+	}
+}
+
 // The size code takes the size of a field, a vector element or a list element
 // of constant size without reaching the type, and reaches the element of an
 // optional. A holder of a type that has only a spec-aware sizer has a static
@@ -2414,22 +2427,6 @@ func TestGenerateStaticSizerOverConstantSize(t *testing.T) {
 	}
 	if !strings.Contains(methods["*sizeOptionalHolder) SizeSSZDyn"], ".SizeSSZDyn(ds)") {
 		t.Errorf("sizeOptionalHolder does not size its element through the spec-aware sizer:\n%s", files["gen_size.go"])
-	}
-}
-
-// A static method takes no spec value, so the emitters refuse a static method
-// their own code needs one for.
-func TestSettledStaticMethod(t *testing.T) {
-	opts := &CodeGeneratorOptions{staticMethods: ssztypes.SszCompatFlagFastsszSizer}
-
-	if given, err := settledStaticMethod(opts, ssztypes.SszCompatFlagFastsszSizer, false, "T", "SizeSSZ"); !given || err != nil {
-		t.Errorf("settled method: given %v, err %v", given, err)
-	}
-	if given, err := settledStaticMethod(opts, ssztypes.SszCompatFlagFastsszUnmarshaler, false, "T", "UnmarshalSSZ"); given || err != nil {
-		t.Errorf("method that was not settled: given %v, err %v", given, err)
-	}
-	if _, err := settledStaticMethod(opts, ssztypes.SszCompatFlagFastsszSizer, true, "T", "SizeSSZ"); err == nil {
-		t.Error("a settled method whose code needs spec values was accepted")
 	}
 }
 

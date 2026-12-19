@@ -74,7 +74,7 @@ var sizeEmitterSites = map[string]emitterSites{
 	}},
 	// Only a sizer sums what a delegate reports.
 	"appendDelegatedSize": {counts: map[string]int{
-		"gen_common.go": 0, "gen_size.go": 4, "gen_marshal.go": 0, "gen_encoder.go": 0,
+		"gen_common.go": 0, "gen_size.go": 5, "gen_marshal.go": 0, "gen_encoder.go": 0,
 		"gen_unmarshal.go": 0, "gen_decoder.go": 0, "gen_hashtreeroot.go": 0,
 	}},
 }

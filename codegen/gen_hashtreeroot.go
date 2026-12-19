@@ -106,11 +106,13 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 	genDynamicFn := !options.WithoutDynamicExpressions || viewName != ""
 	genStaticFn := (options.WithoutDynamicExpressions || options.CreateLegacyFn) && viewName == ""
 
-	if !genStaticFn && genDynamicFn && viewName == "" {
-		var err error
-		if genStaticFn, err = settledStaticMethod(options, ssztypes.SszCompatFlagFastsszHashRootWith, ctx.usedDynSpecs, typeName, "HashTreeRootWith"); err != nil {
-			return err
+	// A static method takes no spec value: the type keeps the one it was
+	// given unless this code needs one.
+	if genDynamicFn && !genStaticFn && viewName == "" {
+		if ctx.usedDynSpecs {
+			options.staticMethods &^= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
 		}
+		genStaticFn = options.staticMethods&(ssztypes.SszCompatFlagFastsszHashRoot|ssztypes.SszCompatFlagFastsszHashRootWith) != 0
 	}
 	// Static hash tree root function
 	if genStaticFn {
@@ -176,8 +178,6 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 		if viewName != "" {
 			fnName = fmt.Sprintf("hashTreeRootView_%s", viewName)
 		}
-		// A type without the static method carries the code in the spec-aware
-		// one, whether it reads a spec value or not.
 		if ctx.usedDynSpecs || viewName != "" || !genStaticFn {
 			if viewName == "" {
 				appendCode(codeBuilder, 0, "// HashTreeRootWithDyn computes the SSZ hash tree root of the %s using dynamic specifications and the given hash walker.\n", typeName)
@@ -263,6 +263,27 @@ func (ctx *hashTreeRootContext) sha256Walker() string {
 	return fmt.Sprintf("%s.AlgorithmOf(hh).Compatible(%s.SHA256)", hasherAlias, hasherAlias)
 }
 
+// hashUsesFastSsz reports whether a nested type is hashed through its static
+// fastssz-style method (HashTreeRootWith / HashTreeRoot) rather than being
+// inlined. Under WithoutDynamicExpressions the static method is used even when
+// fastssz delegation is otherwise disabled, because the dynamic path is forbidden.
+func (ctx *hashTreeRootContext) hashUsesFastSsz(desc *ssztypes.TypeDescriptor, isRoot bool) bool {
+	isFastsszHasher := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszHashRoot != 0
+	isFastsszHashWith := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszHashRootWith != 0
+	hasDynamicSize := desc.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0 && !ctx.options.WithoutDynamicExpressions
+	hasDynamicMax := desc.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr != 0 && !ctx.options.WithoutDynamicExpressions
+
+	useFastSsz := !isRoot && !hasDynamicSize && !hasDynamicMax && (isFastsszHasher || isFastsszHashWith) &&
+		(!ctx.options.NoFastSsz || ctx.options.WithoutDynamicExpressions)
+	if desc.SszType == ssztypes.SszCustomType {
+		// A custom type has no structure to inline: it is reached through its
+		// static hash method whenever it has one and the spec-aware method is
+		// not taken first.
+		useFastSsz = !isRoot && (isFastsszHasher || isFastsszHashWith)
+	}
+	return useFastSsz
+}
+
 // hashDelegated emits the call to a type's own hash method when one applies
 // and reports whether it did. A delegate owns what it leaves on the walker and
 // is trusted with it: both walkers lay bytes out identically, so a delegate
@@ -285,48 +306,50 @@ func (ctx *hashTreeRootContext) hashDelegated(desc *ssztypes.TypeDescriptor, var
 	appendPackedStart := func() {}
 	appendPackedCheck := func() {}
 
-	// Handle types that have generated methods we can call: through a
-	// spec-aware hasher, through the static one, or not at all, in which case
-	// the caller inlines the type. Only a HashTreeRootWith is a static hasher
-	// that stands in for the spec-aware one: it takes the walker, where an
-	// argument-less HashTreeRoot returns the root without the tree below it.
-	if isRoot {
-		return false, nil
+	// Handle types that have generated methods we can call
+	if !isRoot && isView {
+		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewHashRoot != 0 {
+			viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "HashTreeRootWithDynView")
+			appendPackedStart()
+			ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
+			ctx.appendCode(indent+1, "if err := viewFn(ds, hh); err != nil {\n\treturn err\n}\n")
+			ctx.appendCode(indent, "} else {\n\treturn sszutils.ErrNotImplemented\n}\n")
+			if padDelegate {
+				ctx.appendCode(indent, "hh.FillUpTo32()\n")
+			}
+			appendPackedCheck()
+			ctx.usedDynSpecs = true
+			return true, nil
+		}
 	}
 
-	reached := hashOp.reach(desc, ctx.options.WithoutDynamicExpressions, ctx.options.NoFastSsz)
-	if reached == reachDynamic {
-		if !isView {
+	isFastsszHashWith := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszHashRootWith != 0
+	useFastSsz := ctx.hashUsesFastSsz(desc, isRoot)
+
+	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicHashRoot != 0 && !isRoot && !isView {
+		// The static hasher is taken on the same condition as the static
+		// marshaler, unmarshaler and sizer: the child has one and no size or
+		// limit below it depends on the spec. Only a HashTreeRootWith is one
+		// here: it takes the walker, where an argument-less HashTreeRoot
+		// returns the root without the tree below it. A custom type is
+		// reached through its spec-aware hasher whenever it has one, as its
+		// other operations are.
+		if !ctx.options.WithoutDynamicExpressions && (!useFastSsz || !isFastsszHashWith || desc.SszType == ssztypes.SszCustomType) {
 			appendPackedStart()
 			ctx.hashDynamic(desc, varName, typePath, indent, padDelegate)
 			appendPackedCheck()
 			return true, nil
 		}
-
-		viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "HashTreeRootWithDynView")
-		appendPackedStart()
-		ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
-		ctx.appendCode(indent+1, "if err := viewFn(ds, hh); err != nil {\n\treturn err\n}\n")
-		ctx.appendCode(indent, "} else {\n\treturn sszutils.ErrNotImplemented\n}\n")
-		if padDelegate {
-			ctx.appendCode(indent, "hh.FillUpTo32()\n")
+		// Static generation never calls HashTreeRootWithDyn: a type with a
+		// static HashTreeRootWith is delegated below, one with inlinable
+		// structure is inlined by the caller, one with neither cannot be
+		// generated.
+		if ctx.options.WithoutDynamicExpressions && !useFastSsz && (desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
+			return true, fmt.Errorf("cannot generate static hash tree root for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static HashTreeRootWith or inlinable structure; add it to the generation set or provide a static hasher", ctx.typePrinter.TypeString(desc))
 		}
-		appendPackedCheck()
-		ctx.usedDynSpecs = true
-		return true, nil
 	}
 
-	// Static generation never calls HashTreeRootWithDyn: a type with a static
-	// hasher is delegated below, one with inlinable structure is inlined by
-	// the caller, one with neither cannot be generated.
-	if reached == reachInline && ctx.options.WithoutDynamicExpressions && !isView &&
-		desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicHashRoot != 0 &&
-		(desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
-		return true, fmt.Errorf("cannot generate static hash tree root for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static HashTreeRootWith or inlinable structure; add it to the generation set or provide a static hasher", ctx.typePrinter.TypeString(desc))
-	}
-
-	isFastsszHashWith := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszHashRootWith != 0
-	if reached == reachStatic {
+	if useFastSsz && !isView {
 		switch {
 		case isFastsszHashWith:
 			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "HashTreeRootWith")

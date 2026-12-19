@@ -99,11 +99,13 @@ func generateUnmarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strin
 	genDynamicFn := !options.WithoutDynamicExpressions || viewName != ""
 	genStaticFn := (options.WithoutDynamicExpressions || options.CreateLegacyFn) && viewName == ""
 
-	if !genStaticFn && genDynamicFn && viewName == "" {
-		var err error
-		if genStaticFn, err = settledStaticMethod(options, ssztypes.SszCompatFlagFastsszUnmarshaler, ctx.usedDynSpecs, typeName, "UnmarshalSSZ"); err != nil {
-			return err
+	// A static method takes no spec value: the type keeps the one it was
+	// given unless this code needs one.
+	if genDynamicFn && !genStaticFn && viewName == "" {
+		if ctx.usedDynSpecs {
+			options.staticMethods &^= ssztypes.SszCompatFlagFastsszUnmarshaler
 		}
+		genStaticFn = options.staticMethods&ssztypes.SszCompatFlagFastsszUnmarshaler != 0
 	}
 
 	if genStaticFn {
@@ -128,8 +130,6 @@ func generateUnmarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strin
 		if viewName != "" {
 			fnName = fmt.Sprintf("unmarshalSSZView_%s", viewName)
 		}
-		// A type without the static method carries the code in the spec-aware
-		// one, whether it reads a spec value or not.
 		if ctx.usedDynSpecs || viewName != "" || !genStaticFn {
 			if viewName == "" {
 				appendCode(codeBuilder, 0, "// UnmarshalSSZDyn unmarshals the %s from SSZ-encoded bytes using dynamic specifications.\n", typeName)
@@ -258,15 +258,16 @@ func (ctx *unmarshalContext) isInlinable(desc *ssztypes.TypeDescriptor) bool {
 	return false
 }
 
-// unmarshalViewType reaches a view type through its generated view methods.
-func (ctx *unmarshalContext) unmarshalViewType(desc *ssztypes.TypeDescriptor, varName string, indent int) {
+// unmarshalViewType reaches a view type through its generated view methods
+// and reports whether it has any.
+func (ctx *unmarshalContext) unmarshalViewType(desc *ssztypes.TypeDescriptor, varName string, indent int) bool {
 	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewUnmarshaler != 0 {
 		viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDynView")
 		ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
 		ctx.appendCode(indent+1, "if err = viewFn(ds, buf); err != nil {\n\treturn err\n}\n")
 		ctx.appendCode(indent, "} else {\n\treturn sszutils.ErrNotImplemented\n}\n")
 		ctx.usedDynSpecs = true
-		return
+		return true
 	}
 
 	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewDecoder != 0 {
@@ -279,40 +280,66 @@ func (ctx *unmarshalContext) unmarshalViewType(desc *ssztypes.TypeDescriptor, va
 		ctx.appendCode(indent, "} else {\n\treturn sszutils.ErrNotImplemented\n}\n")
 		ctx.appendCode(indent, "if remaining := len(buf) - dec.GetPosition(); remaining > 0 {\n\treturn sszutils.ErrTrailingDataFn(remaining)\n}\n")
 		ctx.usedDynSpecs = true
+		return true
 	}
+
+	return false
 }
 
 func (ctx *unmarshalContext) unmarshalCompatType(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int) (bool, error) {
-	switch unmarshalOp.reach(desc, ctx.options.WithoutDynamicExpressions, ctx.options.NoFastSsz) {
-	case reachStatic:
+	// A static method baked its size and limit tags in and enforces them, so a
+	// child with a spec expression anywhere below it is reached through a
+	// spec-aware one.
+	hasSpecExpr := desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0 && !ctx.options.WithoutDynamicExpressions
+	isFastsszUnmarshaler := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszUnmarshaler != 0
+	// Under WithoutDynamicExpressions the generated code must be fully static and
+	// must never call a *Dyn method. A child exposing a static UnmarshalSSZ
+	// (every dynssz-generated child in this mode, plus external fastssz types) is
+	// reached through it even when fastssz delegation is otherwise disabled.
+	useFastSsz := isFastsszUnmarshaler && !hasSpecExpr && (!ctx.options.NoFastSsz || ctx.options.WithoutDynamicExpressions)
+	if desc.SszType == ssztypes.SszCustomType {
+		// A custom type has no structure to inline: it is reached through its
+		// spec-aware methods when it has them and dynamic calls are allowed,
+		// otherwise through its static ones.
+		useFastSsz = desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0 ||
+			(ctx.options.WithoutDynamicExpressions && isFastsszUnmarshaler)
+	}
+
+	if useFastSsz {
 		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZ")
 		ctx.appendCode(indent, "if err = %s.%s(buf%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
 		return true, nil
-	case reachDynamic:
-		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicUnmarshaler != 0 {
-			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDyn")
-			ctx.appendCode(indent, "if err = %s.%s(ds, buf%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
-		} else {
-			// The streaming form is bridged through a buffer decoder; like a
-			// buffer unmarshaler it has to consume the whole region.
-			ctx.appendCode(indent, "dec := sszutils.NewBufferDecoder(buf)\n")
-			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDecoder")
-			ctx.appendCode(indent, "if err = %s.%s(ds, dec%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
-			ctx.appendCode(indent, "if remaining := len(buf) - dec.GetPosition(); remaining > 0 {\n\treturn %s\n}\n", typePath.getErrorWith("sszutils.ErrTrailingDataFn(remaining)"))
+	}
+
+	// Under WithoutDynamicExpressions the static buffer path must never call a
+	// *Dyn method. Instead of delegating, a dynamic-only type is inlined by
+	// returning "not handled" so the caller walks its structure. Types with no
+	// traversable structure (custom or shallow-delegated externals) cannot be
+	// inlined, so they are rejected with a clear error.
+	if ctx.options.WithoutDynamicExpressions {
+		if desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) != 0 &&
+			(desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
+			return false, fmt.Errorf("cannot generate static unmarshaler for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static UnmarshalSSZ or inlinable structure; add it to the generation set or provide a static unmarshaler", ctx.typePrinter.TypeString(desc))
 		}
+		return false, nil
+	}
+
+	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicUnmarshaler != 0 {
+		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDyn")
+		ctx.appendCode(indent, "if err = %s.%s(ds, buf%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
 		ctx.usedDynSpecs = true
 		return true, nil
 	}
 
-	// Under WithoutDynamicExpressions the static buffer path never calls a
-	// *Dyn method, so a type with only spec-aware methods is inlined: the
-	// caller walks its structure. Types with no traversable structure (custom
-	// or shallow-delegated externals) cannot be inlined, so they are rejected
-	// with a clear error.
-	if ctx.options.WithoutDynamicExpressions &&
-		desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) != 0 &&
-		(desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
-		return false, fmt.Errorf("cannot generate static unmarshaler for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static UnmarshalSSZ or inlinable structure; add it to the generation set or provide a static unmarshaler", ctx.typePrinter.TypeString(desc))
+	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0 {
+		// The streaming form is bridged through a buffer decoder; like a
+		// buffer unmarshaler it has to consume the whole region.
+		ctx.appendCode(indent, "dec := sszutils.NewBufferDecoder(buf)\n")
+		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDecoder")
+		ctx.appendCode(indent, "if err = %s.%s(ds, dec%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
+		ctx.appendCode(indent, "if remaining := len(buf) - dec.GetPosition(); remaining > 0 {\n\treturn %s\n}\n", typePath.getErrorWith("sszutils.ErrTrailingDataFn(remaining)"))
+		ctx.usedDynSpecs = true
+		return true, nil
 	}
 
 	return false, nil
@@ -326,9 +353,10 @@ func (ctx *unmarshalContext) unmarshalType(desc *ssztypes.TypeDescriptor, varNam
 
 	// Handle types that have generated methods we can call
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
-	if !isRoot && isView && unmarshalOp.reach(desc, ctx.options.WithoutDynamicExpressions, ctx.options.NoFastSsz) == reachDynamic {
-		ctx.unmarshalViewType(desc, varName, indent)
-		return nil
+	if !isRoot && isView {
+		if ctx.unmarshalViewType(desc, varName, indent) {
+			return nil
+		}
 	}
 
 	if !isRoot && !isView {

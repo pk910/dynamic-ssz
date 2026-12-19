@@ -128,11 +128,13 @@ func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Bu
 	genDynamicFn := !options.WithoutDynamicExpressions || viewName != ""
 	genStaticFn := (options.WithoutDynamicExpressions || options.CreateLegacyFn) && viewName == ""
 
-	if !genStaticFn && genDynamicFn && viewName == "" {
-		var err error
-		if genStaticFn, err = settledStaticMethod(options, ssztypes.SszCompatFlagFastsszSizer, ctx.usedDynSpecs, typeName, "SizeSSZ"); err != nil {
-			return err
+	// A static method takes no spec value: the type keeps the one it was
+	// given unless this code needs one.
+	if genDynamicFn && !genStaticFn && viewName == "" {
+		if ctx.usedDynSpecs {
+			options.staticMethods &^= ssztypes.SszCompatFlagFastsszSizer
 		}
+		genStaticFn = options.staticMethods&ssztypes.SszCompatFlagFastsszSizer != 0
 	}
 
 	if genStaticFn {
@@ -168,8 +170,6 @@ func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Bu
 		if viewName != "" {
 			fnName = fmt.Sprintf("sizeSSZView_%s", viewName)
 		}
-		// A type without the static method carries the code in the spec-aware
-		// one, whether it reads a spec value or not.
 		if ctx.usedDynSpecs || viewName != "" || !genStaticFn {
 			if viewName == "" {
 				appendCode(codeBuilder, 0, "// SizeSSZDyn returns the SSZ encoded size of the %s using dynamic specifications.\n", typeName)
@@ -311,54 +311,77 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 	}
 
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
-	if !isRoot {
+	if !isRoot && isView {
+		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0 {
+			viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZDynView")
+			ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
+			ctx.appendDelegatedSize(indent+1, sizeVar, "viewFn(ds)")
+			ctx.appendCode(indent, "}\n")
+			ctx.usedDynSpecs = true
+			return nil
+		}
+	}
+
+	if !isRoot && !isView {
 		staticBuild := ctx.options.WithoutDynamicExpressions || ctx.staticChildDelegation
-		streamSpecSized := !isView && ctx.streamSpecSized(desc)
+		// A static method baked its size and limit tags in, so a child with a
+		// spec expression anywhere below it is reached through a spec-aware
+		// one, as it is on every other path.
+		hasSpecExpr := desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0 && !staticBuild
+		// Under WithoutDynamicExpressions the generated code must be fully static
+		// and must never call a *Dyn method. A child exposing a static SizeSSZ
+		// (every dynssz-generated child in this mode, plus external fastssz types)
+		// is reached through it even when fastssz delegation is otherwise disabled.
+		isFastsszSizer := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer != 0
+		streamSpecSized := ctx.streamSpecSized(desc)
 		if streamSpecSized && ctx.recursion.threads(desc) {
 			// Inlining a cycle never ends, and a static build has no spec-aware
 			// sizer to call instead.
 			return fmt.Errorf("cannot generate streaming encoder for %s under without-dynamic-expressions: it lies on a recursive cycle and carries a spec expression, so its size can neither be inlined nor read from its static SizeSSZ; generate it with dynamic expressions or without streaming", ctx.typePrinter.TypeString(desc))
 		}
-
-		// The type is sized through its static sizer, through a spec-aware
-		// one, or inline. A static build's streaming encoder writes a child
-		// that carries a spec expression through the child's streaming
-		// encoder and sizes it inline to match, and it writes and sizes a
-		// custom type through the type's spec-aware methods.
-		reached := sizeOp.reach(desc, staticBuild, ctx.options.NoFastSsz)
-		switch {
-		case streamSpecSized:
-			reached = reachInline
-		case !isView && ctx.streamCustomSizer(desc):
-			reached = reachDynamic
+		useFastSsz := isFastsszSizer && !hasSpecExpr && !streamSpecSized && (!ctx.options.NoFastSsz || staticBuild)
+		streamCustomSizer := ctx.streamCustomSizer(desc)
+		if desc.SszType == ssztypes.SszCustomType {
+			// A custom type has no structure to inline: it is reached through its
+			// spec-aware method when it has one and dynamic calls are allowed,
+			// otherwise through its static one. A static build's streaming
+			// encoder writes it through its spec-aware encoder and sizes it
+			// to match.
+			useFastSsz = desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer == 0 || (staticBuild && isFastsszSizer && !streamCustomSizer)
 		}
 
-		switch reached {
-		case reachStatic:
-			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
-			ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(%s)", varName, fn, strings.TrimPrefix(arg, ", ")))
-			return nil
-		case reachDynamic:
-			if isView {
-				viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZDynView")
-				ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
-				ctx.appendDelegatedSize(indent+1, sizeVar, "viewFn(ds)")
-				ctx.appendCode(indent, "}\n")
-			} else {
+		if staticBuild && !streamCustomSizer {
+			if useFastSsz {
+				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
+				ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(%s)", varName, fn, strings.TrimPrefix(arg, ", ")))
+				return nil
+			}
+			// Never call a *Dyn method. A dynamic-only type is inlined by falling
+			// through to the structural switch below; only types with no
+			// traversable structure (custom or shallow-delegated externals) are
+			// rejected.
+			if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer != 0 &&
+				(desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
+				return fmt.Errorf("cannot generate static sizer for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static SizeSSZ or inlinable structure; add it to the generation set or provide a static sizer", ctx.typePrinter.TypeString(desc))
+			}
+		} else {
+			// The static sizer is taken on the same condition as the static
+			// marshaler and unmarshaler: the child has one and no size or
+			// limit below it depends on the spec. Then it answers without the
+			// spec set, and a parent of such children keeps a static sizer of
+			// its own; any other child is sized with the spec set.
+			if useFastSsz {
+				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
+				ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(%s)", varName, fn, strings.TrimPrefix(arg, ", ")))
+				return nil
+			}
+
+			if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer != 0 {
 				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZDyn")
 				ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(ds%s)", varName, fn, arg))
+				ctx.usedDynSpecs = true
+				return nil
 			}
-			ctx.usedDynSpecs = true
-			return nil
-		}
-
-		// A static build never calls a *Dyn method. A type with only
-		// spec-aware methods is inlined by the structural switch below; only
-		// types with no traversable structure (custom or shallow-delegated
-		// externals) are rejected.
-		if staticBuild && !isView && desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer != 0 &&
-			(desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
-			return fmt.Errorf("cannot generate static sizer for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static SizeSSZ or inlinable structure; add it to the generation set or provide a static sizer", ctx.typePrinter.TypeString(desc))
 		}
 	}
 
