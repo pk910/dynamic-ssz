@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -270,6 +271,242 @@ func TestGenerateBulkElemsOwnMethods(t *testing.T) {
 		if n := len(regexp.MustCompile(call).FindAllString(code, -1)); n != 8 {
 			t.Errorf("%s emitted %d times, want 8", call, n)
 		}
+	}
+}
+
+type staticLeaf struct {
+	A uint64
+	B uint64
+}
+
+type staticMid struct {
+	L staticLeaf
+	C uint64
+}
+
+type staticVar struct {
+	D []uint64 `ssz-max:"4"`
+}
+
+type staticTop struct {
+	M staticMid
+	L staticLeaf
+	V staticVar
+}
+
+type staticTopView struct {
+	M staticMid
+	V staticVar
+}
+
+type specLeaf struct {
+	V []uint64 `ssz-max:"4" dynssz-max:"SPEC_LEAF_MAX"`
+}
+
+type specTop struct {
+	S specLeaf
+	L staticLeaf
+}
+
+type cycleNode struct {
+	V    uint64
+	Kids []*cycleNode `ssz-max:"4"`
+}
+
+type cycleHolder struct {
+	N cycleNode
+	L staticLeaf
+}
+
+type specCycleNode struct {
+	V    uint64
+	Kids []*specCycleNode `ssz-max:"4" dynssz-max:"SPEC_CYCLE_MAX"`
+}
+
+type specCycleHolder struct {
+	N specCycleNode
+	L staticLeaf
+}
+
+var staticChildrenTypes = []string{"specTop", "cycleHolder", "specCycleHolder", "staticTop", "staticMid", "specLeaf", "cycleNode", "specCycleNode", "staticVar", "staticLeaf"}
+
+// generateStaticChildren generates the named test types in the given order,
+// through reflect types or through the go/types types dynssz-gen analyzes.
+func generateStaticChildren(t *testing.T, goTypes bool, names []string) string {
+	t.Helper()
+
+	reflectTypes := map[string]reflect.Type{
+		"specTop":     reflect.TypeFor[specTop](),
+		"cycleHolder": reflect.TypeFor[cycleHolder](),
+		"staticTop":   reflect.TypeFor[staticTop](),
+		"staticMid":   reflect.TypeFor[staticMid](),
+		"specLeaf":    reflect.TypeFor[specLeaf](),
+		"cycleNode":   reflect.TypeFor[cycleNode](),
+		"staticVar":   reflect.TypeFor[staticVar](),
+		"staticLeaf":  reflect.TypeFor[staticLeaf](),
+
+		"specCycleHolder": reflect.TypeFor[specCycleHolder](),
+		"specCycleNode":   reflect.TypeFor[specCycleNode](),
+	}
+
+	var scope *types.Scope
+	if goTypes {
+		cfg := &packages.Config{Mode: packages.NeedTypes | packages.NeedName | packages.NeedImports | packages.NeedDeps, Tests: true}
+		pkgs, err := packages.Load(cfg, "github.com/pk910/dynamic-ssz/codegen")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pkg := range pkgs {
+			if pkg.Types != nil && pkg.Types.Scope().Lookup("staticLeaf") != nil {
+				scope = pkg.Types.Scope()
+				break
+			}
+		}
+		if scope == nil {
+			t.Fatal("test types not found in the loaded test package")
+		}
+	}
+
+	opts := make([]CodeGeneratorOption, 0, len(names))
+	for _, name := range names {
+		switch {
+		case goTypes && name == "staticTop":
+			opts = append(opts, WithGoTypesType(scope.Lookup(name).Type(), WithGoTypesViewTypes(scope.Lookup("staticTopView").Type())))
+		case goTypes:
+			opts = append(opts, WithGoTypesType(scope.Lookup(name).Type()))
+		case name == "staticTop":
+			opts = append(opts, WithReflectType(reflectTypes[name], WithReflectViewTypes(reflect.TypeFor[staticTopView]())))
+		default:
+			opts = append(opts, WithReflectType(reflectTypes[name]))
+		}
+	}
+
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", opts...)
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	return files["gen_test.go"]
+}
+
+// generatedMethods splits generated code into its methods, keyed by receiver
+// and name.
+func generatedMethods(code string) map[string]string {
+	methods := map[string]string{}
+	for _, part := range strings.Split(code, "\nfunc (t ")[1:] {
+		header, _, _ := strings.Cut(part, "(")
+		body, _, _ := strings.Cut(part, "\n}\n")
+		methods[header] = body
+	}
+	return methods
+}
+
+// A type that uses no spec value gets static methods, and a parent generated in
+// the same run reaches it through them, however deep it sits and in whatever
+// order the types are listed. A type with a spec value below it is reached
+// through its spec-aware methods where the value matters. Types that hold
+// each other follow the same rule.
+func TestGenerateStaticChildrenInOneRun(t *testing.T) {
+	for _, goTypes := range []bool{false, true} {
+		name := "Reflect"
+		if goTypes {
+			name = "GoTypes"
+		}
+		t.Run(name, func(t *testing.T) {
+			code := generateStaticChildren(t, goTypes, staticChildrenTypes)
+			methods := generatedMethods(code)
+			method := func(typeName, name string) string {
+				return methods["*"+typeName+") "+name]
+			}
+
+			for _, typeName := range []string{"staticLeaf", "staticMid", "staticVar", "staticTop"} {
+				for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "SizeSSZ", "HashTreeRootWith"} {
+					body := method(typeName, name)
+					if body == "" || strings.Contains(body, "GetGlobalDynSsz") {
+						t.Errorf("%s has no static %s of its own", typeName, name)
+					}
+				}
+			}
+			for _, call := range []string{"t.M.UnmarshalSSZ(buf)", "t.L.UnmarshalSSZ(buf)", "t.V.UnmarshalSSZ(buf)"} {
+				if !strings.Contains(method("staticTop", "UnmarshalSSZ"), call) {
+					t.Errorf("staticTop.UnmarshalSSZ lacks %s", call)
+				}
+			}
+			if !strings.Contains(method("staticTop", "SizeSSZ"), "t.V.SizeSSZ()") {
+				t.Error("staticTop.SizeSSZ does not size staticVar through its static method")
+			}
+			if !strings.Contains(method("staticMid", "UnmarshalSSZ"), "t.L.UnmarshalSSZ(buf)") {
+				t.Error("staticMid.UnmarshalSSZ does not reach staticLeaf through its static method")
+			}
+
+			// The spec limit is checked when marshaling and unmarshaling and
+			// mixed into the root, while the size of a list is its length
+			// either way.
+			for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "HashTreeRootWith"} {
+				if method("specLeaf", name) != "" || method("specTop", name) != "" {
+					t.Errorf("a type with a spec value below it has a static %s", name)
+				}
+			}
+			unmarshal := method("specTop", "UnmarshalSSZDyn")
+			for _, call := range []string{"t.S.UnmarshalSSZDyn(ds, buf)", "t.L.UnmarshalSSZ(buf)"} {
+				if !strings.Contains(unmarshal, call) {
+					t.Errorf("specTop.UnmarshalSSZDyn lacks %s", call)
+				}
+			}
+
+			// A type that holds itself and uses no spec value has static
+			// methods and reaches itself through them, and so does the type
+			// above it.
+			for _, typeName := range []string{"cycleNode", "cycleHolder"} {
+				for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "SizeSSZ", "HashTreeRootWith"} {
+					if method(typeName, name) == "" {
+						t.Errorf("%s has no static %s", typeName, name)
+					}
+				}
+				if !strings.Contains(method(typeName, "marshalSSZToAtDepth"), ".marshalSSZToAtDepth(dst, ") {
+					t.Errorf("%s does not reach cycleNode through its static marshaler", typeName)
+				}
+			}
+			if !strings.Contains(method("cycleHolder", "unmarshalSSZAtDepth"), "t.L.UnmarshalSSZ(buf)") {
+				t.Error("cycleHolder does not reach staticLeaf through its static method")
+			}
+
+			// With a spec value in the cycle, neither type has a static method
+			// where the value matters, and both reach the cycle through the
+			// spec-aware ones.
+			for _, typeName := range []string{"specCycleNode", "specCycleHolder"} {
+				for _, name := range []string{"MarshalSSZTo", "UnmarshalSSZ", "HashTreeRootWith"} {
+					if method(typeName, name) != "" {
+						t.Errorf("%s has a static %s", typeName, name)
+					}
+				}
+				if !strings.Contains(method(typeName, "marshalSSZDynAtDepth"), ".marshalSSZDynAtDepth(ds, ") {
+					t.Errorf("%s does not reach specCycleNode through its spec-aware marshaler", typeName)
+				}
+			}
+			if !strings.Contains(method("specCycleHolder", "unmarshalSSZDynAtDepth"), "t.L.UnmarshalSSZ(buf)") {
+				t.Error("specCycleHolder does not reach staticLeaf through its static method")
+			}
+
+			// Each dispatcher switches on a view once.
+			dispatchers := regexp.MustCompile(`func \(t \*staticTop\) \w+DynView\(`).FindAllStringIndex(code, -1)
+			if cases := strings.Count(code, "case *staticTopView:"); len(dispatchers) == 0 || cases != len(dispatchers) {
+				t.Errorf("%d view dispatchers switch on staticTopView %d times", len(dispatchers), cases)
+			}
+
+			// The order the types are listed in decides where their code
+			// goes, not what it is.
+			reversed := slices.Clone(staticChildrenTypes)
+			slices.Reverse(reversed)
+			if other := generatedMethods(generateStaticChildren(t, goTypes, reversed)); !reflect.DeepEqual(methods, other) {
+				for header, body := range methods {
+					if other[header] != body {
+						t.Errorf("%s differs when the types are listed in reverse", header)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -2080,8 +2317,116 @@ func TestGenerateRecursiveChildOutsideGenerationSet(t *testing.T) {
 		t.Fatalf("generate parent and child: %v", err)
 	}
 	code = files["gen_set.go"]
-	if !strings.Contains(code, ".marshalSSZDynAtDepth(ds, dst, depth)") {
+	if !strings.Contains(code, ".marshalSSZToAtDepth(dst, depth)") {
 		t.Errorf("generated child is not reached through its depth method:\n%s", code)
+	}
+}
+
+// mixedCycleA and mixedCycleB hold each other, and mixedCycleA also holds a
+// type that has only a spec-aware marshaler.
+type mixedCycleA struct {
+	B    []*mixedCycleB `ssz-max:"4"`
+	Hand handRecursiveChild
+}
+
+type mixedCycleB struct {
+	A []*mixedCycleA `ssz-max:"4"`
+}
+
+// Types that hold each other are given static methods only when all of them
+// can have them: one that reaches a spec-aware method leaves the others
+// without, and none of them calls a static method another one lacks.
+func TestGenerateCycleWithSpecAwareMember(t *testing.T) {
+	marshalOnly := []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot()}
+
+	for _, order := range [][]reflect.Type{
+		{reflect.TypeFor[mixedCycleA](), reflect.TypeFor[mixedCycleB]()},
+		{reflect.TypeFor[mixedCycleB](), reflect.TypeFor[mixedCycleA]()},
+	} {
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen_mixed.go", WithReflectType(order[0], marshalOnly...), WithReflectType(order[1], marshalOnly...))
+		files, err := cg.GenerateToMap()
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		code := files["gen_mixed.go"]
+		methods := generatedMethods(code)
+		for _, typeName := range []string{"mixedCycleA", "mixedCycleB"} {
+			if methods["*"+typeName+") MarshalSSZTo"] != "" {
+				t.Errorf("%s has a static MarshalSSZTo", typeName)
+			}
+			if methods["*"+typeName+") marshalSSZDynAtDepth"] == "" {
+				t.Errorf("%s has no spec-aware marshaler", typeName)
+			}
+		}
+		if strings.Contains(code, "SSZToAtDepth(") || strings.Contains(code, ".MarshalSSZTo(") {
+			t.Errorf("a type of the cycle is reached through a static marshaler:\n%s", code)
+		}
+	}
+}
+
+// handSizer is a type of constant size that has only a spec-aware sizer.
+type handSizer struct{ V uint8 }
+
+func (h *handSizer) SizeSSZDyn(_ sszutils.DynamicSpecs) int { return 1 }
+
+type sizeFieldHolder struct {
+	A uint8
+	H handSizer
+}
+
+type sizeVectorHolder struct{ V [3]handSizer }
+
+type sizeListHolder struct {
+	L []handSizer `ssz-max:"4"`
+}
+
+type sizeOptionalHolder struct {
+	A uint8
+	O *handSizer `ssz-type:"optional"`
+}
+
+// A file that is not valid Go cannot be formatted, and generation reports the
+// file.
+func TestGenerateToMapFormatError(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.packageName = "not a name"
+	cg.BuildFile("test.go", WithReflectType(reflect.TypeFor[SimpleTestStruct]()))
+
+	_, err := cg.GenerateToMap()
+	if err == nil || !strings.Contains(err.Error(), "failed to format generated code for test.go") {
+		t.Fatalf("expected a format error for test.go, got: %v", err)
+	}
+}
+
+// The size code takes the size of a field, a vector element or a list element
+// of constant size without reaching the type, and reaches the element of an
+// optional. A holder of a type that has only a spec-aware sizer has a static
+// sizer in the first three shapes and none in the last.
+func TestGenerateStaticSizerOverConstantSize(t *testing.T) {
+	sizeOnly := []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ(), WithNoHashTreeRoot(), WithExtendedTypes()}
+
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_size.go",
+		WithReflectType(reflect.TypeFor[sizeFieldHolder](), sizeOnly...),
+		WithReflectType(reflect.TypeFor[sizeVectorHolder](), sizeOnly...),
+		WithReflectType(reflect.TypeFor[sizeListHolder](), sizeOnly...),
+		WithReflectType(reflect.TypeFor[sizeOptionalHolder](), sizeOnly...))
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	methods := generatedMethods(files["gen_size.go"])
+	for _, typeName := range []string{"sizeFieldHolder", "sizeVectorHolder", "sizeListHolder"} {
+		if methods["*"+typeName+") SizeSSZ"] == "" {
+			t.Errorf("%s has no static SizeSSZ", typeName)
+		}
+	}
+	if methods["*sizeOptionalHolder) SizeSSZ"] != "" {
+		t.Error("sizeOptionalHolder has a static SizeSSZ")
+	}
+	if !strings.Contains(methods["*sizeOptionalHolder) SizeSSZDyn"], ".SizeSSZDyn(ds)") {
+		t.Errorf("sizeOptionalHolder does not size its element through the spec-aware sizer:\n%s", files["gen_size.go"])
 	}
 }
 
@@ -2114,7 +2459,7 @@ func TestGenerateDepthTwinPerOperation(t *testing.T) {
 	if !strings.Contains(code, ".MarshalSSZDyn(ds, dst)") || strings.Contains(code, ".marshalSSZDynAtDepth(ds, dst, depth)") {
 		t.Errorf("hand-written marshaler is not reached through its public method:\n%s", code)
 	}
-	if !strings.Contains(code, ".hashTreeRootWithDynAtDepth(ds, hh, depth)") {
+	if !strings.Contains(code, ".hashTreeRootWithAtDepth(hh, depth)") {
 		t.Errorf("generated hasher is not reached through its depth twin:\n%s", code)
 	}
 }
