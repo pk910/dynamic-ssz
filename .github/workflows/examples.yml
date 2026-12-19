@@ -24,6 +24,7 @@ jobs:
           - merkle-proofs
           - fork-views
           - htr-caching
+          - keccak320
           - codegen
 
     steps:

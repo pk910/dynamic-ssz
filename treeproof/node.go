@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
 // Option configures an entry point of this package.
@@ -37,21 +38,22 @@ func algorithmOf(opts []Option) *hasher.Algorithm {
 // Node is a node of a Merkle tree constructed from SSZ data, together with
 // the hash Algorithm of that tree.
 //
-// A node is a leaf holding 32 bytes of data, a branch whose value is the hash
+// A node is a leaf holding one chunk of data, a branch whose value is the hash
 // of its children, or a zero-padding node standing for a zero subtree. The
 // tree structure follows SSZ merkleization rules and supports both binary and
 // progressive tree layouts.
 //
 // A branch belongs to the Algorithm its tree was built for, and every method
-// that hashes or reads a root uses that Algorithm. A leaf carries only data
-// and may be placed into a tree of any Algorithm.
+// that hashes or reads a root uses that Algorithm. A leaf carries only data,
+// one chunk of it, and may be placed into a tree of any Algorithm of that
+// chunk size.
 type Node struct {
 	n   *node
 	alg *hasher.Algorithm
 }
 
 // zeroLeaf is the node of a Node made without a constructor: a leaf of zeros.
-var zeroLeaf = node{hasValue: true}
+var zeroLeaf = node{value: &sszutils.ZeroBytes()[0]}
 
 // node returns the tree node the handle refers to.
 func (n *Node) node() *node {
@@ -89,8 +91,8 @@ func (n *Node) Same(other *Node) bool {
 //
 // Output format:
 //   - INDEX: The generalized index of each node
-//   - HASH: 32-byte hash for branch nodes (computed from children)
-//   - VALUE: 32-byte data for leaf nodes (actual SSZ field data)
+//   - HASH: hash for branch nodes (computed from children)
+//   - VALUE: data for leaf nodes (actual SSZ field data)
 //   - EMPTY: Indicates zero-padding nodes with their depth level
 //   - LEFT/RIGHT: Tree structure showing child relationships
 //
@@ -197,6 +199,9 @@ func (n *Node) child(c *node) *Node {
 
 // Left returns the left child node, or nil if this is a leaf.
 func (n *Node) Left() *Node {
+	if n.node().isLeaf() {
+		return nil
+	}
 	return n.child(n.node().left)
 }
 
@@ -207,34 +212,32 @@ func (n *Node) Right() *Node {
 
 // IsLeaf returns true if this node has no children (is a leaf node).
 func (n *Node) IsLeaf() bool {
-	return n.node().left == nil && n.node().right == nil
+	return n.node().isLeaf()
 }
 
 // IsEmpty returns true if this node represents zero-padding: a position the
 // tree holds no value for. A leaf holding an all-zero value is not empty.
 func (n *Node) IsEmpty() bool {
-	return n.node().isEmpty
+	_, empty := n.node().padding()
+	return empty
 }
 
-// Value returns a copy of the node's 32-byte value — leaf data, a finalized
+// Value returns a copy of the node's value, one chunk — leaf data, a finalized
 // branch hash or the zero subtree root of a zero-padding node — or nil for a
 // branch that has not been hashed yet.
 func (n *Node) Value() []byte {
 	if n.n == nil {
 		return nil
 	}
-	switch {
-	case n.node().isEmpty && !n.node().hasValue:
-		h := hashingOf(n.Algorithm())
-		if h.err != nil {
-			return nil
-		}
-		return bytes.Clone(h.value(n.node())[:])
-	case n.node().hasValue:
-		return bytes.Clone(n.node().value[:])
-	default:
+	hashed := n.n.hashed()
+	if _, empty := n.n.padding(); !empty && !hashed {
 		return nil
 	}
+	h := hashingOf(n.Algorithm())
+	if h.err != nil && !hashed {
+		return nil
+	}
+	return bytes.Clone(h.value(n.n))
 }
 
 // Prove returns a list of sibling values and hashes needed

@@ -85,6 +85,13 @@ var (
 	// with SHA256, is hashed by a walker of another hash.
 	ErrHashAlgorithmMismatch = fmt.Errorf("hash walker compresses with another hash algorithm")
 
+	// ErrChunkSizeMismatch is returned when a walk hands a hash walker
+	// something that holds only for chunks of DefaultChunkSize bytes while the
+	// walker hashes chunks of another size: a packed scope that names no value
+	// size, a list reduced with a chunk limit that scope does not vouch for,
+	// or a request for a 32-byte root.
+	ErrChunkSizeMismatch = fmt.Errorf("walk does not fit the chunk size of the hash walker")
+
 	// ErrBitlistNotTerminated is an alias for ErrInvalidValueRange,
 	// retained for backward compatibility. New code should use
 	// ErrInvalidValueRange with a descriptive message instead.

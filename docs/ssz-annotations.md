@@ -350,6 +350,15 @@ Extra []uint64   `ssz-type:"list,uint64,uint32" ssz-max:"8"`  // the trailing ui
 A limit on a fixed-length dimension is still rejected: a vector has no
 capacity to bound.
 
+The surplus, and such a limit, do not change the encoding, but they still
+count as tags the field adds: a type with its own SSZ methods is then described
+inline from its fields, like any field whose tags override the type, and its
+methods are not called:
+
+```go
+A Inner `ssz-type:"container,uint32"` // same bytes, but Inner's own methods are not called
+```
+
 #### Excluding a field
 
 `ssz-type:"-"` removes a field from the SSZ layout entirely: it is not
@@ -412,10 +421,13 @@ var _ = sszutils.Annotate[BeaconState](`ssz-hash:"my-hash"`)
 The value is the name of a hash algorithm: `sha256`, or a name given to an
 algorithm with `hasher.RegisterAlgorithm`. A name no algorithm is registered
 under fails the hash with `ErrInvalidTag`. The declaration applies where the
-type is the root of what is hashed: `ds.HashTreeRoot(state)` and
-`ds.GetTree(state)` use it unless the call names an algorithm, and the
-generated `HashTreeRoot()` and `HashTreeRootDyn(ds)` of the type hash with
-it. A tree has one hash, so the declaration of a nested type does not apply,
+type is the root of what is hashed: `ds.HashTreeRoot(state)`,
+`ds.HashTreeRootTo(state, buf)` and `ds.GetTree(state)` use it unless the call
+names an algorithm, and the generated `HashTreeRoot()` and
+`HashTreeRootDyn(ds)` of the type hash with it. Those two return 32 bytes:
+they fail with `ErrChunkSizeMismatch` when the chunks of the declared hash
+are not 32 bytes, and `ds.HashTreeRootTo(state, buf)` returns the root of a
+hash of any chunk size. A tree has one hash, so the declaration of a nested type does not apply,
 and neither does `ssz-hash` as a struct field tag. See
 [Hash algorithms](api-reference.md#hash-algorithms) for the order in which an
 algorithm is chosen.

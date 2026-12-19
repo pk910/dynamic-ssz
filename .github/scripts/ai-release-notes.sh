@@ -2,15 +2,17 @@
 
 previous_tag="${1}"
 
-# Get merge commits only
+# Get the commits on the release branch itself: a merged pull request is one
+# of them, as its merge commit or as its squash commit
 if [ "$previous_tag" ]; then
-    merge_commits=$(git log --oneline --merges --first-parent --no-decorate $previous_tag..HEAD)
+    merge_commits=$(git log --oneline --first-parent --no-decorate $previous_tag..HEAD)
 else
-    merge_commits=$(git log --oneline --merges --first-parent --no-decorate)
+    merge_commits=$(git log --oneline --first-parent --no-decorate)
 fi
 
-# Extract PR numbers from merge commits
-pr_numbers=$(echo "$merge_commits" | grep -oP '(?<=Merge pull request #)\d+' | sort -u)
+# Extract PR numbers: "Merge pull request #N" names a merge commit's, a
+# trailing "(#N)" a squash commit's
+pr_numbers=$(echo "$merge_commits" | grep -oP '(?<=Merge pull request #)\d+|(?<=\(#)\d+(?=\)$)' | sort -un)
 
 # Convert PR numbers to array
 pr_array=($pr_numbers)
@@ -73,7 +75,7 @@ if [ ${#pr_array[@]} -gt 0 ]; then
     done
 fi
 
-# Create a minified changelog combining merge commits and PR details
+# Create a minified changelog combining the release branch commits and PR details
 minified_changelog=$(cat <<EOF
 Merged Pull Requests:
 ${merge_commits}
