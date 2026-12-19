@@ -605,3 +605,70 @@ func TestDecoderContainerStaticPlusDynamicError(t *testing.T) {
 		t.Error("expected error for container with static + dynamic unsupported field")
 	}
 }
+
+// decDepthNode holds itself and uses no spec value, so it has a static
+// unmarshaler.
+type decDepthNode struct {
+	V    uint64
+	Kids []*decDepthNode `ssz-max:"4"`
+}
+
+// decDepthA and decDepthB hold each other. decDepthB reads a spec value and
+// is generated without a streaming decoder.
+type decDepthA struct {
+	B []*decDepthB `ssz-max:"2"`
+}
+
+type decDepthB struct {
+	A []*decDepthA `ssz-max:"2"`
+	S []byte       `ssz-size:"4" dynssz-size:"DEC_DEPTH_SIZE"`
+}
+
+type decDepthAView struct {
+	B []*decDepthBView `ssz-max:"2"`
+}
+
+type decDepthBView struct {
+	A []*decDepthAView `ssz-max:"2"`
+	S []byte           `ssz-size:"4" dynssz-size:"DEC_DEPTH_SIZE"`
+}
+
+// A streaming decoder that hands a type on its cycle to the type's buffer
+// method passes the nesting depth on with it, whichever buffer method it is.
+func TestDecoderBufferDelegateCarriesDepth(t *testing.T) {
+	generate := func(t *testing.T, opts ...CodeGeneratorOption) string {
+		t.Helper()
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen_depth.go", opts...)
+		files, err := cg.GenerateToMap()
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		return files["gen_depth.go"]
+	}
+
+	t.Run("Static", func(t *testing.T) {
+		code := generate(t, WithReflectType(reflect.TypeFor[decDepthNode](), WithCreateDecoderFn()))
+		if !strings.Contains(code, "} else if err = val2.unmarshalSSZAtDepth(buf, depth+1); err != nil {") {
+			t.Errorf("static unmarshaler is not reached through its depth twin:\n%s", code)
+		}
+	})
+
+	t.Run("Dynamic", func(t *testing.T) {
+		code := generate(t,
+			WithReflectType(reflect.TypeFor[decDepthA](), WithCreateDecoderFn()),
+			WithReflectType(reflect.TypeFor[decDepthB]()))
+		if !strings.Contains(code, "} else if err = val2.unmarshalSSZDynAtDepth(ds, buf, depth+1); err != nil {") {
+			t.Errorf("spec-aware unmarshaler is not reached through its depth twin:\n%s", code)
+		}
+	})
+
+	t.Run("View", func(t *testing.T) {
+		code := generate(t,
+			WithReflectType(reflect.TypeFor[decDepthA](), WithCreateDecoderFn(), WithReflectViewTypes(reflect.TypeFor[decDepthAView]())),
+			WithReflectType(reflect.TypeFor[decDepthB](), WithReflectViewTypes(reflect.TypeFor[decDepthBView]())))
+		if !strings.Contains(code, "} else if viewFn := val2.unmarshalSSZDynViewAtDepth((*decDepthBView)(nil), depth+1); viewFn != nil {") {
+			t.Errorf("view unmarshaler is not reached through its depth twin:\n%s", code)
+		}
+	})
+}
