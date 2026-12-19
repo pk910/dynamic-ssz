@@ -121,6 +121,9 @@ type CodeGeneratorOptions struct {
 	// filled in before emitting a type, so the emitters can read the floor a
 	// delegated type declared (see delegateFloor).
 	annotationResolver func(types.Type) string
+	// staticMethods holds the static methods the type is given, as the
+	// analysis of the requested types settled them.
+	staticMethods ssztypes.SszCompatFlag
 }
 
 // CodeGeneratorTypeOption specifies a type to include in code generation with its specific options.
@@ -193,6 +196,9 @@ type CodeGeneratorTypeOptions struct {
 
 	// IsViewOnly marks this type as view-only (only generates view methods)
 	IsViewOnly bool
+
+	// compatKeys are the keys the type's compat flags are registered under.
+	compatKeys []string
 }
 
 // CodeGeneratorFileOptions contains the configuration for generating a complete Go source file.
@@ -1013,6 +1019,8 @@ func (cg *CodeGenerator) GenerateToMap() (map[string]string, error) {
 	if err := cg.analyzeTypes(); err != nil {
 		return nil, fmt.Errorf("failed to analyze types: %w", err)
 	}
+
+	cg.settleStaticMethods()
 
 	// generate code for each file
 	results := make(map[string]string)

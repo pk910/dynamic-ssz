@@ -96,8 +96,11 @@ func generateMarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 	genStaticFn := (options.WithoutDynamicExpressions || options.CreateLegacyFn) && viewName == ""
 	genLegacyFn := options.CreateLegacyFn && viewName == ""
 
-	if genDynamicFn && !ctx.usedDynSpecs && viewName == "" {
-		genStaticFn = true
+	if !genStaticFn && genDynamicFn && viewName == "" {
+		var err error
+		if genStaticFn, err = settledStaticMethod(options, ssztypes.SszCompatFlagFastsszBufferMarshaler, ctx.usedDynSpecs, typeName, "MarshalSSZTo"); err != nil {
+			return err
+		}
 	}
 
 	if genLegacyFn {
@@ -135,7 +138,9 @@ func generateMarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 		if viewName != "" {
 			fnName = fmt.Sprintf("marshalSSZView_%s", viewName)
 		}
-		if ctx.usedDynSpecs || viewName != "" {
+		// A type without the static method carries the code in the spec-aware
+		// one, whether it reads a spec value or not.
+		if ctx.usedDynSpecs || viewName != "" || !genStaticFn {
 			if viewName == "" {
 				appendCode(codeBuilder, 0, "// MarshalSSZDyn marshals the %s to SSZ-encoded bytes using dynamic specifications.\n", typeName)
 			}
@@ -230,92 +235,67 @@ func (ctx *marshalContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		ctx.appendCode(indent, "if %s == nil {\n\t%s = new(%s)\n}\n", varName, varName, ctx.typePrinter.InnerTypeString(desc))
 	}
 
-	// Handle types that have generated methods we can call. A static method
-	// baked its size and limit tags in and enforces them, so a child with a
-	// spec expression anywhere below it is reached through a spec-aware one.
-	hasSpecExpr := desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0 && !ctx.options.WithoutDynamicExpressions
-	isFastsszMarshaler := desc.SszCompatFlags&(ssztypes.SszCompatFlagFastsszBufferMarshaler|ssztypes.SszCompatFlagFastsszValueMarshaler) != 0
-	// Under WithoutDynamicExpressions the generated buffer code must be fully
-	// static and must never call a *Dyn method. A child exposing a static
-	// MarshalSSZTo (every dynssz-generated child in this mode, plus external
-	// fastssz types) is reached through that static method even when fastssz
-	// delegation is otherwise disabled, because the dynamic path is forbidden.
-	useFastSsz := isFastsszMarshaler && !hasSpecExpr && (!ctx.options.NoFastSsz || ctx.options.WithoutDynamicExpressions)
-	if desc.SszType == ssztypes.SszCustomType {
-		// A custom type has no structure to inline: it is reached through its
-		// spec-aware methods when it has them and dynamic calls are allowed,
-		// otherwise through its static ones.
-		useFastSsz = desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0 ||
-			(ctx.options.WithoutDynamicExpressions && isFastsszMarshaler)
-	}
-
+	// Handle types that have generated methods we can call: through the
+	// static method, through a spec-aware one, or not at all, in which case
+	// the type is inlined below.
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
-	if !isRoot && isView {
-		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMarshaler != 0 {
-			viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZDynView")
-			ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
-			ctx.appendCode(indent+1, "if dst, err = viewFn(ds, dst); err != nil {\n\treturn nil, err\n}\n")
-			ctx.appendCode(indent, "} else {\n\treturn nil, sszutils.ErrNotImplemented\n}\n")
-			ctx.usedDynSpecs = true
-			return nil
-		}
-
-		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewEncoder != 0 {
-			ctx.appendCode(indent, "enc := sszutils.NewBufferEncoder(dst)\n")
-			viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZEncoderView")
-			ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
-			ctx.appendCode(indent+1, "if err = viewFn(ds, enc); err != nil {\n\treturn nil, err\n}\n")
-			ctx.appendCode(indent, "} else {\n\treturn nil, sszutils.ErrNotImplemented\n}\n")
-			ctx.appendCode(indent, "dst = enc.GetBuffer()\n")
-			ctx.usedDynSpecs = true
-			return nil
-		}
-	}
-
-	if useFastSsz && !isRoot && !isView {
-		if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
-			// A type that only marshals into a buffer of its own is appended to
-			// the destination, which costs an allocation and a copy.
-			ctx.appendCode(indent, "if data, err := %s.MarshalSSZ(); err != nil {\n", varName)
+	if !isRoot {
+		switch marshalOp.reach(desc, ctx.options.WithoutDynamicExpressions, ctx.options.NoFastSsz) {
+		case reachStatic:
+			if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
+				// A type that only marshals into a buffer of its own is appended to
+				// the destination, which costs an allocation and a copy.
+				ctx.appendCode(indent, "if data, err := %s.MarshalSSZ(); err != nil {\n", varName)
+				ctx.appendCode(indent+1, "return nil, %s\n", typePath.getErrorWith("err"))
+				ctx.appendCode(indent, "} else {\n\tdst = append(dst, data...)\n}\n")
+				return nil
+			}
+			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZTo")
+			ctx.appendCode(indent, "if dst, err = %s.%s(dst%s); err != nil {\n", varName, fn, arg)
 			ctx.appendCode(indent+1, "return nil, %s\n", typePath.getErrorWith("err"))
-			ctx.appendCode(indent, "} else {\n\tdst = append(dst, data...)\n}\n")
+			ctx.appendCode(indent, "}\n")
+			return nil
+		case reachDynamic:
+			switch {
+			case isView && desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMarshaler != 0:
+				viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZDynView")
+				ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
+				ctx.appendCode(indent+1, "if dst, err = viewFn(ds, dst); err != nil {\n\treturn nil, err\n}\n")
+				ctx.appendCode(indent, "} else {\n\treturn nil, sszutils.ErrNotImplemented\n}\n")
+			case isView:
+				ctx.appendCode(indent, "enc := sszutils.NewBufferEncoder(dst)\n")
+				viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZEncoderView")
+				ctx.appendCode(indent, "if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
+				ctx.appendCode(indent+1, "if err = viewFn(ds, enc); err != nil {\n\treturn nil, err\n}\n")
+				ctx.appendCode(indent, "} else {\n\treturn nil, sszutils.ErrNotImplemented\n}\n")
+				ctx.appendCode(indent, "dst = enc.GetBuffer()\n")
+			case desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicMarshaler != 0:
+				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZDyn")
+				ctx.appendCode(indent, "if dst, err = %s.%s(ds, dst%s); err != nil {\n", varName, fn, arg)
+				ctx.appendCode(indent+1, "return nil, %s\n", typePath.getErrorWith("err"))
+				ctx.appendCode(indent, "}\n")
+			default:
+				ctx.appendCode(indent, "enc := sszutils.NewBufferEncoder(dst)\n")
+				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZEncoder")
+				ctx.appendCode(indent, "if err = %s.%s(ds, enc%s); err != nil {\n", varName, fn, arg)
+				ctx.appendCode(indent+1, "return nil, %s\n", typePath.getErrorWith("err"))
+				ctx.appendCode(indent, "}\n")
+				ctx.appendCode(indent, "dst = enc.GetBuffer()\n")
+			}
+			ctx.usedDynSpecs = true
 			return nil
 		}
-		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZTo")
-		ctx.appendCode(indent, "if dst, err = %s.%s(dst%s); err != nil {\n", varName, fn, arg)
-		ctx.appendCode(indent+1, "return nil, %s\n", typePath.getErrorWith("err"))
-		ctx.appendCode(indent, "}\n")
-		return nil
-	}
 
-	// Under WithoutDynamicExpressions the static buffer path must never call a
-	// *Dyn method. Instead of delegating, the type is inlined by falling through
-	// to the structural switch below (its layout is walked directly). Types that
-	// have no traversable structure — custom types and shallow-delegated external
-	// types — cannot be inlined, so they are rejected with a clear error.
-	switch {
-	case ctx.options.WithoutDynamicExpressions && !isRoot && !isView &&
-		desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) != 0:
-		if desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc) {
+		// Under WithoutDynamicExpressions the static buffer path never calls a
+		// *Dyn method, so a type with only spec-aware methods is inlined. Types
+		// that have no traversable structure — custom types and
+		// shallow-delegated external types — cannot be inlined, so they are
+		// rejected with a clear error.
+		if ctx.options.WithoutDynamicExpressions && !isView &&
+			desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) != 0 &&
+			(desc.SszType == ssztypes.SszCustomType || isShallowDelegatedDescriptor(desc)) {
 			return fmt.Errorf("cannot generate static marshaler for %s under without-dynamic-expressions: it provides only dynamic (spec-aware) SSZ methods and has no static MarshalSSZTo or inlinable structure; add it to the generation set or provide a static marshaler", ctx.typePrinter.TypeString(desc))
 		}
-		// fall through: inline the type's structure via the switch below
-	case desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicMarshaler != 0 && !isRoot && !isView:
-		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZDyn")
-		ctx.appendCode(indent, "if dst, err = %s.%s(ds, dst%s); err != nil {\n", varName, fn, arg)
-		ctx.appendCode(indent+1, "return nil, %s\n", typePath.getErrorWith("err"))
-		ctx.appendCode(indent, "}\n")
-		ctx.usedDynSpecs = true
-		return nil
-	case desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicEncoder != 0 && !isRoot && !isView:
-		ctx.appendCode(indent, "enc := sszutils.NewBufferEncoder(dst)\n")
-		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZEncoder")
-		ctx.appendCode(indent, "if err = %s.%s(ds, enc%s); err != nil {\n", varName, fn, arg)
-		ctx.appendCode(indent+1, "return nil, %s\n", typePath.getErrorWith("err"))
-		ctx.appendCode(indent, "}\n")
-		ctx.appendCode(indent, "dst = enc.GetBuffer()\n")
-		ctx.usedDynSpecs = true
-		return nil
 	}
 
 	// A cycle member reached without delegation is inlined here, so the level

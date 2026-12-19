@@ -152,7 +152,12 @@ func (cg *CodeGenerator) analyzeTypes() error {
 			typeKey, _, _ := getTypeName(t)
 			compatFlags := getCompatFlags(t)
 
-			cg.compatFlags[typeKey] = compatFlags
+			t.compatKeys = t.compatKeys[:0]
+			register := func(key string) {
+				cg.compatFlags[key] = compatFlags
+				t.compatKeys = append(t.compatKeys, key)
+			}
+			register(typeKey)
 
 			// Reflection-driven generation resolves compat flags through the type
 			// cache, which keys by package-qualified names; register that key as
@@ -160,23 +165,23 @@ func (cg *CodeGenerator) analyzeTypes() error {
 			qualifiedKey := ""
 			if t.ReflectType != nil {
 				if qualifiedKey = qualifiedReflectName(t.ReflectType); qualifiedKey != "" {
-					cg.compatFlags[qualifiedKey] = compatFlags
+					register(qualifiedKey)
 				}
 			}
 
 			// Also set compat flags for view types (they will have view methods available)
 			for _, viewType := range t.ViewGoTypesTypes {
 				viewKey := fmt.Sprintf("%v|%v", typeKey, getGoTypesTypeName(viewType))
-				cg.compatFlags[viewKey] = compatFlags
+				register(viewKey)
 			}
 
 			for _, viewType := range t.ViewReflectTypes {
 				viewKey := fmt.Sprintf("%v|%v", typeKey, getReflectTypeName(viewType))
-				cg.compatFlags[viewKey] = compatFlags
+				register(viewKey)
 
 				if qualifiedKey != "" {
 					if qualifiedView := qualifiedReflectName(viewType); qualifiedView != "" {
-						cg.compatFlags[fmt.Sprintf("%v|%v", qualifiedKey, qualifiedView)] = compatFlags
+						register(fmt.Sprintf("%v|%v", qualifiedKey, qualifiedView))
 					}
 				}
 			}
@@ -458,6 +463,332 @@ func isShallowDelegatedDescriptor(desc *ssztypes.TypeDescriptor) bool {
 	}
 }
 
+// staticOp describes one operation the generator emits a static method for.
+type staticOp struct {
+	// static are the methods a type that needs no spec value is given, owned
+	// every static method of the operation the generator may emit.
+	static, owned ssztypes.SszCompatFlag
+	// dynamic and view are the spec-aware methods a holder calls where it
+	// does not call a static one.
+	dynamic, view ssztypes.SszCompatFlag
+	emitted       func(opts *CodeGeneratorOptions) bool
+}
+
+var (
+	marshalOp = &staticOp{
+		static:  ssztypes.SszCompatFlagFastsszBufferMarshaler,
+		owned:   ssztypes.SszCompatFlagFastsszBufferMarshaler | ssztypes.SszCompatFlagFastsszValueMarshaler,
+		dynamic: ssztypes.SszCompatFlagDynamicMarshaler | ssztypes.SszCompatFlagDynamicEncoder,
+		view:    ssztypes.SszCompatFlagDynamicViewMarshaler | ssztypes.SszCompatFlagDynamicViewEncoder,
+		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoMarshalSSZ },
+	}
+	unmarshalOp = &staticOp{
+		static:  ssztypes.SszCompatFlagFastsszUnmarshaler,
+		owned:   ssztypes.SszCompatFlagFastsszUnmarshaler,
+		dynamic: ssztypes.SszCompatFlagDynamicUnmarshaler | ssztypes.SszCompatFlagDynamicDecoder,
+		view:    ssztypes.SszCompatFlagDynamicViewUnmarshaler | ssztypes.SszCompatFlagDynamicViewDecoder,
+		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoUnmarshalSSZ },
+	}
+	sizeOp = &staticOp{
+		static:  ssztypes.SszCompatFlagFastsszSizer,
+		owned:   ssztypes.SszCompatFlagFastsszSizer,
+		dynamic: ssztypes.SszCompatFlagDynamicSizer,
+		view:    ssztypes.SszCompatFlagDynamicViewSizer,
+		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoSizeSSZ },
+	}
+	hashOp = &staticOp{
+		static:  ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith,
+		owned:   ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith,
+		dynamic: ssztypes.SszCompatFlagDynamicHashRoot,
+		view:    ssztypes.SszCompatFlagDynamicViewHashRoot,
+		emitted: func(opts *CodeGeneratorOptions) bool { return !opts.NoHashTreeRoot },
+	}
+
+	staticOps = []*staticOp{marshalOp, unmarshalOp, sizeOp, hashOp}
+)
+
+// settleStaticMethods decides which static methods every requested type is
+// given, before any code is emitted. A type has the static method of an
+// operation when its code for it needs no spec value: no size or limit it
+// reads is a spec expression, and every type it calls for the operation is
+// called through a static method. The second half depends on the types it
+// holds, so every type starts out with all of them and loses one whenever its
+// descriptor shows it needs a spec value, until nothing changes.
+//
+// The result is written to every descriptor that stands for a requested type
+// and to the registered compat flags, which is where the emitters read how a
+// held type is called. A static method an earlier run left in the package is
+// replaced by the result, so the output does not depend on it.
+func (cg *CodeGenerator) settleStaticMethods() {
+	// A view-only type is given no methods of its own.
+	requested := make([]*CodeGeneratorTypeOptions, 0, len(cg.files))
+	settled := make([]*CodeGeneratorTypeOptions, 0, len(cg.files))
+	byName := make(map[string]*CodeGeneratorTypeOptions, len(cg.files))
+	for _, file := range cg.files {
+		for _, t := range file.Options.Types {
+			requested = append(requested, t)
+			if _, name := descriptorTypeName(t.Descriptor); name != "" && !t.IsViewOnly {
+				byName[name] = t
+				settled = append(settled, t)
+			}
+		}
+	}
+
+	// Every descriptor that stands for a requested type, anywhere below the
+	// requested types and their views.
+	standIns := make(map[*CodeGeneratorTypeOptions][]*ssztypes.TypeDescriptor, len(byName))
+	seen := make(map[*ssztypes.TypeDescriptor]struct{})
+	var link func(desc *ssztypes.TypeDescriptor)
+	link = func(desc *ssztypes.TypeDescriptor) {
+		if desc == nil {
+			return
+		}
+		if _, ok := seen[desc]; ok {
+			return
+		}
+		seen[desc] = struct{}{}
+
+		// A descriptor of the type's name that lacks the methods the type
+		// is registered with describes something around the type, such as an
+		// optional of it, and is not called through its methods.
+		if _, name := descriptorTypeName(desc); name != "" {
+			if t := byName[name]; t != nil {
+				if registered := getCompatFlags(t); registered != 0 && desc.SszCompatFlags&registered == registered {
+					standIns[t] = append(standIns[t], desc)
+				}
+			}
+		}
+		for _, child := range descriptorChildren(desc) {
+			link(child)
+		}
+	}
+	for _, t := range requested {
+		link(t.Descriptor)
+		for _, viewDesc := range t.ViewDescriptors {
+			link(viewDesc)
+		}
+	}
+
+	owned := func(t *CodeGeneratorTypeOptions) ssztypes.SszCompatFlag {
+		var flags ssztypes.SszCompatFlag
+		for _, op := range staticOps {
+			if op.emitted(&t.Options) {
+				flags |= op.owned
+			}
+		}
+		return flags
+	}
+	assign := func(t *CodeGeneratorTypeOptions, flags ssztypes.SszCompatFlag) {
+		t.Options.staticMethods = flags
+		mask := owned(t)
+		for _, desc := range standIns[t] {
+			desc.SszCompatFlags = desc.SszCompatFlags&^mask | flags
+		}
+		for _, key := range t.compatKeys {
+			cg.compatFlags[key] = cg.compatFlags[key]&^mask | flags
+		}
+	}
+
+	// A legacy or static build emits its static methods whatever they need,
+	// and registered them up front. Any other build starts with all of them.
+	for _, t := range settled {
+		flags := getCompatFlags(t) & owned(t)
+		if !t.Options.CreateLegacyFn && !t.Options.WithoutDynamicExpressions {
+			for _, op := range staticOps {
+				if op.emitted(&t.Options) {
+					flags |= op.static
+				}
+			}
+		}
+		assign(t, flags)
+	}
+
+	for changed := true; changed; {
+		changed = false
+		for _, t := range settled {
+			if t.Options.CreateLegacyFn || t.Options.WithoutDynamicExpressions {
+				continue
+			}
+			for _, op := range staticOps {
+				if t.Options.staticMethods&op.static != 0 && op.needsSpecs(t.Descriptor, &t.Options) {
+					assign(t, t.Options.staticMethods&^op.static)
+					changed = true
+				}
+			}
+		}
+	}
+}
+
+// settledStaticMethod reports whether a type is given the static method of an
+// operation, as settleStaticMethods decided it. The emitters find out on their
+// own whether the code they wrote needs a spec value, and a static method
+// cannot take one: usedDynSpecs then contradicts the decision the types that
+// hold this one were emitted against, and generation fails.
+func settledStaticMethod(options *CodeGeneratorOptions, method ssztypes.SszCompatFlag, usedDynSpecs bool, typeName, methodName string) (bool, error) {
+	if options.staticMethods&method == 0 {
+		return false, nil
+	}
+	if usedDynSpecs {
+		return false, fmt.Errorf("%s was given a static %s, but its code needs spec values", typeName, methodName)
+	}
+	return true, nil
+}
+
+// descriptorChildren returns the descriptors directly below desc.
+func descriptorChildren(desc *ssztypes.TypeDescriptor) []*ssztypes.TypeDescriptor {
+	var children []*ssztypes.TypeDescriptor
+	if desc.ContainerDesc != nil {
+		for i := range desc.ContainerDesc.Fields {
+			children = append(children, desc.ContainerDesc.Fields[i].Type)
+		}
+	}
+	if desc.ElemDesc != nil {
+		children = append(children, desc.ElemDesc)
+	}
+	for _, variant := range desc.UnionVariants {
+		children = append(children, variant)
+	}
+	return children
+}
+
+// needsSpecs reports whether the code of the operation for the type root
+// describes needs a spec value: it reads a size or limit that is a spec
+// expression, or it calls a spec-aware method of a type below it. It follows
+// the emitters in how a type below the root is reached: through a static
+// method, through a spec-aware one, or inline, where the types below it are
+// reached in turn.
+func (op *staticOp) needsSpecs(root *ssztypes.TypeDescriptor, opts *CodeGeneratorOptions) bool {
+	seen := make(map[*ssztypes.TypeDescriptor]struct{})
+
+	// inline reports whether the code emitted for desc itself and for the
+	// types below it needs a spec value.
+	var inline func(desc *ssztypes.TypeDescriptor) bool
+	inline = func(desc *ssztypes.TypeDescriptor) bool {
+		if _, ok := seen[desc]; ok {
+			return false
+		}
+		seen[desc] = struct{}{}
+
+		if desc.SizeExpression != nil {
+			return true
+		}
+		if desc.MaxExpression != nil && (op != sizeOp || desc.SszType == ssztypes.SszBigIntType) {
+			return true
+		}
+
+		for _, child := range descriptorChildren(desc) {
+			if child == nil {
+				continue
+			}
+			if op == sizeOp {
+				reached, resolved := sizeReaches(desc, child)
+				if resolved {
+					return true
+				}
+				if !reached {
+					continue
+				}
+			}
+			switch op.reach(child, false, opts.NoFastSsz) {
+			case reachDynamic:
+				return true
+			case reachInline:
+				if inline(child) {
+					return true
+				}
+			}
+		}
+
+		return false
+	}
+
+	return inline(root)
+}
+
+// sizeReaches reports how the size code of a type takes the size of a type
+// directly below it: by reaching it as the other operations do, or, for a
+// type of static size, without reaching it. The size of such a type is a
+// constant, or it is resolved from the spec expressions below it.
+func sizeReaches(desc, child *ssztypes.TypeDescriptor) (reached, resolved bool) {
+	isStatic := child.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0
+	hasSizeExpr := child.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0
+
+	switch desc.SszType {
+	case ssztypes.SszOptionalType, ssztypes.SszTypeWrapperType:
+		return true, false
+	case ssztypes.SszOptionalListType:
+		return true, isStatic && hasSizeExpr
+	case ssztypes.SszVectorType, ssztypes.SszBitvectorType, ssztypes.SszUint128Type, ssztypes.SszUint256Type:
+		return !isStatic, isStatic && hasSizeExpr
+	default:
+		return !isStatic || hasSizeExpr || child.Size == 0, false
+	}
+}
+
+// How the code of an operation reaches a type below the one it is emitted for.
+const (
+	reachInline = iota
+	reachStatic
+	reachDynamic
+)
+
+// reach reports how the code of a type reaches the type desc describes, which
+// it holds, for the operation. It is the one place that decides it: the
+// emitters call the method it names, and settleStaticMethods follows it to
+// find out which types need a spec value.
+//
+// A static method baked its size and limit tags in and enforces them, so a
+// type with a spec expression anywhere below it is reached through a
+// spec-aware method. A static build, staticBuild, never calls one: it reaches
+// every static method there is, whatever noFastSsz says, and inlines a type
+// that has none. A custom type has no structure to inline and is reached
+// through its spec-aware method when it has one and the build may call it.
+func (op *staticOp) reach(desc *ssztypes.TypeDescriptor, staticBuild, noFastSsz bool) int {
+	flags := desc.SszCompatFlags
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+		if flags&op.view != 0 {
+			return reachDynamic
+		}
+		return reachInline
+	}
+
+	isCustom := desc.SszType == ssztypes.SszCustomType
+	hasStatic := flags&op.owned != 0
+	hasSpecExpr := desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0 && !staticBuild
+	useStatic := hasStatic && !hasSpecExpr && (!noFastSsz || staticBuild)
+
+	if op == hashOp {
+		// An argument-less HashTreeRoot leaves no tree on the walker, so a
+		// type with a spec-aware hasher is hashed through that unless it has
+		// a HashTreeRootWith, and a custom type always is.
+		if isCustom {
+			useStatic = hasStatic
+		}
+		switch {
+		case flags&op.dynamic != 0 && !staticBuild && (!useStatic || flags&ssztypes.SszCompatFlagFastsszHashRootWith == 0 || isCustom):
+			return reachDynamic
+		case useStatic:
+			return reachStatic
+		default:
+			return reachInline
+		}
+	}
+
+	if isCustom {
+		useStatic = flags&op.dynamic == 0 || (staticBuild && hasStatic)
+	}
+	switch {
+	case useStatic:
+		return reachStatic
+	case staticBuild:
+		return reachInline
+	case flags&op.dynamic != 0:
+		return reachDynamic
+	default:
+		return reachInline
+	}
+}
+
 // getCompatFlags computes the SszCompatFlag set for a type based on its generation options.
 func getCompatFlags(t *CodeGeneratorTypeOptions) ssztypes.SszCompatFlag {
 	var compatFlags ssztypes.SszCompatFlag
@@ -542,10 +873,7 @@ func dataCompatFlags(opts *CodeGeneratorOptions) ssztypes.SszCompatFlag {
 		}
 	}
 	if !opts.NoHashTreeRoot && (opts.CreateLegacyFn || opts.WithoutDynamicExpressions) {
-		if opts.CreateLegacyFn {
-			flags |= ssztypes.SszCompatFlagFastsszHashRoot
-		}
-		flags |= ssztypes.SszCompatFlagFastsszHashRootWith
+		flags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
 	}
 	return flags
 }
