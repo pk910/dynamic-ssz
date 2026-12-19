@@ -194,8 +194,8 @@ func TestReflectFrontendBulkByteElems(t *testing.T) {
 
 type storedBytesHolder struct {
 	A [32]byte
-	B [64]byte
-	C [96]byte
+	C [257]byte
+	B [256]byte
 	D [8]byte `ssz-size:"4"`
 	E *[48]byte
 	F [32]byte `ssz-type:"uint256"`
@@ -216,11 +216,11 @@ func TestGenerateStoredByteArrays(t *testing.T) {
 	code := files["gen_test.go"]
 	for _, want := range []string{
 		"*(*[32]byte)(dst[len(dst)-32:]) = t.A\n",
-		"*(*[64]byte)(dst[len(dst)-64:]) = t.B\n",
-		"dst = append(dst, t.C[:96]...)",
+		"*(*[256]byte)(dst[len(dst)-256:]) = t.B\n",
+		"dst = append(dst, t.C[:257]...)",
 		"dst = append(dst, t.D[:4]...)",
 		"t.A = *(*[32]byte)(buf)\n",
-		"t.B = *(*[64]byte)(buf)\n",
+		"t.B = *(*[256]byte)(buf)\n",
 		"copy(t.C[:], buf)",
 		"copy(t.D[:], buf)",
 		"copy((*t.E)[:], buf)",
@@ -234,6 +234,139 @@ func TestGenerateStoredByteArrays(t *testing.T) {
 	}
 	if n := strings.Count(code, " = *(*["); n != 2 {
 		t.Errorf("emitted %d loads, want 2 (A and B)", n)
+	}
+}
+
+type storedRunHolder struct {
+	A uint64
+	B bool
+	C [32]byte
+	D []byte `ssz-max:"8"`
+	E uint64
+	F *uint64
+	G uint16
+	H [96]byte
+	I [257]byte
+	J []byte `ssz-max:"8"`
+	K []byte `ssz-max:"8"`
+	L *uint32
+}
+
+// A run of two or more consecutive basic values, stored byte vectors and
+// offsets with a value among them extends the buffer once and stores every
+// value at its offset, leaving the offsets to their dynamic fields. Offsets
+// alone, such as J and K, are appended.
+func TestGenerateStoredFieldRuns(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[storedRunHolder]()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	for _, want := range []string{
+		"{ // Static Fields #0 to #4\n",
+		"dst = sszutils.ExtendBytes(dst, 53)\n",
+		"b := (*[53]byte)(dst[len(dst)-53:])\n",
+		"binary.LittleEndian.PutUint64(b[0:8], t.A)\n",
+		"b[8] = 1\n",
+		"b[8] = 0\n",
+		"*(*[32]byte)(b[9:41]) = t.C\n",
+		"// Offset Field #3 'D'\n",
+		"binary.LittleEndian.PutUint64(b[45:53], t.E)\n",
+		"binary.LittleEndian.PutUint32(dst[dstlen+41:], uint32(off))\n",
+		"{ // Static Fields #6 to #7\n",
+		"dst = sszutils.ExtendBytes(dst, 98)\n",
+		"binary.LittleEndian.PutUint16(b[0:2], t.G)\n",
+		"*(*[96]byte)(b[2:98]) = t.H\n",
+		"dst = append(dst, t.I[:257]...)\n",
+		"dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)\n",
+		"binary.LittleEndian.PutUint32(dst[dstlen+416:], uint32(off))\n",
+		"binary.LittleEndian.PutUint32(dst[dstlen+420:], uint32(off))\n",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code lacks %q", want)
+		}
+	}
+	if n := strings.Count(code, "sszutils.ExtendBytes(dst, "); n != 2 {
+		t.Errorf("emitted %d runs, want 2", n)
+	}
+}
+
+type storedSpecRunHolder struct {
+	A []uint64 `ssz-size:"4" dynssz-size:"RUN_LEN"`
+	B uint64
+	C []byte `ssz-max:"8"`
+	D uint64
+}
+
+// After a field sized by a spec value the offsets of a run are positions from
+// the run's start.
+func TestGenerateStoredFieldRunAfterSpecSize(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[storedSpecRunHolder]()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	for _, want := range []string{
+		"offset1 := len(dst)\n",
+		"{ // Static Fields #1 to #3\n",
+		"dst = sszutils.ExtendBytes(dst, 20)\n",
+		"binary.LittleEndian.PutUint64(b[0:8], t.B)\n",
+		"binary.LittleEndian.PutUint64(b[12:20], t.D)\n",
+		"binary.LittleEndian.PutUint32(dst[offset1+8:], uint32(off))\n",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code lacks %q", want)
+		}
+	}
+}
+
+type storedViewKey [48]byte
+
+type storedViewNum uint64
+
+type storedViewData struct {
+	A storedViewKey
+	B storedViewNum
+	C [48]byte
+	D uint64
+}
+
+type storedViewSchema struct {
+	A [48]byte
+	B uint64
+	C [40]byte
+	D uint64
+}
+
+// A field whose view names another type of the same layout stays in a run; one
+// whose view is shorter than its array ends it.
+func TestGenerateStoredFieldRunsOfView(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[storedViewData](),
+		WithReflectViewTypes(reflect.TypeFor[storedViewSchema]()), WithViewOnly()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	for _, want := range []string{
+		"{ // Static Fields #0 to #1\n",
+		"b := (*[56]byte)(dst[len(dst)-56:])\n",
+		"*(*[48]byte)(b[0:48]) = t.A\n",
+		"binary.LittleEndian.PutUint64(b[48:56], uint64(t.B))\n",
+		"dst = append(dst, t.C[:40]...)\n",
+		"dst = binary.LittleEndian.AppendUint64(dst, t.D)\n",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code lacks %q", want)
+		}
 	}
 }
 

@@ -15,10 +15,10 @@ import (
 )
 
 // maxStoredByteVector is the largest byte array that generated marshal and
-// unmarshal code copies as one value; up to this size the copy is inline moves
-// on amd64 and arm64 with every supported Go version, while a larger one can be
-// a runtime call on older versions.
-const maxStoredByteVector = 64
+// unmarshal code copies as one value; up to this size the copy is no slower
+// than a call to the runtime's copy routine on amd64 with every supported Go
+// version, while a larger one loads slower on the older ones.
+const maxStoredByteVector = 256
 
 // marshalContext contains the state and utilities for generating marshal methods.
 //
@@ -555,9 +555,56 @@ func (ctx *marshalContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 		}
 	}
 
-	// Write offsets for dynamic fields
+	// Write offsets for dynamic fields. A run of two or more consecutive
+	// stored fields and offsets with a stored field among them extends the
+	// buffer once: every value is stored at its own offset, and an offset is
+	// left as it is for its dynamic field to write. The fields up to storedEnd
+	// are such a run, and storedOff is the offset of the next one in it.
+	storedEnd, storedOff := 0, 0
 	for idx, field := range desc.ContainerDesc.Fields {
-		if field.Type.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic != 0 {
+		isDynamic := field.Type.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic != 0
+		if idx >= storedEnd {
+			end, size, stored, offsets := idx, 0, false, false
+		run:
+			for ; end < len(desc.ContainerDesc.Fields); end++ {
+				next := &desc.ContainerDesc.Fields[end]
+				switch {
+				case next.Type.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic != 0:
+					size += 4
+					offsets = true
+				case ctx.isStoredField(next.Type, fmt.Sprintf("%s.%s", varName, next.Name)):
+					size += int(next.Type.Size)
+					stored = true
+				default:
+					break run
+				}
+			}
+			if stored && end-idx > 1 {
+				if offsetGroup == -1 && offsets {
+					// The offsets of the run are positions from its start.
+					offsetGroup = idx
+					offsetGroupDiff = 0
+					offsetExprs[idx] = fmt.Sprintf("offset%d", idx)
+					ctx.appendCode(indent, "offset%d := len(dst)\n", idx)
+				}
+				ctx.appendCode(indent, "{ // Static Fields #%d to #%d\n", idx, end-1)
+				ctx.appendCode(indent+1, "dst = sszutils.ExtendBytes(dst, %d)\n", size)
+				ctx.appendCode(indent+1, "b := (*[%d]byte)(dst[len(dst)-%d:])\n", size, size)
+				storedEnd, storedOff = end, 0
+			}
+		}
+
+		switch {
+		case isDynamic && idx < storedEnd:
+			ctx.appendCode(indent+1, "// Offset Field #%d '%s'\n", idx, field.Name)
+			if offsetGroupDiff > 0 {
+				offsetExprs[idx] = fmt.Sprintf("%s+%s", offsetExprs[offsetGroup], posLit(offsetGroupDiff))
+			} else {
+				offsetExprs[idx] = offsetExprs[offsetGroup]
+			}
+			offsetGroupDiff += 4
+			storedOff += 4
+		case isDynamic:
 			ctx.appendCode(indent, "// Offset Field #%d '%s'\n", idx, field.Name)
 			if offsetGroup != -1 {
 				offsetGroupBytes += 4
@@ -574,7 +621,12 @@ func (ctx *marshalContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 				offsetExprs[idx] = fmt.Sprintf("offset%d", idx)
 				ctx.appendCode(indent, "offset%d := len(dst)\n", idx)
 			}
-		} else {
+		case idx < storedEnd:
+			ctx.appendCode(indent+1, "// Field #%d '%s'\n", idx, field.Name)
+			ctx.storeField(field.Type, fmt.Sprintf("%s.%s", varName, field.Name), storedOff, indent+1)
+			offsetGroupDiff += int(field.Type.Size)
+			storedOff += int(field.Type.Size)
+		default:
 			if offsetGroup != -1 {
 				appendOffsetBytes(offsetGroupBytes)
 				offsetGroupBytes = 0
@@ -597,6 +649,9 @@ func (ctx *marshalContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 			if err := ctx.marshalType(field.Type, valVar, typePath.append(field.Name), indent+1, false); err != nil {
 				return err
 			}
+			ctx.appendCode(indent, "}\n")
+		}
+		if idx == storedEnd-1 {
 			ctx.appendCode(indent, "}\n")
 		}
 	}
@@ -630,6 +685,66 @@ func (ctx *marshalContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 	}
 
 	return nil
+}
+
+// isStoredField reports whether a container field is a value that storeField
+// writes at a fixed offset: a basic value, or a byte vector that is copied as
+// one array value, with no pointer to fill in, no method of its own to
+// delegate to and no depth to charge. A value whose view names another type
+// of the same layout is one too.
+func (ctx *marshalContext) isStoredField(desc *ssztypes.TypeDescriptor, varName string) bool {
+	if desc.GoTypeFlags&(ssztypes.GoTypeFlagIsPointer|ssztypes.GoTypeFlagIsTime) != 0 ||
+		desc.SszCompatFlags != 0 {
+		return false
+	}
+	if ctx.depthAware && ctx.recursion.countsLevel(desc) {
+		return false
+	}
+
+	switch desc.SszType {
+	case ssztypes.SszBoolType,
+		ssztypes.SszUint8Type, ssztypes.SszUint16Type, ssztypes.SszUint32Type, ssztypes.SszUint64Type,
+		ssztypes.SszInt8Type, ssztypes.SszInt16Type, ssztypes.SszInt32Type, ssztypes.SszInt64Type,
+		ssztypes.SszFloat32Type, ssztypes.SszFloat64Type:
+		return true
+	case ssztypes.SszVectorType:
+		return desc.SszTypeFlags&ssztypes.SszTypeFlagHasBitSize == 0 && storesByteArray(desc, varName)
+	default:
+		return false
+	}
+}
+
+// storeField generates the store of a value at offset off of the bytes b that
+// a run of stored fields extended the buffer by, in the encoding marshalType
+// appends for its type. The bytes are not cleared, so every one of the value's
+// is written.
+func (ctx *marshalContext) storeField(desc *ssztypes.TypeDescriptor, varName string, off, indent int) {
+	end := off + int(desc.Size)
+	switch desc.SszType {
+	case ssztypes.SszVectorType:
+		ctx.appendCode(indent, "*(*[%d]byte)(b[%d:%d]) = %s\n", desc.Len, off, end, varName)
+	case ssztypes.SszBoolType:
+		ctx.appendCode(indent, "if %s {\n\tb[%d] = 1\n} else {\n\tb[%d] = 0\n}\n", ctx.getValueVar(desc, varName, "bool"), off, off)
+	case ssztypes.SszUint8Type, ssztypes.SszInt8Type:
+		ctx.appendCode(indent, "b[%d] = %s\n", off, ctx.getValueVar(desc, varName, "byte"))
+	case ssztypes.SszUint16Type, ssztypes.SszInt16Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		ctx.appendCode(indent, "%s.LittleEndian.PutUint16(b[%d:%d], %s)\n", binaryImport, off, end, ctx.getValueVar(desc, varName, "uint16"))
+	case ssztypes.SszUint32Type, ssztypes.SszInt32Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		ctx.appendCode(indent, "%s.LittleEndian.PutUint32(b[%d:%d], %s)\n", binaryImport, off, end, ctx.getValueVar(desc, varName, "uint32"))
+	case ssztypes.SszFloat32Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		mathImport := ctx.typePrinter.AddImport("math", "math")
+		ctx.appendCode(indent, "%s.LittleEndian.PutUint32(b[%d:%d], %s.Float32bits(%s))\n", binaryImport, off, end, mathImport, ctx.getValueVar(desc, varName, "float32"))
+	case ssztypes.SszFloat64Type:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		mathImport := ctx.typePrinter.AddImport("math", "math")
+		ctx.appendCode(indent, "%s.LittleEndian.PutUint64(b[%d:%d], %s.Float64bits(%s))\n", binaryImport, off, end, mathImport, ctx.getValueVar(desc, varName, "float64"))
+	default:
+		binaryImport := ctx.typePrinter.AddImport("encoding/binary", "binary")
+		ctx.appendCode(indent, "%s.LittleEndian.PutUint64(b[%d:%d], %s)\n", binaryImport, off, end, ctx.getValueVar(desc, varName, "uint64"))
+	}
 }
 
 // marshalVector generates marshal code for SSZ vector (fixed-size array) types.
