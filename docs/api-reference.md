@@ -393,18 +393,22 @@ has chunks of another size; `ds.HashTreeRootTo` returns such a root. The root of
 algorithm is computed by `ds.HashTreeRoot` or `ds.HashTreeRootTo` with the
 option, which runs the same generated code on a walker of that algorithm.
 
-Generated code carries no chunk size: it names the size of the values of a
-packed scope (`sszutils.PackedTreeType(size)`) and asks the walker for its
-chunk size where it computes a chunk limit (`sszutils.PackedChunkLimit`,
-`sszutils.BitlistChunkLimit` with `hh.ChunkSize()`). Code from a
-generator that predates chunk sizes does neither, so its chunk limits are
-those of 32-byte chunks. Regenerate such code before hashing with an algorithm
-of another chunk size. A walker of another chunk size refuses what it can tell
-apart: hashing fails with `ErrChunkSizeMismatch` at a packed scope without a
-value size and at a list limit on a scope that does not vouch for it. Code
-that lays packed values out in a tree scope of its own, as the generators
-before v1.4.0 do, looks like a list of one chunk per element, so its root is
-that of another tree and no error reports it.
+Generated code carries no chunk size: it says how every list and vector scope
+is laid out and asks the walker for its chunk size where it computes a chunk
+limit (`sszutils.PackedChunkLimit`, `sszutils.BitlistChunkLimit` with
+`hh.ChunkSize()`). A packed scope names the size of its values
+(`sszutils.PackedTreeType(size)`), and a scope of one chunk per element is
+marked as such (`sszutils.TreeTypeUnpacked`). Code from a generator that
+predates chunk sizes says neither, so its packed values and chunk limits are
+those of 32-byte chunks. A walker of another chunk size refuses such code
+instead of answering with the root of another tree: hashing fails with
+`ErrChunkSizeMismatch` at a `StartTree` scope of the shape `TreeTypeBinary` or
+`TreeTypeProgressive` that says nothing about its layout, at every scope
+opened with `Index()`, and at a list limit on a scope that does not vouch for
+it. A `TreeTypeNone` scope, which holds the fields of a container as one chunk
+each, is taken as it is. Regenerate such code before hashing with an algorithm
+of another chunk size, and mark the unpacked list and vector scopes of a
+hand-written hash method with `sszutils.TreeTypeUnpacked`.
 
 Regenerate generated code before hashing with another algorithm. Code from a
 generator that predates hash algorithms calls the argument-less
@@ -564,7 +568,10 @@ Hash methods are called wherever the value sits. A list or vector of basic
 values opens a packed walker scope (`StartTree` with `sszutils.TreeTypePacked`
 set on the shape), in which the walker's `Put*` methods append the packed bytes
 of a value instead of a padded chunk; the same method therefore packs its value
-as a list element and leaves a chunk as a field.
+as a list element and leaves a chunk as a field. A list or vector of composite
+values opens a scope marked with `sszutils.TreeTypeUnpacked`, which says
+that every element of it is one chunk of the walker; a walker of another chunk
+size than 32 bytes refuses a list or vector scope that says neither.
 
 A method owns what it leaves on the walker, and the engines check one thing
 about it: a scope reduced with more chunks than its limit holds is refused with

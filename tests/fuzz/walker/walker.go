@@ -287,11 +287,12 @@ func GenerateWithScopes(rng *rand.Rand) ([]Op, [][]sszutils.TreeType) {
 }
 
 // Sized returns the program as code written for walkers of any chunk size
-// calls them: a packed scope names the size of its values, and a list is
-// reduced with a chunk limit only where its scope vouches for it, which a
-// tree scope of one chunk per element and a packed scope that names its value
-// size do. Every other list reduction becomes a plain one. openAfter is what
-// GenerateWithScopes reported for the program, and is updated with it.
+// calls them: a packed scope names the size of its values, any other scope of
+// a tree shape is marked as unpacked, a scope the program opens with Index is
+// opened with StartTree, and a list is reduced with a chunk limit only where
+// its scope vouches for it. Every other list reduction becomes a plain one.
+// openAfter is what GenerateWithScopes reported for the program, and is
+// updated with it.
 func Sized(prog []Op, openAfter [][]sszutils.TreeType) []Op {
 	sized := append([]Op(nil), prog...)
 	var open []sszutils.TreeType
@@ -301,10 +302,14 @@ func Sized(prog []Op, openAfter [][]sszutils.TreeType) []Op {
 		case opStartTree:
 			if op.treeType&sszutils.TreeTypePacked != 0 {
 				op.treeType = op.treeType.Shape() | sszutils.PackedTreeType(1<<(op.num%6))
+			} else if op.treeType != sszutils.TreeTypeNone {
+				op.treeType |= sszutils.TreeTypeUnpacked
 			}
 			open = append(open, op.treeType)
 		case opIndex:
-			open = append(open, sszutils.TreeTypeNone)
+			op.kind = opStartTree
+			op.treeType = sszutils.TreeTypeNone
+			open = append(open, op.treeType)
 		case opMerkleize, opMerkleizeWithMixin, opMerkleizeProgressive,
 			opMerkleizeProgressiveWithMixin, opMerkleizeProgressiveWithActiveFields:
 			if len(open) == 0 {
@@ -312,8 +317,7 @@ func Sized(prog []Op, openAfter [][]sszutils.TreeType) []Op {
 			}
 			scope := open[len(open)-1]
 			open = open[:len(open)-1]
-			vouched := scope.PackedSize() != 0 || (scope.Shape() != sszutils.TreeTypeNone && scope&sszutils.TreeTypePacked == 0)
-			if op.kind == opMerkleizeWithMixin && !vouched {
+			if op.kind == opMerkleizeWithMixin && !scope.HasLayout() {
 				op.kind = opMerkleize
 			}
 		}

@@ -149,7 +149,18 @@ type DynamicSpecs interface {
 	ResolveSpecValue(name string) (bool, uint64, error)
 }
 
-// TreeType specifies the merkle tree shape for an SSZ object scope.
+// TreeType specifies the merkle tree shape for an SSZ object scope, and how
+// the scope is laid out in chunks. Its bits:
+//
+//	bit 7   bits 6-4  bits 3-2  bits 1-0
+//	packed  layout    unused    shape
+//
+//	shape:  TreeTypeNone (0), TreeTypeBinary (1), TreeTypeProgressive (2)
+//	packed: TreeTypePacked, the scope packs basic values
+//	layout: in a packed scope the size of its values as PackedTreeType
+//	        writes it (1 to 7 for 1, 2, 4, 8, 16, 32 and 64 bytes), in any
+//	        other scope TreeTypeUnpacked (1); 0 for a scope that says
+//	        nothing about its layout
 type TreeType uint8
 
 const (
@@ -172,8 +183,22 @@ const (
 	// refuses it.
 	TreeTypePacked TreeType = 0x80
 
-	// treeTypeSizeMask holds the size of the values of a packed scope: the
-	// bit length of the size, which is a power of two, and 0 for none.
+	// TreeTypeUnpacked marks a tree scope that is not packed and whose
+	// elements are one chunk of the walker each, whatever the size of a
+	// chunk: the elements of a composite list or vector. It is combined with
+	// the shape (TreeTypeBinary|TreeTypeUnpacked), and not with
+	// TreeTypePacked or PackedTreeType.
+	//
+	// A scope of the shape TreeTypeBinary or TreeTypeProgressive that is
+	// neither marked with it nor names the size of its packed values may hold
+	// values packed into chunks of DefaultChunkSize bytes; a walker of
+	// another chunk size refuses it.
+	TreeTypeUnpacked TreeType = 0x10
+
+	// treeTypeSizeMask holds what a scope says about its layout. In a packed
+	// scope it is the size of the values: the bit length of the size, which
+	// is a power of two, and 0 for none. In a scope that is not packed it is
+	// TreeTypeUnpacked, or 0.
 	treeTypeSizeMask TreeType = 0x70
 )
 
@@ -205,6 +230,13 @@ func (t TreeType) PackedSize() int {
 	}
 
 	return 1 << ((t&treeTypeSizeMask)>>treeTypeSizeShift - 1)
+}
+
+// HasLayout reports whether a scope of this type says how it is laid out in
+// the chunks of its walker: a packed scope by the size of its values, any
+// other scope by TreeTypeUnpacked.
+func (t TreeType) HasLayout() bool {
+	return t&treeTypeSizeMask != 0
 }
 
 // Shape returns the tree shape of the scope without its packing flags.

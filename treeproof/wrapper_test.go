@@ -2246,7 +2246,7 @@ func chunkSizeWalk(hh sszutils.HashWalker) {
 	}
 	hh.Merkleize(wide)
 
-	elements := hh.StartTree(sszutils.TreeTypeBinary)
+	elements := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 	for i := uint64(0); i < 5; i++ {
 		elem := hh.StartTree(sszutils.TreeTypeNone)
 		hh.PutUint64(i)
@@ -2260,7 +2260,7 @@ func chunkSizeWalk(hh sszutils.HashWalker) {
 	hh.PutProgressiveBitlist(append(bytes.Repeat([]byte{0x5a}, 3*chunk), 0x01))
 	hh.PutUint64Array([]uint64{1, 2, 3, 4, 5, 6, 7}, 32)
 
-	progressive := hh.StartTree(sszutils.TreeTypeProgressive)
+	progressive := hh.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
 	for i := uint64(0); i < 6; i++ {
 		hh.PutUint64(i + 100)
 	}
@@ -2349,8 +2349,8 @@ func TestWrapperRootToFailures(t *testing.T) {
 }
 
 // A tree of another chunk size than 32 bytes refuses what code written for
-// 32-byte chunks hands it, as hasher.Hasher does: a packed scope that names
-// no value size, and a list reduced with a limit its scope does not vouch
+// 32-byte chunks hands it, as hasher.Hasher does: a tree scope that names
+// no layout, a legacy scope, and a list reduced with a limit no scope vouches
 // for.
 func TestWrapperRefusesUnsizedWalks(t *testing.T) {
 	walks := map[string]func(hh sszutils.HashWalker){
@@ -2359,10 +2359,45 @@ func TestWrapperRefusesUnsizedWalks(t *testing.T) {
 			hh.AppendUint64(1)
 			hh.Merkleize(idx)
 		},
+		"tree scope that names no layout": func(hh sszutils.HashWalker) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			hh.PutUint64(1)
+			hh.Merkleize(idx)
+		},
 		"limit on a scope of no shape": func(hh sszutils.HashWalker) {
 			idx := hh.StartTree(sszutils.TreeTypeNone)
 			hh.PutUint64(1)
 			hh.MerkleizeWithMixin(idx, 1, 4)
+		},
+		"progressive scope that names no layout": func(hh sszutils.HashWalker) {
+			idx := hh.StartTree(sszutils.TreeTypeProgressive)
+			hh.PutUint64(1)
+			hh.MerkleizeProgressive(idx)
+		},
+		"packed values in a tree scope, empty": func(hh sszutils.HashWalker) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			hh.FillUpTo32()
+			hh.MerkleizeWithMixin(idx, 0, 3)
+		},
+		"packed values in a tree scope": func(hh sszutils.HashWalker) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			hh.AppendUint32(1)
+			hh.AppendUint32(2)
+			hh.FillUpTo32()
+			hh.MerkleizeWithMixin(idx, 2, 3)
+		},
+		"wide values in a tree scope without a limit": func(hh sszutils.HashWalker) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary)
+			for i := range uint64(6) {
+				hh.AppendUint64(i)
+			}
+			hh.FillUpTo32()
+			hh.Merkleize(idx)
+		},
+		"legacy scope": func(hh sszutils.HashWalker) {
+			idx := hh.Index()
+			hh.PutUint64(1)
+			hh.Merkleize(idx)
 		},
 		"limit on a legacy scope": func(hh sszutils.HashWalker) {
 			idx := hh.Index()

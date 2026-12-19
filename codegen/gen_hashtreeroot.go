@@ -1234,8 +1234,9 @@ func packedElemSize(elemDesc *ssztypes.TypeDescriptor) int64 {
 	}
 }
 
-// treeTypeExpr spells the StartTree argument for a scope of the given shape,
-// with the packing flags when the scope packs values of packedSize bytes.
+// treeTypeExpr spells the StartTree argument for a scope of the given shape:
+// with the packing flags when the scope packs values of packedSize bytes, and
+// as an unpacked scope when it is a tree of one chunk per element.
 func treeTypeExpr(shape sszutils.TreeType, packedSize int64) string {
 	name := "sszutils.TreeTypeBinary"
 	if shape == sszutils.TreeTypeNone {
@@ -1246,6 +1247,9 @@ func treeTypeExpr(shape sszutils.TreeType, packedSize int64) string {
 	}
 	if packedSize > 0 {
 		return fmt.Sprintf("%s | sszutils.PackedTreeType(%d)", name, packedSize)
+	}
+	if shape != sszutils.TreeTypeNone {
+		return name + " | sszutils.TreeTypeUnpacked"
 	}
 	return name
 }

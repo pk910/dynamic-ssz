@@ -11413,7 +11413,7 @@ func (l *legacyRoots) HashTreeRootWith(hh legacyWalker) error {
 type sizedRoots struct{ R [2][32]byte }
 
 func (s *sizedRoots) HashTreeRootWith(hh sszutils.HashWalker) error {
-	indx := hh.StartTree(sszutils.TreeTypeBinary)
+	indx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 	hh.PutBytes(s.R[0][:])
 	hh.PutBytes(s.R[1][:])
 	hh.Merkleize(indx)

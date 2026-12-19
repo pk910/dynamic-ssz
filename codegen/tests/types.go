@@ -2164,7 +2164,7 @@ var ForeignLegacyRootsHolder_Payload = ForeignLegacyRootsHolder{
 type ForeignSizedRoots struct{ R [2][32]byte }
 
 func (f *ForeignSizedRoots) HashTreeRootWith(hh sszutils.HashWalker) error {
-	indx := hh.StartTree(sszutils.TreeTypeBinary)
+	indx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 	hh.PutBytes(f.R[0][:])
 	hh.PutBytes(f.R[1][:])
 	hh.Merkleize(indx)

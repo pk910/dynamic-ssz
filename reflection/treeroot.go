@@ -696,9 +696,9 @@ func (ctx *ReflectionCtx) buildRootFromVector(sourceType *ssztypes.TypeDescripto
 
 	packedSize := packedElemSize(sourceType.ElemDesc)
 	packed := packedSize > 0
-	treeType := sszutils.TreeTypeBinary
+	treeType := sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked
 	if packed {
-		treeType |= sszutils.PackedTreeType(packedSize)
+		treeType = sszutils.TreeTypeBinary | sszutils.PackedTreeType(packedSize)
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -817,6 +817,8 @@ func (ctx *ReflectionCtx) buildRootFromList(sourceType *ssztypes.TypeDescriptor,
 	itemSize := packedElemSize(sourceType.ElemDesc)
 	if itemSize > 0 {
 		treeType |= sszutils.PackedTreeType(itemSize)
+	} else {
+		treeType |= sszutils.TreeTypeUnpacked
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -1033,9 +1035,9 @@ func (ctx *ReflectionCtx) buildRootFromBitlist(sourceType *ssztypes.TypeDescript
 func (ctx *ReflectionCtx) buildRootFromOptional(sourceType *ssztypes.TypeDescriptor, sourceValue reflect.Value, hh sszutils.HashWalker, depth reflectionDepth) error {
 	packedSize := packedElemSize(sourceType.ElemDesc)
 	packed := packedSize > 0
-	treeType := sszutils.TreeTypeBinary
+	treeType := sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked
 	if packed {
-		treeType |= sszutils.PackedTreeType(packedSize)
+		treeType = sszutils.TreeTypeBinary | sszutils.PackedTreeType(packedSize)
 	}
 	hashIndex := hh.StartTree(treeType)
 

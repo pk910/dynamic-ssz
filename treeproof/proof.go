@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
 // VerifyProof verifies a single merkle branch. It's more
@@ -562,7 +563,7 @@ func verifyFullTreeLeaves(alg *hasher.Algorithm, root []byte, leaves [][]byte, i
 	defer pool.Put(hh)
 
 	// Every leaf is exactly one chunk, which the caller has checked.
-	appendStart := hh.Index()
+	appendStart := hh.StartTree(sszutils.TreeTypeNone)
 	if reverse {
 		for i := count - 1; i >= 0; i-- {
 			hh.Append(leaves[i])

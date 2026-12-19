@@ -4409,7 +4409,7 @@ func TestGenerateHashCodeForAnyChunkSize(t *testing.T) {
 		"hh.MerkleizeWithMixin(idx, vlen, sszutils.PackedChunkLimit(hh.ChunkSize(), 8, vlen, 2))",
 		"hh.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(1))",
 		"hh.MerkleizeWithMixin(idx, size, sszutils.BitlistChunkLimit(hh.ChunkSize(), 64))",
-		"hh.StartTree(sszutils.TreeTypeBinary)\n",
+		"hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)\n",
 		"hh.MerkleizeWithMixin(idx, vlen, sszutils.CalculateLimit(4, vlen, 32))",
 		"func (t *genHashDeclared) HashTreeRoot() (root [32]byte, err error) {",
 		"func (t *genHashDeclared) HashTreeRootDyn(ds sszutils.DynamicSpecs) (root [32]byte, err error) {",

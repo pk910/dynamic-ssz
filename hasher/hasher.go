@@ -61,7 +61,7 @@ type treeLayer struct {
 	collapsed   bool // true once at least one binary batch has been collapsed
 	progressive bool // true if using progressive tree shape
 	packed      bool // true if the scope packs basic values: Put* appends packed bytes
-	sized       bool // true if the packed scope names the size of its values
+	sized       bool // true if the scope says how it is laid out: by the size of its packed values or by TreeTypeUnpacked
 	// spread is the size of the scope's packed values when the chunk size is
 	// no multiple of it, and 0 otherwise: the values are then laid out in
 	// chunks when the scope closes (see spreadValues).
@@ -1228,8 +1228,10 @@ func (h *Hasher) deferClimb(indx int, level, depth uint8, num uint64) {
 //
 // A packed scope whose values do not fill the chunks of the hasher evenly is
 // reduced when it closes, where its values are laid out in chunks: Collapse
-// is a no-op on it. A packed scope that names no value size is one of chunks
-// of sszutils.DefaultChunkSize bytes; a hasher of another chunk size records
+// is a no-op on it. A scope of a tree shape that says nothing about its
+// layout, neither by the size of its packed values nor by
+// sszutils.TreeTypeUnpacked, may hold values packed into chunks of
+// sszutils.DefaultChunkSize bytes; a hasher of another chunk size records
 // sszutils.ErrChunkSizeMismatch for it.
 func (h *Hasher) StartTree(treeType sszutils.TreeType) int {
 	packed := treeType&sszutils.TreeTypePacked != 0
@@ -1257,24 +1259,28 @@ func (h *Hasher) StartTree(treeType sszutils.TreeType) int {
 	layer.legacy = false
 	layer.progressive = treeType == sszutils.TreeTypeProgressive
 	layer.packed = packed
-	if packed && h.chunk != sszutils.DefaultChunkSize {
-		h.startPacked(layer, scopeType.PackedSize())
+	if h.chunk != sszutils.DefaultChunkSize {
+		h.startSized(layer, scopeType)
 	}
 	return idx
 }
 
-// startPacked completes a packed scope of a hasher whose chunks are not of
-// sszutils.DefaultChunkSize bytes: the scope has to name the size of its
+// startSized completes a scope of a hasher whose chunks are not of
+// sszutils.DefaultChunkSize bytes. A packed scope has to name the size of its
 // values, which a chunk must hold, and one whose values do not fill a chunk
-// evenly is reduced when it closes.
-func (h *Hasher) startPacked(layer *treeLayer, size int) {
-	layer.sized = size != 0
+// evenly is reduced when it closes. Any other scope of a tree shape has to be
+// marked with sszutils.TreeTypeUnpacked.
+func (h *Hasher) startSized(layer *treeLayer, treeType sszutils.TreeType) {
+	layer.sized = treeType.HasLayout()
+	size := treeType.PackedSize()
 	switch {
-	case size == 0:
+	case !layer.sized && layer.packed:
 		h.setHashErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed scope names no value size"))
+	case !layer.sized && layer.declared:
+		h.setHashErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "tree scope names no layout"))
 	case size > h.chunk:
 		h.setHashErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed value is larger than a chunk"))
-	case h.chunk%size != 0:
+	case size != 0 && h.chunk%size != 0:
 		layer.spread = uint8(size)
 		layer.incremental = false
 	}
@@ -1292,6 +1298,10 @@ func (h *Hasher) inPackedScope() bool {
 // methods) opens scopes: after Merkleize the region holds the scope's root,
 // so a caller may mix further chunks into it and reduce it again. Unlike
 // StartTree, no pending flush is forced on the enclosing scope.
+//
+// Code that opens its scopes this way lays its values out in chunks of
+// sszutils.DefaultChunkSize bytes; a hasher of another chunk size records
+// sszutils.ErrChunkSizeMismatch for it.
 func (h *Hasher) Index() int {
 	idx := len(h.buf)
 	layer := h.pushLayer()
@@ -1299,6 +1309,9 @@ func (h *Hasher) Index() int {
 	layer.incremental = false
 	layer.declared = false
 	layer.legacy = true
+	if h.chunk != sszutils.DefaultChunkSize {
+		h.setHashErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "legacy scope names no layout"))
+	}
 	return idx
 }
 
@@ -2003,8 +2016,8 @@ func (h *Hasher) Merkleize(indx int) {
 // The limit is a number of chunks, which the caller computed for the chunk
 // size of the hasher. A hasher whose chunks are not of
 // sszutils.DefaultChunkSize bytes takes it only from a scope that vouches for
-// that: a tree scope of one chunk per element, or a packed scope that names
-// the size of its values. For any other scope it records
+// that: one marked with sszutils.TreeTypeUnpacked, or a packed scope that
+// names the size of its values. For any other scope it records
 // sszutils.ErrChunkSizeMismatch.
 func (h *Hasher) MerkleizeWithMixin(indx int, num, limit uint64) {
 	indx = h.clampMerkleizeIndex(indx)
@@ -2055,7 +2068,7 @@ func (h *Hasher) MerkleizeWithMixin(indx int, num, limit uint64) {
 // refused.
 func (h *Hasher) closeSized(indx int, layer *treeLayer) {
 	switch {
-	case layer == nil || (!layer.sized && (!layer.incremental || layer.packed)):
+	case layer == nil || !layer.sized:
 		h.setHashErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "list scope does not vouch for its chunk limit"))
 	case layer.spread != 0:
 		h.spreadValues(indx, int(layer.spread))

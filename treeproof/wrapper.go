@@ -177,33 +177,43 @@ func (w *Wrapper) WithTemp(fn func(tmp []byte) []byte) {
 }
 
 // Index opens a scope at the current buffer position and returns it, like
-// hasher.Hasher.Index. Close it with a Merkleize* call.
+// hasher.Hasher.Index. Close it with a Merkleize* call. Code that opens its
+// scopes this way lays its values out in chunks of sszutils.DefaultChunkSize
+// bytes: a tree of another chunk size records sszutils.ErrChunkSizeMismatch
+// for it.
 func (w *Wrapper) Index() int {
+	if w.ChunkSize() != sszutils.DefaultChunkSize {
+		w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "legacy scope names no layout"))
+	}
 	w.scopes = append(w.scopes, wScope{off: len(w.buf)})
 	return len(w.buf)
 }
 
 // StartTree opens a new SSZ object scope at the current buffer position and
 // returns it. A packed scope makes Put* append the value's packed bytes
-// instead of a chunk of its own. A packed scope that names no value size is
-// one of chunks of sszutils.DefaultChunkSize bytes: a tree of another chunk
-// size records sszutils.ErrChunkSizeMismatch for it.
+// instead of a chunk of its own. A scope of a tree shape that says nothing
+// about its layout, neither by the size of its packed values nor by
+// sszutils.TreeTypeUnpacked, may hold values packed into chunks of
+// sszutils.DefaultChunkSize bytes: a tree of another chunk size records
+// sszutils.ErrChunkSizeMismatch for it.
 func (w *Wrapper) StartTree(treeType sszutils.TreeType) int {
 	shape := treeType.Shape()
 	scope := wScope{
 		off:         len(w.buf),
 		packed:      treeType&sszutils.TreeTypePacked != 0,
-		sized:       treeType.PackedSize() != 0,
+		sized:       treeType.HasLayout(),
 		declared:    shape != sszutils.TreeTypeNone,
 		progressive: shape == sszutils.TreeTypeProgressive,
 	}
-	if chunk := w.ChunkSize(); scope.packed && chunk != sszutils.DefaultChunkSize {
+	if chunk := w.ChunkSize(); chunk != sszutils.DefaultChunkSize {
 		switch size := treeType.PackedSize(); {
-		case size == 0:
+		case !scope.sized && scope.packed:
 			w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed scope names no value size"))
+		case !scope.sized && scope.declared:
+			w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "tree scope names no layout"))
 		case size > chunk:
 			w.setWalkErr(sszutils.NewSszError(sszutils.ErrChunkSizeMismatch, "packed value is larger than a chunk"))
-		case chunk%size != 0:
+		case size != 0 && chunk%size != 0:
 			scope.spread = uint8(size)
 		}
 	}
@@ -521,14 +531,15 @@ func (w *Wrapper) MerkleizeProgressiveWithActiveFields(indx int, activeFields []
 
 // checkLimitScope records a list reduced with a chunk limit its scope does
 // not vouch for: in a tree whose chunks are not of sszutils.DefaultChunkSize
-// bytes, the scope that began at indx has to be a tree scope of one chunk per
-// element or a packed scope that names the size of its values.
+// bytes, the scope that began at indx has to be one marked with
+// sszutils.TreeTypeUnpacked or a packed scope that names the size of its
+// values.
 func (w *Wrapper) checkLimitScope(indx int) {
 	if w.ChunkSize() == sszutils.DefaultChunkSize {
 		return
 	}
 	if n := len(w.scopes); n > 0 && w.scopes[n-1].off == indx {
-		if scope := w.scopes[n-1]; scope.sized || (scope.declared && !scope.packed) {
+		if w.scopes[n-1].sized {
 			return
 		}
 	}

@@ -3541,12 +3541,12 @@ func TestHasherChunkSizes(t *testing.T) {
 					}
 				}
 				check(t, fmt.Sprintf("list of %d containers", count), refChunkMixIn(refChunkTree(roots, chunk, 2048), uint64(count)), func(h *Hasher) {
-					idx := h.StartTree(sszutils.TreeTypeBinary)
+					idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 					walkElements(h)
 					h.MerkleizeWithMixin(idx, uint64(count), 2048)
 				})
 				check(t, fmt.Sprintf("progressive list of %d containers", count), refChunkMixIn(refChunkProgressive(roots, chunk, 0), uint64(count)), func(h *Hasher) {
-					idx := h.StartTree(sszutils.TreeTypeProgressive)
+					idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
 					walkElements(h)
 					h.MerkleizeProgressiveWithMixin(idx, uint64(count))
 				})
@@ -3600,7 +3600,7 @@ func TestHasherChunkSizes(t *testing.T) {
 				}
 				want := refChunkPair(refChunkProgressive(fields, chunk, 0), mixin)
 				check(t, fmt.Sprintf("%d bytes of active fields", length), want, func(h *Hasher) {
-					idx := h.StartTree(sszutils.TreeTypeProgressive)
+					idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
 					for f := 0; f < 5; f++ {
 						h.PutUint64(uint64(f + 1))
 					}
@@ -3720,11 +3720,12 @@ func TestHasherRefusesPackedValuesLargerThanAChunk(t *testing.T) {
 	}
 }
 
-// Code written for chunks of 32 bytes names no value size for its packed
+// Code written for chunks of 32 bytes says nothing about the layout of its
 // scopes and computes its chunk limits for 32 bytes. A hasher of 32-byte
-// chunks takes it as it is; a hasher of another chunk size refuses what it
-// cannot lay out or vouch for, where it would otherwise answer with the root
-// of another tree.
+// chunks takes it as it is; a hasher of another chunk size refuses every
+// tree scope that names no layout, every legacy scope and every limit no
+// scope vouches for, where it would otherwise answer with the root of another
+// tree.
 func TestHasherRefusesUnsizedWalks(t *testing.T) {
 	walks := map[string]func(h *Hasher){
 		"packed scope without a value size": func(h *Hasher) {
@@ -3732,10 +3733,45 @@ func TestHasherRefusesUnsizedWalks(t *testing.T) {
 			h.AppendUint64(1)
 			h.Merkleize(idx)
 		},
+		"tree scope that names no layout": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			h.PutUint64(1)
+			h.Merkleize(idx)
+		},
 		"limit on a scope of no shape": func(h *Hasher) {
 			idx := h.StartTree(sszutils.TreeTypeNone)
 			h.PutUint64(1)
 			h.MerkleizeWithMixin(idx, 1, 4)
+		},
+		"progressive scope that names no layout": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeProgressive)
+			h.PutUint64(1)
+			h.MerkleizeProgressive(idx)
+		},
+		"packed values in a tree scope, empty": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			h.FillUpTo32()
+			h.MerkleizeWithMixin(idx, 0, 3)
+		},
+		"packed values in a tree scope": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			h.AppendUint32(1)
+			h.AppendUint32(2)
+			h.FillUpTo32()
+			h.MerkleizeWithMixin(idx, 2, 3)
+		},
+		"wide values in a tree scope without a limit": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			for i := range uint64(6) {
+				h.AppendUint64(i)
+			}
+			h.FillUpTo32()
+			h.Merkleize(idx)
+		},
+		"legacy scope": func(h *Hasher) {
+			idx := h.Index()
+			h.PutUint64(1)
+			h.Merkleize(idx)
 		},
 		"limit on a legacy scope": func(h *Hasher) {
 			idx := h.Index()
@@ -3762,12 +3798,13 @@ func TestHasherRefusesUnsizedWalks(t *testing.T) {
 		}
 	}
 
-	// A tree scope of one chunk per element and a packed scope that names its
-	// value size vouch for the limit under every chunk size.
+	// A scope of no shape, an unpacked tree scope and a packed scope that
+	// names its value size are taken under every chunk size, and the latter
+	// two vouch for the limit.
 	for _, chunk := range []int{32, 40, 64} {
 		h := NewHasherWithAlgorithm(chunkAlgorithm(t, chunk))
 		outer := h.StartTree(sszutils.TreeTypeNone)
-		list := h.StartTree(sszutils.TreeTypeBinary)
+		list := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 		h.PutUint64(1)
 		h.MerkleizeWithMixin(list, 1, 4)
 		packed := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
@@ -3823,14 +3860,14 @@ func TestHasherScopeClosedBelowOpenScope(t *testing.T) { //nolint:paralleltest /
 
 	walks := map[string]func(h *Hasher, outer int){
 		"binary scope": func(h *Hasher, outer int) {
-			h.StartTree(sszutils.TreeTypeBinary)
+			h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 			h.PutUint64(3)
 			h.PutUint64(4)
 			h.Merkleize(outer)
 			h.Collapse()
 		},
 		"progressive scope": func(h *Hasher, outer int) {
-			h.StartTree(sszutils.TreeTypeProgressive)
+			h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
 			h.PutUint64(3)
 			h.PutUint64(4)
 			h.Merkleize(outer)
@@ -3844,7 +3881,7 @@ func TestHasherScopeClosedBelowOpenScope(t *testing.T) { //nolint:paralleltest /
 			h.Collapse()
 		},
 		"collapsed binary scope": func(h *Hasher, outer int) {
-			h.StartTree(sszutils.TreeTypeBinary)
+			h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 			for i := 0; i < 600; i++ {
 				h.PutUint64(uint64(i))
 			}
@@ -3854,7 +3891,7 @@ func TestHasherScopeClosedBelowOpenScope(t *testing.T) { //nolint:paralleltest /
 			h.Collapse()
 		},
 		"progressive scope behind its roots": func(h *Hasher, _ int) {
-			inner := h.StartTree(sszutils.TreeTypeProgressive)
+			inner := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
 			for i := 0; i < 600; i++ {
 				h.PutUint64(uint64(i))
 			}
@@ -3877,7 +3914,7 @@ func TestHasherScopeClosedBelowOpenScope(t *testing.T) { //nolint:paralleltest /
 				h := NewHasherWithAlgorithm(alg)
 				h.SetAsyncHashing(async)
 				before := cap(h.buf)
-				outer := h.StartTree(sszutils.TreeTypeBinary)
+				outer := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 				h.PutUint64(1)
 				h.PutUint64(2)
 				walk(h, outer)

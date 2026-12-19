@@ -1814,7 +1814,7 @@ func TestCompatBuildersChunkSizes(t *testing.T) {
 
 		// The Add methods of a wrapper place leaves of the tree's chunk size.
 		w := NewWrapper(opt)
-		idx := w.Index()
+		idx := w.StartTree(sszutils.TreeTypeNone)
 		w.AddUint64(1)
 		w.AddUint8(2)
 		w.AddBytes([]byte{3})

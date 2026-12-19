@@ -2305,7 +2305,7 @@ func TestAsyncChunkSizes(t *testing.T) {
 				h.MerkleizeProgressiveWithMixin(idx, uint64(len(values)/8))
 			},
 			"list of containers": func(h *Hasher) {
-				idx := h.StartTree(sszutils.TreeTypeBinary)
+				idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
 				for i := 0; i < 20000; i++ {
 					elem := h.StartTree(sszutils.TreeTypeNone)
 					for f := 0; f < 6; f++ {
@@ -2321,7 +2321,7 @@ func TestAsyncChunkSizes(t *testing.T) {
 				h.MerkleizeWithMixin(idx, 20000, 1<<20)
 			},
 			"progressive list of containers": func(h *Hasher) {
-				idx := h.StartTree(sszutils.TreeTypeProgressive)
+				idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
 				for i := 0; i < 20000; i++ {
 					elem := h.StartTree(sszutils.TreeTypeNone)
 					for f := 0; f < 4; f++ {
