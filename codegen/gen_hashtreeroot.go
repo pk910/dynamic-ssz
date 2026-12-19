@@ -106,8 +106,13 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 	genDynamicFn := !options.WithoutDynamicExpressions || viewName != ""
 	genStaticFn := (options.WithoutDynamicExpressions || options.CreateLegacyFn) && viewName == ""
 
-	if genDynamicFn && !ctx.usedDynSpecs && viewName == "" {
-		genStaticFn = true
+	// A static method takes no spec value: the type keeps the one it was
+	// given unless this code needs one.
+	if genDynamicFn && !genStaticFn && viewName == "" {
+		if ctx.usedDynSpecs {
+			options.staticMethods &^= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
+		}
+		genStaticFn = options.staticMethods&(ssztypes.SszCompatFlagFastsszHashRoot|ssztypes.SszCompatFlagFastsszHashRootWith) != 0
 	}
 	// Static hash tree root function
 	if genStaticFn {
@@ -173,7 +178,7 @@ func generateHashTreeRoot(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *st
 		if viewName != "" {
 			fnName = fmt.Sprintf("hashTreeRootView_%s", viewName)
 		}
-		if ctx.usedDynSpecs || viewName != "" {
+		if ctx.usedDynSpecs || viewName != "" || !genStaticFn {
 			if viewName == "" {
 				appendCode(codeBuilder, 0, "// HashTreeRootWithDyn computes the SSZ hash tree root of the %s using dynamic specifications and the given hash walker.\n", typeName)
 			}

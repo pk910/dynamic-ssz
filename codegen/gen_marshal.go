@@ -96,8 +96,13 @@ func generateMarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 	genStaticFn := (options.WithoutDynamicExpressions || options.CreateLegacyFn) && viewName == ""
 	genLegacyFn := options.CreateLegacyFn && viewName == ""
 
-	if genDynamicFn && !ctx.usedDynSpecs && viewName == "" {
-		genStaticFn = true
+	// A static method takes no spec value: the type keeps the one it was
+	// given unless this code needs one.
+	if genDynamicFn && !genStaticFn && viewName == "" {
+		if ctx.usedDynSpecs {
+			options.staticMethods &^= ssztypes.SszCompatFlagFastsszBufferMarshaler
+		}
+		genStaticFn = options.staticMethods&ssztypes.SszCompatFlagFastsszBufferMarshaler != 0
 	}
 
 	if genLegacyFn {
@@ -135,7 +140,7 @@ func generateMarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 		if viewName != "" {
 			fnName = fmt.Sprintf("marshalSSZView_%s", viewName)
 		}
-		if ctx.usedDynSpecs || viewName != "" {
+		if ctx.usedDynSpecs || viewName != "" || !genStaticFn {
 			if viewName == "" {
 				appendCode(codeBuilder, 0, "// MarshalSSZDyn marshals the %s to SSZ-encoded bytes using dynamic specifications.\n", typeName)
 			}
