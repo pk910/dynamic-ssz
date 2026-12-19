@@ -157,8 +157,8 @@ func TestNodeGet(t *testing.T) {
 				t.Fatal("node should not be nil")
 			}
 
-			if tt.expectValue != nil && !bytes.Equal(node.n.value[:1], tt.expectValue) {
-				t.Errorf("expected value %v, got %v", tt.expectValue, node.n.value[:1])
+			if tt.expectValue != nil && !bytes.Equal(nodeBytes(node.n)[:1], tt.expectValue) {
+				t.Errorf("expected value %v, got %v", tt.expectValue, nodeBytes(node.n)[:1])
 			}
 		})
 	}
@@ -179,7 +179,7 @@ func TestNodeHash(t *testing.T) {
 	right := NewNodeWithValue(bytes.Repeat([]byte{2}, 32))
 	branch := NewNodeWithLR(left, right)
 
-	expectedHash := sha256.Sum256(append(left.n.value[:], right.n.value[:]...))
+	expectedHash := sha256.Sum256(append(nodeBytes(left.n), nodeBytes(right.n)...))
 	branchHash := branch.Hash()
 
 	if !bytes.Equal(branchHash, expectedHash[:]) {
@@ -187,7 +187,7 @@ func TestNodeHash(t *testing.T) {
 	}
 
 	// Test that hash is cached
-	if !branch.n.hasValue {
+	if branch.n.value == nil {
 		t.Error("hash should be cached in node value")
 	}
 

@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"unsafe"
 
 	"github.com/pk910/dynamic-ssz/hasher"
 	"github.com/pk910/dynamic-ssz/internal/zerohash"
@@ -49,11 +50,11 @@ import (
 //
 // Fields:
 //   - Index: The generalized index of the leaf being proven
-//   - Leaf: The 32-byte value at the specified index
+//   - Leaf: The value at the specified index, one chunk of the tree's Algorithm
 //   - Hashes: Ordered sequence of sibling hashes for the path to root
 type Proof struct {
 	Index  int      // Generalized index of the proven leaf
-	Leaf   []byte   // 32-byte leaf value
+	Leaf   []byte   // Leaf value, one chunk
 	Hashes [][]byte // Sibling hashes for verification path
 }
 
@@ -65,11 +66,11 @@ type Proof struct {
 //
 // Fields:
 //   - Indices: The generalized indices of all leaves being proven
-//   - Leaves: The 32-byte values at the specified indices (same order as Indices)
+//   - Leaves: The values at the specified indices, one chunk each (same order as Indices)
 //   - Hashes: Shared set of hashes needed to verify all leaves
 type Multiproof struct {
 	Indices []int    // Generalized indices of proven leaves
-	Leaves  [][]byte // 32-byte leaf values (ordered by Indices)
+	Leaves  [][]byte // Leaf values, one chunk each (ordered by Indices)
 	Hashes  [][]byte // Shared verification hashes
 }
 
@@ -150,36 +151,60 @@ func (c *CompressedMultiproof) Decompress(opts ...Option) *Multiproof {
 	return p
 }
 
-// node is a node of a Merkle tree: a leaf holding 32 bytes of data, a branch
+// node is a node of a Merkle tree: a leaf holding one chunk of data, a branch
 // whose value is the hash of its children once the tree is hashed, or a
 // zero-padding node standing for a zero subtree of some depth.
 //
-// A node knows nothing about the hash of its tree. The value of a branch is
-// valid only while hasValue is set, and belongs to the Algorithm the tree was
-// hashed with; a zero-padding node holds no value at all, since its root
-// depends on the hash. Whatever hashes a tree or reads a root from it brings
-// the Algorithm along (see hashing).
+// A node knows nothing about the hash of its tree. Its value is one chunk of
+// the tree's Algorithm, held outside the node: the node points at it, and
+// whatever reads it brings the chunk size along (see hashing). A branch has no
+// value until it is hashed, and the value belongs to the Algorithm the tree
+// was hashed with; a zero-padding node holds none at all, since its root
+// depends on the hash.
 //
-// isVisited is scheduling state owned by the finalization walk: set while the
-// node waits in a pending hash batch, cleared when its value is written.
+// A node is its three pointers and nothing else, so what else there is to
+// say about one is said through them: a branch that waits in a finalization
+// batch has the value pending, a zero-padding node is one of emptyNodes, where
+// its place is the depth of the zero subtree it stands for, and a padding
+// node that keeps a root of its own has rooted as its left child.
 type node struct {
-	left      *node    // Left child node (nil for leaves)
-	right     *node    // Right child node (nil for leaves)
-	value     [32]byte // Leaf data or cached branch hash, valid iff hasValue
-	hasValue  bool     // True once value holds the leaf data or branch hash
-	isEmpty   bool     // True if this is a zero-padding node
-	isVisited bool     // True while pending in a finalization batch
-	depth     uint8    // Depth of the zero subtree a zero-padding node stands for
+	left  *node // Left child node (nil for leaves)
+	right *node // Right child node (nil for leaves)
+	value *byte // Leaf data or cached branch hash of one chunk, nil while there is none
 }
+
+// pending is the value of a branch while it waits in a finalization batch.
+// It is scheduling state owned by the finalization walk, which replaces it
+// with the hash or takes it away again.
+var pending byte
+
+// rooted is the left child of a zero-padding node that keeps a root of its
+// own in place of a depth, and has nothing below it.
+var rooted node
 
 // emptyNodes are the zero-padding nodes, one per depth. They carry no value,
 // so every tree of every hash shares them.
-var emptyNodes = func() (nodes [65]node) {
-	for depth := range nodes {
-		nodes[depth] = node{isEmpty: true, depth: uint8(depth)}
+var emptyNodes [65]node
+
+// hashed reports whether the node holds a value: leaf data or a branch hash.
+func (n *node) hashed() bool {
+	return n.value != nil && n.value != &pending
+}
+
+// isLeaf reports whether the node has no children.
+func (n *node) isLeaf() bool {
+	return n.right == nil && (n.left == nil || n.left == &rooted)
+}
+
+// padding reports whether the node is a zero-padding node, and the depth of
+// the zero subtree it stands for. A padding node that keeps a root of its own
+// stands for no depth.
+func (n *node) padding() (depth int, ok bool) {
+	if off := uintptr(unsafe.Pointer(n)) - uintptr(unsafe.Pointer(&emptyNodes[0])); off < unsafe.Sizeof(emptyNodes) {
+		return int(off / unsafe.Sizeof(node{})), true
 	}
-	return nodes
-}()
+	return 0, n.left == &rooted
+}
 
 // emptyNode returns the zero-padding node of the given depth.
 func emptyNode(depth int) *node {
@@ -187,12 +212,18 @@ func emptyNode(depth int) *node {
 }
 
 // hashing is what one operation hashes a tree with, or reads its roots with:
-// the function and the zero subtree roots of the tree's Algorithm. It is
-// resolved once per operation and is the only way a hash or a zero subtree
-// root enters this package.
+// the function, the chunk size and the zero subtree roots of the tree's
+// Algorithm. It is resolved once per operation and is the only way a hash, a
+// chunk size or a zero subtree root enters this package.
 type hashing struct {
-	fn   hasher.HashFn
-	zero *[65][32]byte
+	fn hasher.HashFn
+	// zero holds the zero subtree roots, one chunk per depth.
+	zero  []byte
+	chunk int
+	// slab is memory for the values the operation writes into nodes: every
+	// value is one chunk of it, so the nodes hashed together share an
+	// allocation.
+	slab []byte
 	// err is why the Algorithm has no zero subtree roots: nothing is hashed
 	// or read with it then.
 	err error
@@ -200,19 +231,50 @@ type hashing struct {
 
 // hashingOf returns the hashing of the given Algorithm.
 func hashingOf(alg *hasher.Algorithm) hashing {
-	fn, zero, err := zerohash.Hashing(alg)
+	fn, zero, chunk, err := zerohash.Hashing(alg)
 
-	return hashing{fn: fn, zero: zero, err: err}
+	return hashing{fn: fn, zero: zero, chunk: chunk, err: err}
 }
 
 // value returns the value of a node that holds one or needs none computed: a
 // leaf, a hashed branch, or a zero-padding node, whose value is the zero
-// subtree root of its depth.
-func (h *hashing) value(n *node) *[32]byte {
-	if n.isEmpty && !n.hasValue {
-		return &h.zero[n.depth]
+// subtree root of its depth. The node is one of a tree of the hashing's
+// Algorithm, so its value is one chunk of that size.
+func (h *hashing) value(n *node) []byte {
+	if n.hashed() {
+		return unsafe.Slice(n.value, h.chunk)
 	}
-	return &n.value
+	depth, _ := n.padding()
+	return h.zero[depth*h.chunk:][:h.chunk]
+}
+
+// reserve makes room for the values of count nodes in one allocation.
+func (h *hashing) reserve(count int) {
+	if len(h.slab) < count*h.chunk {
+		h.slab = make([]byte, count*h.chunk)
+	}
+}
+
+// setValue gives n a copy of value, one chunk, as its value.
+func (h *hashing) setValue(n *node, value []byte) {
+	if len(h.slab) < h.chunk {
+		h.slab = make([]byte, h.chunk)
+	}
+	copyChunk(h.slab[:h.chunk], value)
+	n.value = &h.slab[0]
+	h.slab = h.slab[h.chunk:]
+}
+
+// copyChunk copies one chunk from src to dst, which are of the same length.
+// A chunk of sszutils.DefaultChunkSize bytes is moved through a local array,
+// which takes no call.
+func copyChunk(dst, src []byte) {
+	if len(src) == sszutils.DefaultChunkSize {
+		moved := [sszutils.DefaultChunkSize]byte(src)
+		*(*[sszutils.DefaultChunkSize]byte)(dst) = moved
+		return
+	}
+	copy(dst, src)
 }
 
 // errMalformedTree is the finalization failure a tree's own shape causes: a
@@ -235,16 +297,16 @@ func (n *node) show(h *hashing, depth, maxDepth, index int) {
 	// Always print the index first
 	printNode(fmt.Sprintf("INDEX: %d\n", index))
 
-	if n.left != nil || n.right != nil {
+	if !n.isLeaf() {
 		// Branch node - show hash
-		printNode("HASH: " + hex.EncodeToString(h.value(n)[:]) + "\n")
+		printNode("HASH: " + hex.EncodeToString(h.value(n)) + "\n")
 	} else {
 		// Leaf node - show value only (no hash for leaves)
-		printNode("VALUE: " + hex.EncodeToString(h.value(n)[:]) + "\n")
+		printNode("VALUE: " + hex.EncodeToString(h.value(n)) + "\n")
 	}
 
-	if n.isEmpty {
-		printNode("EMPTY: true (depth: " + strconv.Itoa(int(n.depth)) + ")\n")
+	if zeroDepth, empty := n.padding(); empty {
+		printNode("EMPTY: true (depth: " + strconv.Itoa(zeroDepth) + ")\n")
 	}
 
 	if maxDepth > 0 {
@@ -255,7 +317,7 @@ func (n *node) show(h *hashing, depth, maxDepth, index int) {
 		}
 	}
 
-	if n.left != nil {
+	if n.left != nil && !n.isLeaf() {
 		printNode("LEFT: \n")
 		n.left.show(h, depth+1, maxDepth, index*2) // Left child index = parent * 2
 	}
@@ -265,18 +327,13 @@ func (n *node) show(h *hashing, depth, maxDepth, index int) {
 	}
 }
 
-// newLeaf initializes a leaf node from up to 32 bytes of value, zero padded.
-// A leaf built from a value is data, never padding, whatever the value.
-func newLeaf(value []byte) *node {
-	n := new(node)
-	initLeaf(n, value)
-	return n
-}
-
-// initLeaf turns the zero node n into a leaf of value, as newLeaf does.
-func initLeaf(n *node, value []byte) {
-	n.hasValue = true
-	copy(n.value[:], value)
+// newLeaf initializes a leaf node of a tree of the given chunk size from up
+// to one chunk of value, zero padded. A leaf built from a value is data, never
+// padding, whatever the value.
+func newLeaf(value []byte, chunk int) *node {
+	buf := make([]byte, chunk)
+	copy(buf, value)
+	return &node{value: &buf[0]}
 }
 
 // newBranch initializes a branch node.
@@ -502,7 +559,7 @@ func treeFromNodesProgressiveImpl(leaves []*node, depth int) (*node, error) {
 // leaf reaches the root and no two values that differ share one. The walkers
 // reduce through this so a refused scope still produces the root they agree on;
 // the exported form above refuses the limit instead.
-func treeFromNodesWithMixin64(leaves []*node, num, limit uint64) (*node, error) {
+func treeFromNodesWithMixin64(leaves []*node, num, limit uint64, chunk int) (*node, error) {
 	count := uint64(len(leaves))
 	if limit == 0 {
 		// No limit: the tree is exactly as deep as the leaves require.
@@ -520,33 +577,33 @@ func treeFromNodesWithMixin64(leaves []*node, num, limit uint64) (*node, error) 
 	}
 
 	// Mixin len
-	countLeaf := leafFromUint64(num)
+	countLeaf := leafFromUint64(num, chunk)
 	node := newBranch(mainTree, countLeaf)
 	return node, nil
 }
 
 // treeFromNodesProgressiveWithMixin64 constructs a progressive tree from
 // leaf nodes and mixes in num.
-func treeFromNodesProgressiveWithMixin64(leaves []*node, num uint64) (*node, error) {
+func treeFromNodesProgressiveWithMixin64(leaves []*node, num uint64, chunk int) (*node, error) {
 	mainTree, err := treeFromNodesProgressive(leaves)
 	if err != nil {
 		return nil, err
 	}
 
-	countLeaf := leafFromUint64(num)
+	countLeaf := leafFromUint64(num, chunk)
 	node := newBranch(mainTree, countLeaf)
 	return node, nil
 }
 
 // treeFromNodesProgressiveWithActiveFields constructs a progressive tree from
 // leaf nodes and mixes in an active-fields bitvector.
-func treeFromNodesProgressiveWithActiveFields(leaves []*node, activeFields []byte) (*node, error) {
+func treeFromNodesProgressiveWithActiveFields(leaves []*node, activeFields []byte, chunk int) (*node, error) {
 	mainTree, err := treeFromNodesProgressive(leaves)
 	if err != nil {
 		return nil, err
 	}
 
-	activeFieldsLeaf, err := activeFieldsNode(activeFields)
+	activeFieldsLeaf, err := activeFieldsNode(activeFields, chunk)
 	if err != nil {
 		return nil, err
 	}
@@ -556,21 +613,17 @@ func treeFromNodesProgressiveWithActiveFields(leaves []*node, activeFields []byt
 }
 
 // activeFieldsNode turns an active-fields bitvector into the single node that is
-// mixed in beside the tree, as hasher.Hasher does: up to 256 bits are one chunk,
-// and a wider bitvector is merkleized to its root first so the fields past the
-// first chunk still reach the tree.
-func activeFieldsNode(activeFields []byte) (*node, error) {
-	if len(activeFields) <= 32 {
-		return leafFromBytes(activeFields), nil
+// mixed in beside the tree, as hasher.Hasher does: a bitvector of up to one
+// chunk is that chunk, and a wider one is merkleized to its root first so the
+// fields past the first chunk still reach the tree.
+func activeFieldsNode(activeFields []byte, chunk int) (*node, error) {
+	if len(activeFields) <= chunk {
+		return newLeaf(activeFields, chunk), nil
 	}
 
-	chunks := make([]*node, 0, (len(activeFields)+31)/32)
-	for off := 0; off < len(activeFields); off += 32 {
-		end := off + 32
-		if end > len(activeFields) {
-			end = len(activeFields)
-		}
-		chunks = append(chunks, leafFromBytes(activeFields[off:end]))
+	chunks := make([]*node, 0, (len(activeFields)+chunk-1)/chunk)
+	for off := 0; off < len(activeFields); off += chunk {
+		chunks = append(chunks, newLeaf(activeFields[off:min(off+chunk, len(activeFields))], chunk))
 	}
 
 	return treeFromNodesToDepthFn(chunks, chunkLimitDepth(uint64(len(chunks))))
@@ -582,10 +635,11 @@ func activeFieldsNode(activeFields []byte) (*node, error) {
 // it, and for an empty node that carries a root of its own instead of a
 // depth.
 func emptyChild(n *node) (*node, bool) {
-	if n.hasValue || n.depth == 0 {
+	depth, _ := n.padding()
+	if n.hashed() || depth == 0 {
 		return nil, false
 	}
-	return emptyNode(int(n.depth) - 1), true
+	return emptyNode(depth - 1), true
 }
 
 // get fetches the node with the given generalized index.
@@ -596,7 +650,7 @@ func (n *node) get(index int) (*node, error) {
 	pathLen := getPathLength(index)
 	cur := n
 	for i := pathLen - 1; i >= 0; i-- {
-		if cur.isEmpty {
+		if _, empty := cur.padding(); empty {
 			// Descending into a zero-padding subtree: synthesize the zero
 			// subtree one level down so spec-valid gindices under the padding
 			// (proof-of-emptiness) resolve instead of failing.
@@ -637,21 +691,23 @@ const finalizeBatchPairs = 1024
 // count for balanced trees.
 type finalizeScratch struct {
 	pending [][]*node
-	buf     []byte // finalizeBatchPairs*64 bytes, lazily allocated on first flush
+	buf     []byte // finalizeBatchPairs pairs of chunks, allocated on the first flush that needs them
 }
 
 var finalizeScratchPool = sync.Pool{
 	New: func() any { return new(finalizeScratch) },
 }
 
-// release clears the isVisited scheduling flag on every node still pending
-// (batches only stay pending when finalization aborted), drops all node
+// release takes the pending mark off every node still pending (batches only
+// stay pending when finalization aborted), drops all node
 // references (a pooled scratch must not pin a tree) and returns the scratch
 // to the pool, keeping slice capacities.
 func (s *finalizeScratch) release() {
 	for i := range s.pending {
 		for _, node := range s.pending[i] {
-			node.isVisited = false
+			if node.value == &pending {
+				node.value = nil
+			}
 		}
 		clear(s.pending[i])
 		s.pending[i] = s.pending[i][:0]
@@ -668,7 +724,7 @@ func (s *finalizeScratch) release() {
 // returned; values are only written from successful hashes, so the tree
 // stays consistent and a later finalize resumes from the cached values.
 //
-// A node met again while it is still pending (isVisited) means the tree is
+// A node met again while it is still pending means the tree is
 // a DAG of shared subtrees: all pending batches flush on the spot, which
 // hashes the shared node once and caches its value, and the walk continues
 // batching the rest of the tree against that cache. Flushing mid-walk is
@@ -680,7 +736,7 @@ func (n *node) finalize(h *hashing) error {
 		return h.err
 	}
 	// A cached root value certifies the whole subtree is finalized.
-	if n == nil || n.hasValue || (n.left == nil && n.right == nil) {
+	if n == nil || n.hashed() || n.isLeaf() {
 		return nil
 	}
 
@@ -701,8 +757,8 @@ func (n *node) finalize(h *hashing) error {
 			if len(batch) == 0 {
 				continue
 			}
-			if scratch.buf == nil {
-				scratch.buf = make([]byte, finalizeBatchPairs*64)
+			if len(scratch.buf) < finalizeBatchPairs*2*h.chunk {
+				scratch.buf = make([]byte, finalizeBatchPairs*2*h.chunk)
 			}
 			if err := hashBatch(batch, scratch.buf, h); err != nil {
 				hashErr = err
@@ -718,21 +774,21 @@ func (n *node) finalize(h *hashing) error {
 	// are re-checked after each child recursion to unwind without batching.
 	var walk func(node *node, depth int)
 	walk = func(node *node, depth int) {
-		if node.hasValue || (node.left == nil && node.right == nil) {
+		if node.hashed() || node.isLeaf() {
 			return
 		}
-		if node.isVisited {
+		if node.value == &pending {
 			// The node is pending in a batch: the tree is a DAG sharing this
 			// subtree. Flushing everything hashes it once and caches its
 			// value; the walk continues batching against the cache.
 			flushFrom(0)
-			if hashErr != nil || node.hasValue {
+			if hashErr != nil || node.hashed() {
 				return
 			}
-			// The flush did not produce a value, so the flag is stale (the
+			// The flush did not produce a value, so the mark is stale (the
 			// node is not pending in any batch): scrub it and walk the
 			// subtree normally.
-			node.isVisited = false
+			node.value = nil
 		}
 		if node.left == nil || node.right == nil {
 			malformed = true
@@ -749,7 +805,7 @@ func (n *node) finalize(h *hashing) error {
 		}
 
 		total++
-		node.isVisited = true
+		node.value = &pending
 		for len(scratch.pending) <= depth {
 			scratch.pending = append(scratch.pending, nil)
 		}
@@ -768,6 +824,7 @@ func (n *node) finalize(h *hashing) error {
 	case total < finalizeThreshold:
 		// Small trees hash recursively: batch setup costs more than the
 		// vectorized backend saves.
+		h.reserve(total)
 		return hashNodeFn(n, h)
 	default:
 		flushFrom(0)
@@ -785,7 +842,7 @@ func hashNodeFn(n *node, h *hashing) error {
 	if n == nil {
 		return fmt.Errorf("%w: nil node", errMalformedTree)
 	}
-	if n.hasValue || (n.left == nil && n.right == nil) {
+	if n.hashed() || n.isLeaf() {
 		return nil
 	}
 	if n.left == nil || n.right == nil {
@@ -799,35 +856,40 @@ func hashNodeFn(n *node, h *hashing) error {
 		return err
 	}
 
-	var pair [64]byte
-	copy(pair[:32], h.value(n.left)[:])
-	copy(pair[32:], h.value(n.right)[:])
-	if err := h.fn(pair[:32], pair[:]); err != nil {
+	c := h.chunk
+	var stack [128]byte
+	pair := stack[:]
+	if 2*c > len(stack) {
+		pair = make([]byte, 2*c)
+	}
+	copy(pair[:c], h.value(n.left))
+	copy(pair[c:2*c], h.value(n.right))
+	if err := h.fn(pair[:c], pair[:2*c]); err != nil {
 		return err
 	}
-	copy(n.value[:], pair[:32])
-	n.hasValue = true
-	n.isVisited = false
+	h.setValue(n, pair[:c])
 	return nil
 }
 
 // hashBatch gathers the sibling pairs of batch into buf, compresses them in
 // place through one fn call (the output overwrites the front of the gathered
-// input), and scatters the results into the nodes, marking each node hashed
-// and no longer pending. buf must hold len(batch) 64-byte pairs.
+// input), and scatters the results into the nodes, which are hashed and no
+// longer pending then. buf must hold len(batch) pairs of chunks.
 func hashBatch(batch []*node, buf []byte, h *hashing) error {
+	c := h.chunk
 	for i, node := range batch {
-		off := i * 64
-		copy(buf[off:off+32], h.value(node.left)[:])
-		copy(buf[off+32:off+64], h.value(node.right)[:])
+		off := i * 2 * c
+		copyChunk(buf[off:off+c], h.value(node.left))
+		copyChunk(buf[off+c:off+2*c], h.value(node.right))
 	}
-	if err := h.fn(buf[:len(batch)*32], buf[:len(batch)*64]); err != nil {
+	// The hashes are written where they stay: the nodes of a batch share
+	// one allocation, of which each takes its chunk.
+	values := make([]byte, len(batch)*c)
+	if err := h.fn(values, buf[:len(batch)*2*c]); err != nil {
 		return err
 	}
 	for i, node := range batch {
-		copy(node.value[:], buf[i*32:(i+1)*32])
-		node.hasValue = true
-		node.isVisited = false
+		node.value = &values[i*c]
 	}
 	return nil
 }
@@ -838,10 +900,10 @@ func hashBatch(batch []*node, buf []byte, h *hashing) error {
 // because a child is missing); the error-reporting paths run through
 // finalize instead.
 func nodeValue(n *node, h *hashing) []byte {
-	if n == nil || (!n.hasValue && (n.left != nil || n.right != nil)) {
+	if n == nil || (!n.hashed() && !n.isLeaf()) {
 		panic("Tree incomplete")
 	}
-	return h.value(n)[:]
+	return h.value(n)
 }
 
 // prove returns the leaf and the sibling hashes for the given generalized
@@ -860,8 +922,9 @@ func (n *node) prove(h *hashing, index int) (*Proof, error) {
 	cur := n
 	for i := pathLen - 1; i >= 0; i-- {
 		var siblingHash []byte
+		_, empty := cur.padding()
 		switch {
-		case cur.isEmpty:
+		case empty:
 			// Zero-padding subtree: both children are the same zero subtree, so
 			// the sibling hash is the zero hash at that level. Synthesizing it
 			// lets spec-valid gindices under the padding be proven.
@@ -869,7 +932,7 @@ func (n *node) prove(h *hashing, index int) (*Proof, error) {
 			if !ok {
 				return nil, errors.New("Node not found in tree")
 			}
-			siblingHash = h.value(child)[:]
+			siblingHash = h.value(child)
 			cur = child
 		case getPosAtLevel(index, i):
 			if cur.left == nil {
@@ -942,28 +1005,43 @@ func (n *node) proveMulti(h *hashing, indices []int) (*Multiproof, error) {
 	return proof, nil
 }
 
-// leafFromUint64 creates a leaf from a uint64 value, encoded as little-endian
-// in the first 8 bytes.
-func leafFromUint64(i uint64) *node {
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], i)
-	return newLeaf(buf[:])
+// newLeaves makes count leaves of the given chunk size with the values
+// value(i), as one block of nodes and one block of values: a leaf held on its
+// own keeps both blocks alive, as the leaves of a Wrapper region do.
+func newLeaves(count, chunk int, value func(i int) []byte) []*node {
+	leaves := make([]*node, count)
+	block := make([]node, count)
+	values := make([]byte, count*chunk)
+	for i := range leaves {
+		v := values[i*chunk : (i+1)*chunk]
+		copy(v, value(i))
+		block[i].value = &v[0]
+		leaves[i] = &block[i]
+	}
+	return leaves
 }
 
-// leafFromBytes creates a node from a byte slice: a single leaf for up to 32
-// bytes, and a subtree over its 32-byte chunks for a longer slice.
-func leafFromBytes(b []byte) *node {
+// leafFromUint64 creates a leaf of a tree of the given chunk size from a
+// uint64 value, encoded as little-endian in the first 8 bytes.
+func leafFromUint64(i uint64, chunk int) *node {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], i)
+	return newLeaf(buf[:], chunk)
+}
+
+// leafFromBytes creates a node of a tree of the given chunk size from a byte
+// slice: a single leaf for up to one chunk, and a subtree over its chunks for
+// a longer slice.
+func leafFromBytes(b []byte, chunk int) *node {
 	l := len(b)
-	if l <= 32 {
-		return newLeaf(b)
+	if l <= chunk {
+		return newLeaf(b, chunk)
 	}
 
-	numChunks := (l + 31) / 32
-	leaves := make([]*node, numChunks)
-	for i := range leaves {
-		start := i * 32
-		leaves[i] = newLeaf(b[start:min(start+32, l)])
-	}
+	numChunks := (l + chunk - 1) / chunk
+	leaves := newLeaves(numChunks, chunk, func(i int) []byte {
+		return b[i*chunk : min((i+1)*chunk, l)]
+	})
 
 	// limit is a power of two, so treeFromNodes never returns an error here.
 	root, _ := treeFromNodes(leaves, int(sszutils.NextPowerOfTwo(uint64(numChunks))))

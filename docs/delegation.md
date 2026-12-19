@@ -81,7 +81,10 @@ into the decoder buffer, or written to the encoder's scratch buffer, and the
 child's buffer method runs on it.
 
 Generated hash code takes the static surface of a child through
-`HashTreeRootWith(hh)`, which hashes into the walker. An argument-less
+`HashTreeRootWith(hh)`, which hashes into the walker. A method over a walker
+interface without `ChunkSize()` lays out 32-byte chunks: both engines call it
+with a walker of 32-byte chunks and fail with `ErrChunkSizeMismatch` under a
+walker of another chunk size. An argument-less
 `HashTreeRoot()` returns the root without the tree below it, so a child that
 offers it next to `HashTreeRootWithDyn(ds, hh)` is hashed through the latter,
 and a tree built by generated code keeps the nodes of the child. A static
