@@ -18,7 +18,7 @@ Dynamic SSZ is a production-ready Go library for [SSZ](https://github.com/ethere
 - **⚡ Reflection-Based Processing** — works instantly with any SSZ-compatible type, no code generation required
 - **🏗️ Code Generation** — static SSZ methods via the `dynssz-gen` CLI or programmatic API (2-3x faster than reflection), configurable through flags or YAML config files
 - **📡 Streaming Support** — memory-efficient encoding/decoding directly to/from `io.Reader`/`io.Writer` for large objects
-- **🌲 Accelerated Hashing** — SIMD-accelerated hash tree roots via [hashtree](https://github.com/prysmaticlabs/hashtree) bindings, with a pure-Go fallback (`nohashtree` build tag), and opt-in background subtree reduction (`WithAsyncHashing`) for large objects
+- **🌲 Accelerated Hashing** — SIMD-accelerated hash tree roots via [hashtree](https://github.com/prysmaticlabs/hashtree) bindings, with a pure-Go fallback where cgo is off (`CGO_ENABLED=0`) or hashtree does not support the platform or CPU, and opt-in background subtree reduction (`WithAsyncHashing`) for large objects
 - **#️⃣ Hash Algorithms** — merkleize with SHA-256 or with any other hash, chosen per call (`WithHashAlgorithm`), per instance or per type, so values from both sides of a hash-changing fork are hashed side by side
 - **🔄 fastssz Hybrid** — automatically delegates to existing fastssz methods where types have no dynamic sizing, for optimal efficiency
 
@@ -167,6 +167,7 @@ Check out the [examples](examples/) directory for standalone, CI-tested example 
 - [custom-types](examples/custom-types/) — custom specifications and dynamic expressions
 - [fork-views](examples/fork-views/) — one fork-agnostic type with per-fork SSZ schemas via views, plus view-only code generation
 - [htr-caching](examples/htr-caching/) — application-level hash-tree-root caching on a large validator registry via the `DynamicHashRoot` delegation hook
+- [keccak320](examples/keccak320/) — a hash algorithm of another chunk size: register keccak320, compute 40-byte hash tree roots and verify a proof of 40-byte hashes
 - [merkle-proofs](examples/merkle-proofs/) — Merkle tree construction, generalized-index proofs into nested lists, multiproofs and standalone verification
 - [progressive-merkleization](examples/progressive-merkleization/) — progressive lists, bitlists, and containers (EIP-7916/EIP-7495)
 - [streaming](examples/streaming/) — stream SSZ to/from files and network connections without buffering the full payload

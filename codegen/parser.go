@@ -31,9 +31,10 @@ var (
 )
 
 const (
-	pkgPathBig              = "math/big"
-	typeNameExternalInt     = "Int"
-	typeNameHashWalkerParam = "HashWalkerParam"
+	pkgPathBig               = "math/big"
+	typeNameExternalInt      = "Int"
+	typeNameHashWalkerParam  = "HashWalkerParam"
+	typeNameSizedWalkerParam = "SizedWalkerParam"
 )
 
 // hashWalkerMethods lists the methods of sszutils.HashWalker by name with their
@@ -51,12 +52,14 @@ var hashWalkerMethods = map[string]string{
 	"AppendUint32":                         "func(uint32)()",
 	"AppendUint64":                         "func(uint64)()",
 	"AppendUint8":                          "func(uint8)()",
+	"ChunkSize":                            "func()(int)",
 	"Collapse":                             "func()()",
 	"CurrentIndex":                         "func()(int)",
 	"FillUpTo32":                           "func()()",
 	"Hash":                                 "func()([]uint8)",
 	"HashErr":                              "func()(error)",
 	"HashRoot":                             "func()([32]uint8,error)",
+	"HashRootTo":                           "func([]uint8)([]uint8,error)",
 	"Index":                                "func()(int)",
 	"Merkleize":                            "func(int)()",
 	"MerkleizeProgressive":                 "func(int)()",
@@ -609,6 +612,11 @@ func (p *Parser) detectCompatFlags(desc *ssztypes.TypeDescriptor, originalType, 
 	}
 	if p.getHashTreeRootWithCompatibility(originalType) || p.getHashTreeRootWithCompatibility(otherType) {
 		desc.SszCompatFlags |= ssztypes.SszCompatFlagFastsszHashRootWith
+		// A method cannot lay out chunks of a size its walker interface does
+		// not report.
+		if !p.getSizedHashTreeRootWithCompatibility(originalType) && !p.getSizedHashTreeRootWithCompatibility(otherType) {
+			desc.SszCompatFlags |= ssztypes.SszCompatFlagFixedChunkHashRootWith
+		}
 	}
 
 	// Check for dynamic interface implementations
@@ -1167,13 +1175,17 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 					desc.SszTypeFlags |= ssztypes.SszTypeFlagHasSizeExpr
 				}
 			case "false":
-				desc.SszTypeFlags |= ssztypes.SszTypeFlagIsDynamic
+				// A delegated type is not traversed, so what a size or limit
+				// below it takes from the spec is not seen. It is treated as
+				// carrying a spec expression, and the types that hold it are
+				// not served by a static method that baked the values in.
+				desc.SszTypeFlags |= ssztypes.SszTypeFlagIsDynamic | ssztypes.SszTypeFlagHasMaxExpr
 			default:
 				return nil, fmt.Errorf("invalid ssz-static value %q for type %v (must be \"true\" or \"false\")", staticStr, originalType)
 			}
 			p.detectCompatFlags(desc, originalType, innerDataType, innerSchemaType)
 			// Delegate through the spec-aware dynamic methods, not the fastssz ones.
-			desc.SszCompatFlags &^= ssztypes.SszCompatFlagFastsszSurface | ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
+			desc.SszCompatFlags &^= ssztypes.SszCompatFlagFastsszSurface | ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith | ssztypes.SszCompatFlagFixedChunkHashRootWith
 			desc.SszTypeFlags |= customSpecFlags(desc)
 			// A shallow descriptor must not be cached as the type's full descriptor.
 			if cacheable {
@@ -1625,7 +1637,8 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 			ssztypes.SszCompatFlagDynamicDecoder |
 			ssztypes.SszCompatFlagFastsszSurface |
 			ssztypes.SszCompatFlagFastsszHashRoot |
-			ssztypes.SszCompatFlagFastsszHashRootWith
+			ssztypes.SszCompatFlagFastsszHashRootWith |
+			ssztypes.SszCompatFlagFixedChunkHashRootWith
 	}
 
 	// Optional and optional-list reshape the encoding around the inner type
@@ -1641,7 +1654,8 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 			ssztypes.SszCompatFlagDynamicDecoder |
 			ssztypes.SszCompatFlagFastsszSurface |
 			ssztypes.SszCompatFlagFastsszHashRoot |
-			ssztypes.SszCompatFlagFastsszHashRootWith
+			ssztypes.SszCompatFlagFastsszHashRootWith |
+			ssztypes.SszCompatFlagFixedChunkHashRootWith
 	}
 
 	// Per the SSZ spec, containers (including progressive containers) must have
@@ -2784,6 +2798,13 @@ func (p *Parser) getHashTreeRootWithCompatibility(typ types.Type) bool {
 	return p.hasMethodWithSignature(methodSet, "HashTreeRootWith", []string{typeNameHashWalkerParam}, []string{"error"})
 }
 
+// getSizedHashTreeRootWithCompatibility reports whether the type has a
+// HashTreeRootWith method whose walker interface has the ChunkSize method.
+func (p *Parser) getSizedHashTreeRootWithCompatibility(typ types.Type) bool {
+	methodSet := types.NewMethodSet(typ)
+	return p.hasMethodWithSignature(methodSet, "HashTreeRootWith", []string{typeNameSizedWalkerParam}, []string{"error"})
+}
+
 func (p *Parser) getDynamicMarshalerCompatibility(typ types.Type) bool {
 	// Check if type has MarshalSSZDyn method
 	methodSet := types.NewMethodSet(typ)
@@ -2940,6 +2961,17 @@ func (p *Parser) typeMatches(typ types.Type, expectedTypeStr string) bool {
 			}
 		}
 		return true
+	case typeNameSizedWalkerParam:
+		iface, ok := typ.Underlying().(*types.Interface)
+		if !ok || !p.typeMatches(typ, typeNameHashWalkerParam) {
+			return false
+		}
+		for i := range iface.NumMethods() {
+			if iface.Method(i).Name() == "ChunkSize" {
+				return true
+			}
+		}
+		return false
 	case typeNameByteSlice:
 		if slice, ok := typ.(*types.Slice); ok {
 			if basic, ok := types.Unalias(slice.Elem()).(*types.Basic); ok {

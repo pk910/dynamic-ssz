@@ -3882,6 +3882,114 @@ func TestShallowFloorFrontEndParity(t *testing.T) {
 	}
 }
 
+// Types of this package shaped like SpecPairHolder and SpecPairHolderParent,
+// for the reflect front end.
+type (
+	reflectSpecPairHolder struct {
+		A    uint64
+		Elem *tests.SpecPairElem
+	}
+	reflectSpecPairHolderParent struct {
+		X      uint64
+		Holder *reflectSpecPairHolder
+	}
+)
+
+// A variable-size type described without its subtree may take sizes and
+// limits from the spec, so both front ends describe it as carrying a spec
+// expression. A type that holds it only through a child of the same run is
+// then not served by that child's static methods, which run under the global
+// specs: every spec-aware method of the parent passes its spec set on.
+func TestDelegatedDynamicChildKeepsSpecSet(t *testing.T) {
+	scope := loadTestsPackage(t).Types.Scope()
+	lookup := func(name string) types.Type {
+		obj := scope.Lookup(name)
+		if obj == nil {
+			t.Fatalf("%s not found", name)
+		}
+		return obj.Type()
+	}
+	elem := types.NewPointer(lookup("SpecPairElem"))
+	if !NewParser().fullyDelegatesSSZ(elem) {
+		t.Skip("generated code not present; SpecPairElem delegates nothing")
+	}
+	resolver := func(t types.Type) string {
+		if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		if named, ok := types.Unalias(t).(*types.Named); ok && named.Obj().Name() == "SpecPairElem" {
+			tag, _ := sszutils.LookupAnnotation(reflect.TypeFor[tests.SpecPairElem]())
+			return tag
+		}
+		return ""
+	}
+
+	p := NewParser()
+	p.AnnotationResolver = resolver
+	parsed, err := p.GetTypeDescriptor(elem, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("parser: %v", err)
+	}
+	generating := ssztypes.NewTypeCache(nil)
+	generating.DisableSpecResolution()
+	cached, err := generating.GetTypeDescriptor(reflect.TypeFor[*tests.SpecPairElem](), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("type cache: %v", err)
+	}
+	if parsed.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr == 0 || cached.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr == 0 {
+		t.Fatalf("spec expression flag: parser %v, type cache %v, want it on both",
+			parsed.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr != 0, cached.SszTypeFlags&ssztypes.SszTypeFlagHasMaxExpr != 0)
+	}
+
+	check := func(t *testing.T, code, parent string) {
+		t.Helper()
+		for _, method := range []string{
+			"MarshalSSZDyn(ds sszutils.DynamicSpecs, ",
+			"UnmarshalSSZDyn(ds sszutils.DynamicSpecs, ",
+			"SizeSSZDyn(ds sszutils.DynamicSpecs)",
+			"HashTreeRootWithDyn(ds sszutils.DynamicSpecs, ",
+		} {
+			if want := "func (t *" + parent + ") " + method; !strings.Contains(code, want) {
+				t.Errorf("generated code lacks %q: the method drops its spec set", want)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts []CodeGeneratorOption
+	}{
+		{"default", nil},
+		{"legacy", []CodeGeneratorOption{WithCreateLegacyFn()}},
+	} {
+		t.Run("go/types/"+tc.name, func(t *testing.T) {
+			cg := NewCodeGenerator(nil)
+			cg.SetAnnotationResolver(resolver)
+			cg.BuildFile("gen_holder.go", append(tc.opts,
+				WithGoTypesType(lookup("SpecPairHolder")),
+				WithGoTypesType(lookup("SpecPairHolderParent")),
+			)...)
+			files, err := cg.GenerateToMap()
+			if err != nil {
+				t.Fatalf("GenerateToMap failed: %v", err)
+			}
+			check(t, files["gen_holder.go"], "SpecPairHolderParent")
+		})
+		t.Run("reflect/"+tc.name, func(t *testing.T) {
+			cg := NewCodeGenerator(nil)
+			cg.BuildFile("gen_holder.go", append(tc.opts,
+				WithReflectType(reflect.TypeFor[reflectSpecPairHolder]()),
+				WithReflectType(reflect.TypeFor[reflectSpecPairHolderParent]()),
+			)...)
+			files, err := cg.GenerateToMap()
+			if err != nil {
+				t.Fatalf("GenerateToMap failed: %v", err)
+			}
+			check(t, files["gen_holder.go"], "reflectSpecPairHolderParent")
+		})
+	}
+}
+
 // The spec expressions of a type are resolved by one buildDynSSZSpecSet
 // method, each once, and every method that uses one fetches the resolved set
 // on entry instead of resolving on its own. A type without dynamic
@@ -4301,5 +4409,74 @@ func TestParserSameRunCustomDescriptorFlags(t *testing.T) {
 				t.Errorf("flags %v when requested first, %v after %v; want equal and %v set", alone, following, test.root, test.want)
 			}
 		})
+	}
+}
+
+// genHashDeclared declares a hash of its own for its tree.
+type genHashDeclared struct {
+	A uint64
+	B []uint16         `ssz-max:"8"`
+	C []byte           `ssz-type:"bitlist" ssz-max:"64"`
+	D []genHashElement `ssz-max:"4"`
+}
+
+type genHashElement struct{ X, Y uint64 }
+
+var _ = sszutils.Annotate[genHashDeclared](`ssz-hash:"some-hash"`)
+
+// genHashUndeclared has the layout of genHashDeclared and declares no hash.
+type genHashUndeclared struct {
+	A uint64
+	B []uint16         `ssz-max:"8"`
+	C []byte           `ssz-type:"bitlist" ssz-max:"64"`
+	D []genHashElement `ssz-max:"4"`
+}
+
+// Generated hash code names no chunk size: a packed scope names the size of
+// its values, and a chunk limit is computed for the chunk size of the walker.
+// A type that declares a hash of its own gets the root methods every type
+// gets, run on that hash.
+func TestGenerateHashCodeForAnyChunkSize(t *testing.T) {
+	generate := func(t *testing.T, typ reflect.Type) string {
+		t.Helper()
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen_test.go", WithReflectType(typ, WithCreateLegacyFn()))
+		files, err := cg.GenerateToMap()
+		if err != nil {
+			t.Fatalf("generation: %v", err)
+		}
+		return files["gen_test.go"]
+	}
+
+	declared := generate(t, reflect.TypeFor[genHashDeclared]())
+	for _, want := range []string{
+		"hh.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(2))",
+		"hh.MerkleizeWithMixin(idx, vlen, sszutils.PackedChunkLimit(hh.ChunkSize(), 8, vlen, 2))",
+		"hh.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(1))",
+		"hh.MerkleizeWithMixin(idx, size, sszutils.BitlistChunkLimit(hh.ChunkSize(), 64))",
+		"hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)\n",
+		"hh.MerkleizeWithMixin(idx, vlen, sszutils.CalculateLimit(4, vlen, 32))",
+		"func (t *genHashDeclared) HashTreeRoot() (root [32]byte, err error) {",
+		"func (t *genHashDeclared) HashTreeRootDyn(ds sszutils.DynamicSpecs) (root [32]byte, err error) {",
+	} {
+		if !strings.Contains(declared, want) {
+			t.Errorf("generated code of a type that declares a hash lacks %q", want)
+		}
+	}
+	if got := strings.Count(declared, `hasher.WithNamedHasher("some-hash", `); got != 2 {
+		t.Errorf("%d root methods run on the declared hash, want 2", got)
+	}
+	for _, unwanted := range []string{"sszutils.TreeTypePacked", "CalculateBitlistLimit", "WithDefaultHasher", "HashRootTo", "TreeRootTo(", "TreeRootDynTo("} {
+		if strings.Contains(declared, unwanted) {
+			t.Errorf("generated code of a type that declares a hash holds %q", unwanted)
+		}
+	}
+
+	undeclared := generate(t, reflect.TypeFor[genHashUndeclared]())
+	if strings.Contains(undeclared, "WithNamedHasher") {
+		t.Error("a type that declares no hash has root methods of a declared hash")
+	}
+	if got := strings.Count(undeclared, "hasher.WithDefaultHasher("); got != 2 {
+		t.Errorf("%d root methods run on the default hash, want 2", got)
 	}
 }

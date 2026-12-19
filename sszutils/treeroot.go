@@ -46,6 +46,45 @@ func CalculateBitlistLimit(maxSize uint64) uint64 {
 	return (maxSize + 255) / 256
 }
 
+// PackedChunkLimit computes the merkle tree chunk limit of a list of packed
+// basic values for chunks of chunkSize bytes, given the maximum capacity of
+// the list, its current number of items and the byte size of an item. A chunk
+// holds as many whole items as fit it, so the limit is
+// ceil(maxCapacity/floor(chunkSize/size)). For chunks of DefaultChunkSize
+// bytes it is the limit CalculateLimit computes.
+func PackedChunkLimit(chunkSize int, maxCapacity, numItems, size uint64) uint64 {
+	var limit uint64
+	if size != 0 {
+		limit = maxCapacity
+		if perChunk := uint64(chunkSize) / size; perChunk > 1 {
+			limit = maxCapacity / perChunk
+			if maxCapacity%perChunk != 0 {
+				limit++
+			}
+		}
+	}
+	if limit != 0 {
+		return limit
+	}
+	if numItems == 0 {
+		return 1
+	}
+	return numItems
+}
+
+// BitlistChunkLimit computes the merkle tree chunk limit of a bitlist with the
+// given maximum bit capacity for chunks of chunkSize bytes, as
+// ceil(maxSize/(8*chunkSize)). For chunks of DefaultChunkSize bytes it is the
+// limit CalculateBitlistLimit computes.
+func BitlistChunkLimit(chunkSize int, maxSize uint64) uint64 {
+	chunkBits := uint64(chunkSize) * 8
+	limit := maxSize / chunkBits
+	if maxSize%chunkBits != 0 {
+		limit++
+	}
+	return limit
+}
+
 // NextPowerOfTwo returns the smallest power of two greater than or equal to v.
 func NextPowerOfTwo(v uint64) uint64 {
 	v--

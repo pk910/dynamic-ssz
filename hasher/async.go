@@ -5,6 +5,8 @@ package hasher
 
 import (
 	"sync/atomic"
+
+	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
 // Async hashing offloads large, self-contained subtree reductions to
@@ -35,7 +37,7 @@ import (
 // of the reduction), which keeps the oldest entry of a full ring cheap to
 // wait on.
 const (
-	// asyncMinChunks is the minimum region width (in 32-byte chunks) worth
+	// asyncMinChunks is the minimum region width (in chunks) worth
 	// handing to a background reduction; smaller regions reduce inline.
 	asyncMinChunks = 8192
 
@@ -52,11 +54,13 @@ const (
 	// background, so the drain at finalization rarely waits.
 	asyncActiveChunks = 131072
 
-	// asyncBufSize is the size of every job input buffer. Jobs are capped
-	// at lazyFlushChunks, so all buffers are interchangeable and no other
-	// size ever needs allocating: wider regions reduce as a sequence of
-	// cap-sized jobs whose remainder carries over to the next round.
-	asyncBufSize = lazyFlushChunks * 32
+	// asyncBufSize is the size of a job input buffer of chunks of
+	// sszutils.DefaultChunkSize bytes. Jobs are capped at lazyFlushChunks, so
+	// the buffers of one chunk size are interchangeable: wider regions reduce
+	// as a sequence of cap-sized jobs whose remainder carries over to the
+	// next round. A job of larger chunks gets a buffer of its own size, which
+	// serves the smaller ones as well.
+	asyncBufSize = lazyFlushChunks * sszutils.DefaultChunkSize
 	// asyncSpareSize is the capacity job buffers are made with. A run
 	// handed to a job leaves with the array it was written in, and a job
 	// buffer becomes the hasher's (see enqueue): beyond the run itself it
@@ -186,6 +190,7 @@ type asyncJob struct {
 	done    chan struct{}
 	dstOff  int
 	outLen  int
+	chunk   int // chunk size of the hasher the job belongs to
 	tokened bool
 	// token is the buffer that goes back to the free list when the job is
 	// drained: the job's own input buffer, or, for a run that left with the
@@ -219,7 +224,7 @@ type asyncJob struct {
 // the semaphore admits no more jobs than there are runners.
 var asyncHandoff = make(chan *asyncJob, 64)
 
-// enqueueReduce hands buf[start:start+width*32] to a runner goroutine that
+// enqueueReduce hands the width chunks at buf[start:] to a runner goroutine that
 // reduces it pairwise, level by level, down to outChunks chunks, which
 // drainJobs copies to dstOff. The region is copied into an input buffer and
 // stays in place. width and outChunks must be powers of two with
@@ -228,7 +233,7 @@ func (h *Hasher) enqueueReduce(st *asyncShared, start, width, outChunks, dstOff 
 	h.enqueue(st, start, width, outChunks, dstOff, false)
 }
 
-// enqueueRun hands the run buf[start:start+width*32] to a runner goroutine
+// enqueueRun hands the run of width chunks at buf[start:] to a runner goroutine
 // that reduces it to outChunks chunks, and shrinks the buffer to a hole of
 // that size for the result, with whatever follows the run moved down behind
 // it.
@@ -285,14 +290,15 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 		}
 	}()
 
-	need := width * 32
+	chunk := h.chunk
+	need := width * chunk
 	end := start + need
 	var ok bool
 	if spare, tokened, ok = h.getJobBuf(st, need); !ok {
 		h.reduceInline(start, width, outChunks, dstOff, run)
 		return
 	}
-	if h.queuedEnd > start && h.queued.across(start, end) {
+	if h.queuedEnd > start && h.queued.across(start, end, chunk) {
 		// The hole belongs to neither side: everything queued is hashed
 		// here, and the job carries nothing.
 		h.flushQueued()
@@ -304,17 +310,18 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 	slot.st = st
 	slot.fn = h.hash
 	slot.dstOff = dstOff
-	slot.outLen = outChunks * 32
+	slot.outLen = outChunks * chunk
+	slot.chunk = chunk
 	slot.tokened = tokened
 	slot.zero = h.zero
 	slot.queuedBase = start
 	slot.queued = spare.queued
 	if h.queuedEnd > start {
-		h.queuedEnd = h.queued.carry(&slot.queued, start, end)
+		h.queuedEnd = h.queued.carry(&slot.queued, start, end, chunk)
 	}
 
 	buf := spare.buf
-	switch holeEnd, tail := start+outChunks*32, max(len(h.buf)-end, 0); {
+	switch holeEnd, tail := start+outChunks*chunk, max(len(h.buf)-end, 0); {
 	case !run:
 		slot.in = buf[:need]
 		slot.token = buf[:0]
@@ -340,7 +347,7 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 		h.buf = h.buf[:holeEnd+tail]
 	}
 
-	if end := dstOff + outChunks*32; end > h.jobMaxEnd {
+	if end := dstOff + outChunks*chunk; end > h.jobMaxEnd {
 		h.jobMaxEnd = end
 	}
 
@@ -392,10 +399,11 @@ func reduceAsyncJob(slot *asyncJob) {
 		slot.err = err
 		return
 	}
-	slot.queued.fill(in, slot.queuedBase)
-	outChunks := slot.outLen / 32
-	for w := len(in) / 32; w > outChunks; w /= 2 {
-		if err := slot.fn(in[:w/2*32], in[:w*32]); err != nil {
+	chunk := slot.chunk
+	slot.queued.fill(in, slot.queuedBase, chunk)
+	outChunks := slot.outLen / chunk
+	for w := len(in) / chunk; w > outChunks; w /= 2 {
+		if err := slot.fn(in[:w/2*chunk], in[:w*chunk]); err != nil {
 			slot.err = err
 			return
 		}
@@ -426,9 +434,9 @@ func (h *Hasher) getJobBuf(st *asyncShared, need int) (spare asyncSpare, tokened
 		select {
 		case spare := <-st.bufs:
 			if cap(spare.buf) < need {
-				// Unmaterialized token: allocate the pre-sized buffer so it
-				// joins the reuse cycle at drain.
-				spare.buf = make([]byte, max(asyncSpareSize, need))
+				// Unmaterialized token, or one of smaller chunks: allocate
+				// the pre-sized buffer so it joins the reuse cycle at drain.
+				spare.buf = make([]byte, max(asyncSpareSize, need+need/8))
 			}
 			return spare, true, true
 		default:
@@ -444,22 +452,23 @@ func (h *Hasher) getJobBuf(st *asyncShared, need int) (spare asyncSpare, tokened
 	}
 }
 
-// reduceInline does a job's work on the walking goroutine: it reduces
-// buf[start:start+width*32] in place to outChunks chunks, level by level, and
-// leaves them where the job's result would have been written.
+// reduceInline does a job's work on the walking goroutine: it reduces the
+// width chunks at buf[start:] in place to outChunks chunks, level by level,
+// and leaves them where the job's result would have been written.
 func (h *Hasher) reduceInline(start, width, outChunks, dstOff int, run bool) {
 	h.flushQueued()
-	end := start + width*32
+	chunk := h.chunk
+	end := start + width*chunk
 	for w := width; w > outChunks; w /= 2 {
-		h.setHashErr(h.hash(h.buf[start:start+w/2*32], h.buf[start:start+w*32]))
+		h.setHashErr(h.hash(h.buf[start:start+w/2*chunk], h.buf[start:start+w*chunk]))
 	}
 	if !run {
 		if dstOff != start {
-			copy(h.buf[dstOff:dstOff+outChunks*32], h.buf[start:start+outChunks*32])
+			copy(h.buf[dstOff:dstOff+outChunks*chunk], h.buf[start:start+outChunks*chunk])
 		}
 		return
 	}
-	holeEnd := start + outChunks*32
+	holeEnd := start + outChunks*chunk
 	tail := max(len(h.buf)-end, 0)
 	copy(h.buf[holeEnd:], h.buf[end:])
 	h.buf = h.buf[:holeEnd+tail]
@@ -589,7 +598,7 @@ func (h *Hasher) drainJobsOverlapping(indx int) {
 // slot carries stale counts until then — so an uncollapsed layer is only
 // compatible while nothing precedes the run at all.
 func (h *Hasher) asyncRootCompatible(layer *treeLayer, pendStart, nodeDepth int) bool {
-	before := (pendStart - h.binaryRegionStart(layer)) / 32
+	before := h.chunks(pendStart - h.binaryRegionStart(layer))
 	if !layer.collapsed {
 		return before == 0
 	}
@@ -627,7 +636,7 @@ func (h *Hasher) flushPendingAsync(st *asyncShared, layer *treeLayer) bool {
 		// taken for a leaf by its close.
 		if layer.progressive {
 			h.enqueueRun(st, start, lazyFlushChunks, batchElems)
-			layer.pendStart = start + batchElems*32
+			layer.pendStart = start + batchElems*h.chunk
 		} else {
 			if !h.asyncRootCompatible(layer, start, nodeDepth) {
 				break
@@ -642,7 +651,7 @@ func (h *Hasher) flushPendingAsync(st *asyncShared, layer *treeLayer) bool {
 			if nodeDepth > layer.maxDepth {
 				layer.maxDepth = nodeDepth
 			}
-			layer.pendStart = start + 32
+			layer.pendStart = start + h.chunk
 		}
 		layer.pendCount -= batchElems
 		emitted = true
@@ -671,7 +680,7 @@ func (h *Hasher) precollapseCapRun(st *asyncShared, layer *treeLayer) bool {
 	} else {
 		layer.counts = [maxTreeDepth]uint32{}
 		layer.maxDepth = 0
-		if chunks := (len(h.buf) - h.binaryRegionStart(layer)) / 32; chunks > 0 {
+		if chunks := h.chunks(len(h.buf) - h.binaryRegionStart(layer)); chunks > 0 {
 			layer.counts[0] = uint32(chunks)
 		}
 	}
@@ -687,7 +696,7 @@ func (h *Hasher) precollapseCapRun(st *asyncShared, layer *treeLayer) bool {
 		}
 	}
 	emitted := false
-	runStart := h.binaryRegionStart(layer) + int(layer.counts[asyncCapDepth])*32
+	runStart := h.binaryRegionStart(layer) + int(layer.counts[asyncCapDepth])*h.chunk
 	for layer.counts[0] >= lazyFlushChunks {
 		h.enqueueRun(st, runStart, lazyFlushChunks, 1)
 		layer.counts[0] -= lazyFlushChunks
@@ -696,7 +705,7 @@ func (h *Hasher) precollapseCapRun(st *asyncShared, layer *treeLayer) bool {
 			layer.maxDepth = asyncCapDepth
 		}
 		layer.collapsed = true
-		runStart += 32
+		runStart += h.chunk
 		emitted = true
 	}
 	return emitted && h.jobCount > 0

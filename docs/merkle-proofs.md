@@ -158,16 +158,16 @@ func (n *Node) Get(index int) (*Node, error)
 // Get hash of this node
 func (n *Node) Hash() []byte
 
-// Get the cached 32-byte value (leaf data or finalized branch hash);
+// Get the cached value, one chunk (leaf data or finalized branch hash);
 // nil for a branch that has not been hashed yet
 func (n *Node) Value() []byte
 ```
 
-Node values are full 32-byte chunks: leaf constructors zero-pad shorter
-input at construction time, so `Value()` and `Proof.Leaf` always return 32
-bytes. `NewNodeWithValue` panics on input longer than 32 bytes, since a leaf
-cannot hold it — use `LeafFromBytes` to merkleize longer input into a
-subtree. All constructors copy their input, so a later mutation of the
+Node values are full chunks of the tree's hash algorithm, 32 bytes for
+SHA-256: leaf constructors zero-pad shorter input at construction time, so
+`Value()` and `Proof.Leaf` always return one chunk. `NewNodeWithValue` panics
+on input longer than a chunk, since a leaf cannot hold it — use
+`LeafFromBytes` to merkleize longer input into a subtree. All constructors copy their input, so a later mutation of the
 caller's buffer never changes the tree.
 
 #### Finalization
@@ -217,7 +217,7 @@ func (n *Node) Show(maxDepth int)
 ```go
 type Proof struct {
     Index  int      // Generalized index of proven leaf
-    Leaf   []byte   // 32-byte leaf value
+    Leaf   []byte   // Leaf value, one chunk
     Hashes [][]byte // Sibling hashes for verification
 }
 ```
@@ -227,7 +227,7 @@ type Proof struct {
 ```go
 type Multiproof struct {
     Indices []int      // Generalized indices of proven leaves
-    Leaves  [][]byte   // 32-byte leaf values (ordered by Indices)
+    Leaves  [][]byte   // Leaf values, one chunk each (ordered by Indices)
     Hashes  [][]byte   // Shared verification hashes
 }
 ```
@@ -277,15 +277,17 @@ The node constructors and tree builders (`NewNodeWithValue`, `NewNodeWithLR`,
 into a `Wrapper`, builds the tree. They remain for code written against
 earlier releases and take the same `WithAlgorithm` option.
 
-A leaf holds only data and fits into a tree of any algorithm. A subtree with
-branches belongs to the algorithm it was built for and cannot join a tree of
-another hash: `Wrapper.AddNode` and the builders fail with
+A leaf holds only data, one chunk of it, and fits into a tree of any algorithm
+of that chunk size. A subtree with branches belongs to the algorithm it was
+built for and cannot join a tree of another hash, and no node joins a tree of
+another chunk size: `Wrapper.AddNode` and the builders fail with
 `ErrHashAlgorithmMismatch`, and `NewNodeWithLR`, which returns no error,
-panics. `LeafFromBytes` builds such a subtree for more than 32 bytes, so it
-takes the option of the tree it goes into.
+panics. The node constructors take the option of the tree their node goes
+into, which sets the chunk size of a leaf; `LeafFromBytes` builds a subtree
+for more than one chunk.
 
 Every value handed to a verifier — the root, each leaf, and each proof hash —
-must be exactly 32 bytes, the SSZ chunk size. A shorter one is rejected rather
+must be exactly one chunk of the algorithm, 32 bytes for SHA-256. A shorter one is rejected rather
 than zero-extended: padding it would give a chunk ending in zero bytes as many
 encodings as it has trailing zeros, each verifying against the same root. Pad
 a value to a full chunk before proving or verifying it.

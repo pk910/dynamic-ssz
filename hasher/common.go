@@ -55,17 +55,23 @@ func GetZeroHash(depth int) []byte {
 
 // GetZeroHashes returns the full array of precomputed SHA256 zero hashes for
 // all 65 merkle tree depth levels.
-func GetZeroHashes() [65][32]byte {
-	return SHA256.ZeroHashes()
+func GetZeroHashes() (hashes [65][32]byte) {
+	table := SHA256.zero()
+	for depth := range hashes {
+		copy(hashes[depth][:], table.at(depth))
+	}
+
+	return hashes
 }
 
 func logfn(format string, a ...any) {
 	fmt.Printf(format, a...)
 }
 
-// HashFn is a function that hashes pairs of 32-byte chunks from input into dst.
-// It processes the input as consecutive 64-byte pairs and writes each 32-byte
-// hash result into dst.
+// HashFn is a function that hashes pairs of chunks from input into dst. It
+// processes the input as consecutive pairs and writes the hash of each pair,
+// one chunk, into dst. The chunk size is that of the Algorithm the function
+// belongs to: 32 bytes for SHA256, so 64-byte pairs.
 //
 // dst and input are two buffers or overlap in one. Where they overlap, dst
 // begins at or before the input: the hash of a pair may then land on that pair
@@ -74,17 +80,17 @@ func logfn(format string, a ...any) {
 // hash, supports this.
 type HashFn func(dst []byte, input []byte) error
 
-// nativeHashPairs hashes input as consecutive 64-byte pairs into dst using
-// the given hash.Hash instance.
+// nativeHashPairs hashes input as consecutive pairs of chunks into dst using
+// the given hash.Hash instance, whose digest size is the chunk size.
 func nativeHashPairs(hashFn hash.Hash, dst, input []byte) {
-	layerLen := len(input) / 32
+	chunk := hashFn.Size()
+	layerLen := len(input) / chunk
 	if layerLen%2 == 1 {
 		layerLen++
 	}
 	for i := 0; i < layerLen; i += 2 {
-		hashFn.Write(input[i*32 : i*32+32])
-		hashFn.Write(input[i*32+32 : i*32+64])
-		hashFn.Sum(dst[(i / 2 * 32):][:0])
+		hashFn.Write(input[i*chunk : i*chunk+2*chunk])
+		hashFn.Sum(dst[(i / 2 * chunk):][:0])
 		hashFn.Reset()
 	}
 }
@@ -175,7 +181,7 @@ func (hh *HasherPool) derivedAlgorithm() *Algorithm {
 	if own := hh.own.Load(); own != nil && own.fn == fn {
 		return own.alg
 	}
-	alg := algorithmOfFn(hh.HashFn)
+	alg := algorithmOfFn(hh.HashFn, sszutils.DefaultChunkSize)
 	if alg.family.failure == nil {
 		hh.own.Store(&ownAlgorithm{fn: fn, alg: alg})
 	}
@@ -206,8 +212,7 @@ func (hh *HasherPool) Get() *Hasher {
 		alg = hasher.alg
 	case hasher.alg != alg:
 		alg = alg.identified()
-		hasher.alg = alg
-		hasher.zero = alg.zero()
+		hasher.bind(alg)
 	}
 	// SHA256 and SHA256Native name no function: the pool's own is used,
 	// which is the built-in for a pool without one.
@@ -299,7 +304,7 @@ func ParseBitlistWithHasher(hw sszutils.HashWalker, buf []byte) ([]byte, uint64)
 }
 
 // ParseProgressiveBitlist decodes an SSZ-encoded bitlist for progressive
-// merkleization.
+// merkleization with chunks of sszutils.DefaultChunkSize bytes.
 //
 // It behaves like ParseBitlist (strips the termination bit and returns the
 // logical bit count), but instead of trimming trailing zero bytes it zero-pads
@@ -312,12 +317,19 @@ func ParseBitlistWithHasher(hw sszutils.HashWalker, buf []byte) ([]byte, uint64)
 // harmless for regular bitlists because they pad to a fixed chunk limit, but it
 // would silently drop top chunks here and produce a wrong root.
 func ParseProgressiveBitlist(dst, buf []byte) ([]byte, uint64) {
+	return parseProgressiveBitlist(dst, buf, sszutils.DefaultChunkSize)
+}
+
+// parseProgressiveBitlist is ParseProgressiveBitlist for chunks of the given
+// size: the content is zero-padded to the whole chunks its bits take.
+func parseProgressiveBitlist(dst, buf []byte, chunk int) ([]byte, uint64) {
 	dstStart := len(dst)
 	dst, size := ParseBitlist(dst, buf)
 
-	// Re-expand to the full chunk count. The content is always <= chunkBytes
-	// because ceil(size/256)*32 >= ceil(size/8).
-	chunkBytes := int((size+255)/256) * 32
+	// Re-expand to the full chunk count. The content is never longer: the
+	// chunks hold at least the bytes the bits take.
+	chunkBits := uint64(chunk) * 8
+	chunkBytes := int((size+chunkBits-1)/chunkBits) * chunk
 	if pad := chunkBytes - (len(dst) - dstStart); pad > 0 {
 		dst = sszutils.AppendZeroPadding(dst, pad)
 	}
@@ -326,8 +338,8 @@ func ParseProgressiveBitlist(dst, buf []byte) ([]byte, uint64) {
 
 // ParseProgressiveBitlistWithHasher decodes an SSZ-encoded bitlist for
 // progressive merkleization using the hasher's internal buffer to avoid
-// allocations. It returns the chunk-aligned, untrimmed bit data and the logical
-// bit count, same as ParseProgressiveBitlist.
+// allocations. It returns the untrimmed bit data, aligned to the chunks of the
+// walker, and the logical bit count.
 //
 // IMPORTANT: The returned bitlist slice references the hasher's internal buffer
 // spare capacity. It must be consumed (e.g. passed to AppendBytes32) before any
@@ -336,7 +348,7 @@ func ParseProgressiveBitlistWithHasher(hw sszutils.HashWalker, buf []byte) ([]by
 	if h, ok := hw.(*Hasher); ok {
 		var size uint64
 		buflen := len(h.buf)
-		h.buf, size = ParseProgressiveBitlist(h.buf, buf)
+		h.buf, size = parseProgressiveBitlist(h.buf, buf, h.chunk)
 		bitlist := h.buf[buflen:]
 		// Restore h.buf to its pre-parse length so subsequent operations append
 		// after the original content (the returned slice still aliases the spare).
@@ -345,8 +357,9 @@ func ParseProgressiveBitlistWithHasher(hw sszutils.HashWalker, buf []byte) ([]by
 	} else {
 		var size uint64
 		var bitlist []byte
+		chunk := hw.ChunkSize()
 		hw.WithTemp(func(tmp []byte) []byte {
-			tmp, size = ParseProgressiveBitlist(tmp[:0], buf)
+			tmp, size = parseProgressiveBitlist(tmp[:0], buf, chunk)
 			bitlist = tmp
 			// Restore tmp to full capacity
 			return tmp[:cap(tmp)]
