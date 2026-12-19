@@ -128,8 +128,13 @@ func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Bu
 	genDynamicFn := !options.WithoutDynamicExpressions || viewName != ""
 	genStaticFn := (options.WithoutDynamicExpressions || options.CreateLegacyFn) && viewName == ""
 
-	if genDynamicFn && !ctx.usedDynSpecs && viewName == "" {
-		genStaticFn = true
+	// A static method takes no spec value: the type keeps the one it was
+	// given unless this code needs one.
+	if genDynamicFn && !genStaticFn && viewName == "" {
+		if ctx.usedDynSpecs {
+			options.staticMethods &^= ssztypes.SszCompatFlagFastsszSizer
+		}
+		genStaticFn = options.staticMethods&ssztypes.SszCompatFlagFastsszSizer != 0
 	}
 
 	if genStaticFn {
@@ -165,7 +170,7 @@ func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Bu
 		if viewName != "" {
 			fnName = fmt.Sprintf("sizeSSZView_%s", viewName)
 		}
-		if ctx.usedDynSpecs || viewName != "" {
+		if ctx.usedDynSpecs || viewName != "" || !genStaticFn {
 			if viewName == "" {
 				appendCode(codeBuilder, 0, "// SizeSSZDyn returns the SSZ encoded size of the %s using dynamic specifications.\n", typeName)
 			}

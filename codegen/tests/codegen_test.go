@@ -3450,6 +3450,19 @@ func TestCodegenRecursionDepthBound(t *testing.T) {
 			}
 		})
 
+		t.Run("decode_stream", func(t *testing.T) {
+			// The streaming decoder hands a child to the child's buffer
+			// unmarshaler, and the depth goes with it.
+			r := firstFail(func(n int) bool { return depthErr(refl.UnmarshalSSZ(new(RecursiveNode), deepPayload(n))) })
+			c := firstFail(func(n int) bool {
+				payload := deepPayload(n)
+				return depthErr(ds.UnmarshalSSZReader(new(RecursiveNode), bytes.NewReader(payload), len(payload)))
+			})
+			if r != c {
+				t.Fatalf("first rejected payload: reflection %d, codegen %d", r, c)
+			}
+		})
+
 		t.Run("value_list_cycle", func(t *testing.T) {
 			// The element is the recursive struct by value; the levels charged
 			// per trip match the pointer-element shape.

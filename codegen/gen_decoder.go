@@ -278,7 +278,8 @@ func (ctx *decoderContext) unmarshalDelegatedMethod(desc *ssztypes.TypeDescripto
 		}
 		ctx.appendCode(indent, "if buf, err := sszutils.DecodeDelegateBuffer(dec, %s); err != nil {\n", sizeStr)
 		ctx.appendCode(indent+1, "return err\n")
-		ctx.appendCode(indent, "} else if err = %s.UnmarshalSSZDyn(ds, buf); err != nil {\n", varName)
+		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDyn")
+		ctx.appendCode(indent, "} else if err = %s.%s(ds, buf%s); err != nil {\n", varName, fn, arg)
 		ctx.appendCode(indent+1, "return err\n")
 		ctx.appendCode(indent, "}\n")
 		ctx.usedDynSpecs = true
@@ -323,7 +324,8 @@ func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName 
 			}
 			ctx.appendCode(indent, "if buf, err := sszutils.DecodeDelegateBuffer(dec, %s); err != nil {\n", sizeStr)
 			ctx.appendCode(indent+1, "return err\n")
-			ctx.appendCode(indent, "} else if viewFn := %s.UnmarshalSSZDynView((%s)(nil)); viewFn != nil {\n", varName, ctx.typePrinter.ViewTypeString(desc, true))
+			viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDynView")
+			ctx.appendCode(indent, "} else if viewFn := %s.%s((%s)(nil)%s); viewFn != nil {\n", varName, viewFn, ctx.typePrinter.ViewTypeString(desc, true), viewArg)
 			ctx.appendCode(indent+1, "if err = viewFn(ds, buf); err != nil {\n\treturn err\n}\n")
 			ctx.appendCode(indent, "} else {\n\treturn sszutils.ErrNotImplemented\n}\n")
 			ctx.usedDynSpecs = true
@@ -363,7 +365,8 @@ func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName 
 		}
 		ctx.appendCode(indent, "if buf, err := sszutils.DecodeDelegateBuffer(dec, %s); err != nil {\n", sizeStr)
 		ctx.appendCode(indent+1, "return %s\n", typePath.getErrorWith("err"))
-		ctx.appendCode(indent, "} else if err = %s.UnmarshalSSZ(buf); err != nil {\n", varName)
+		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZ")
+		ctx.appendCode(indent, "} else if err = %s.%s(buf%s); err != nil {\n", varName, fn, arg)
 		ctx.appendCode(indent+1, "return %s\n", typePath.getErrorWith("err"))
 		ctx.appendCode(indent, "}\n")
 		return nil
