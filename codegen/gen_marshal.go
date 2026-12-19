@@ -733,7 +733,7 @@ func storedTarget(desc *ssztypes.TypeDescriptor) string {
 	case ssztypes.SszBoolType:
 		return "bool"
 	case ssztypes.SszUint8Type, ssztypes.SszInt8Type:
-		return "byte"
+		return typeNameByte
 	case ssztypes.SszUint16Type, ssztypes.SszInt16Type:
 		return "uint16"
 	case ssztypes.SszUint32Type, ssztypes.SszInt32Type:
