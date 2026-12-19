@@ -294,6 +294,42 @@ func TestGenerateStoredFieldRuns(t *testing.T) {
 	}
 }
 
+// The stream encoder writes a run into the encoder's buffer and hands it back
+// once. An offset in it is stored for a stream and left to its dynamic field
+// for a seekable encoder, which finds it from the run's start.
+func TestGenerateStoredFieldRunsOfEncoder(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[storedRunHolder](), WithCreateEncoderFn()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	for _, want := range []string{
+		"offset3 := enc.GetPosition() + 41\n",
+		"{ // Fields #0 to #4\n",
+		"dst := sszutils.ExtendBytes(enc.GetBuffer(), 53)\n",
+		"b := (*[53]byte)(dst[len(dst)-53:])\n",
+		"*(*[32]byte)(b[9:41]) = t.C\n",
+		"binary.LittleEndian.PutUint32(b[41:45], uint32(dynoff))\n",
+		"binary.LittleEndian.PutUint64(b[45:53], t.E)\n",
+		"enc.EncodeOffsetAt(offset3, uint32(off))\n",
+		"dst := sszutils.ExtendBytes(enc.GetBuffer(), 98)\n",
+		"*(*[96]byte)(b[2:98]) = t.H\n",
+		"enc.EncodeBytes(t.I[:257])\n",
+		"offset9 := enc.GetPosition()\n",
+		"enc.EncodeOffset(uint32(dynoff))\n",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code lacks %q", want)
+		}
+	}
+	if n := strings.Count(code, "enc.SetBuffer(dst)\n"); n != 2 {
+		t.Errorf("emitted %d runs, want 2", n)
+	}
+}
+
 type storedSpecRunHolder struct {
 	A []uint64 `ssz-size:"4" dynssz-size:"RUN_LEN"`
 	B uint64

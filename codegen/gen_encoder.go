@@ -601,9 +601,59 @@ func (ctx *encoderContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 		}
 	}
 
-	// Write offsets for dynamic fields
+	// Write offsets for dynamic fields. A run of stored fields and offsets
+	// (see storedRun) is written into the encoder's buffer, which is handed
+	// back once: an offset of a stream is stored with the values, one of a
+	// seekable encoder is left to its dynamic field. The fields up to storedEnd
+	// are such a run, and storedOff is the offset of the next one in it.
+	storedEnd, storedOff := 0, 0
 	for idx, field := range desc.ContainerDesc.Fields {
-		if field.Type.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic != 0 {
+		isDynamic := field.Type.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic != 0
+		if idx >= storedEnd {
+			if end, size, _ := storedRun(desc.ContainerDesc.Fields, idx, varName, ctx.depthAware, ctx.recursion); end > idx {
+				first, firstOff, off := -1, 0, 0
+				for i := idx; i < end; i++ {
+					next := &desc.ContainerDesc.Fields[i]
+					if next.Type.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 {
+						off += int(next.Type.Size)
+						continue
+					}
+					switch {
+					case first >= 0:
+						ctx.appendCode(indent, "offset%d := offset%d+%d\n", i, first, off-firstOff)
+					case off > 0:
+						ctx.appendCode(indent, "offset%d := enc.GetPosition()+%d\n", i, off)
+					default:
+						ctx.appendCode(indent, "offset%d := enc.GetPosition()\n", i)
+					}
+					if first < 0 {
+						first, firstOff = i, off
+					}
+					off += 4
+				}
+				ctx.appendCode(indent, "{ // Fields #%d to #%d\n", idx, end-1)
+				ctx.appendCode(indent+1, "dst := sszutils.ExtendBytes(enc.GetBuffer(), %d)\n", size)
+				ctx.appendCode(indent+1, "b := (*[%d]byte)(dst[len(dst)-%d:])\n", size, size)
+				storedEnd, storedOff = end, 0
+			}
+		}
+
+		switch {
+		case isDynamic && idx < storedEnd:
+			ctx.appendCode(indent+1, "// Offset #%d '%s'\n", idx, field.Name)
+			ctx.appendCode(indent+1, "if !canSeek {\n")
+			mathPkgName := ctx.typePrinter.AddImport("math", "math")
+			ctx.appendCode(indent+2, "if dynoff > %s.MaxUint32 {\n", mathPkgName)
+			ctx.appendCode(indent+3, "return sszutils.ErrOffsetOverflowFn(dynoff)\n")
+			ctx.appendCode(indent+2, "}\n")
+			ctx.appendCode(indent+2, "%s.LittleEndian.PutUint32(b[%d:%d], uint32(dynoff))\n", ctx.typePrinter.AddImport("encoding/binary", "binary"), storedOff, storedOff+4)
+			sizeFnCall := ctx.getSizeFnCall(field.Type, fmt.Sprintf("%s.%s", varName, field.Name))
+			ctx.appendCode(indent+2, "fieldSize%d := %s\n", idx, sizeFnCall)
+			ctx.appendCode(indent+2, "if fieldSize%d < 0 {\n\treturn %s\n}\n", idx, typePath.getErrorWith(fmt.Sprintf(`sszutils.NewSszErrorf(sszutils.ErrSszSizeExceeded, "negative size %%d", fieldSize%d)`, idx)))
+			ctx.appendCode(indent+2, "dynoff += uint64(fieldSize%d)\n", idx)
+			ctx.appendCode(indent+1, "}\n")
+			storedOff += 4
+		case isDynamic:
 			ctx.appendCode(indent, "// Offset #%d '%s'\n", idx, field.Name)
 			ctx.appendCode(indent, "offset%d := enc.GetPosition()\n", idx)
 			ctx.appendCode(indent, "if canSeek {\n")
@@ -619,7 +669,11 @@ func (ctx *encoderContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 			ctx.appendCode(indent+1, "if fieldSize%d < 0 {\n\treturn %s\n}\n", idx, typePath.getErrorWith(fmt.Sprintf(`sszutils.NewSszErrorf(sszutils.ErrSszSizeExceeded, "negative size %%d", fieldSize%d)`, idx)))
 			ctx.appendCode(indent+1, "dynoff += uint64(fieldSize%d)\n", idx)
 			ctx.appendCode(indent, "}\n")
-		} else {
+		case idx < storedEnd:
+			ctx.appendCode(indent+1, "// Field #%d '%s'\n", idx, field.Name)
+			storeField(ctx.appendCode, ctx.typePrinter, ctx.getValueVar(field.Type, fmt.Sprintf("%s.%s", varName, field.Name), storedTarget(field.Type)), field.Type, storedOff, indent+1)
+			storedOff += int(field.Type.Size)
+		default:
 			// Marshal fixed fields
 			ctx.appendCode(indent, "{ // Field #%d '%s'\n", idx, field.Name)
 			valVar := "t"
@@ -631,6 +685,10 @@ func (ctx *encoderContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 			if err := ctx.marshalType(field.Type, valVar, typePath.append(field.Name), indent+1, false); err != nil {
 				return err
 			}
+			ctx.appendCode(indent, "}\n")
+		}
+		if idx == storedEnd-1 {
+			ctx.appendCode(indent+1, "enc.SetBuffer(dst)\n")
 			ctx.appendCode(indent, "}\n")
 		}
 	}
