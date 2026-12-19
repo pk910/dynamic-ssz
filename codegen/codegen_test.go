@@ -255,7 +255,7 @@ type storedRunHolder struct {
 // A run of two or more consecutive basic values, stored byte vectors and
 // offsets with a value among them extends the buffer once and stores every
 // value at its offset, leaving the offsets to their dynamic fields. Offsets
-// alone, such as J and K, are appended.
+// alone, such as J and K, are reserved the same way.
 func TestGenerateStoredFieldRuns(t *testing.T) {
 	cg := NewCodeGenerator(nil)
 	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[storedRunHolder]()))
@@ -281,7 +281,7 @@ func TestGenerateStoredFieldRuns(t *testing.T) {
 		"binary.LittleEndian.PutUint16(b[0:2], t.G)\n",
 		"*(*[96]byte)(b[2:98]) = t.H\n",
 		"dst = append(dst, t.I[:257]...)\n",
-		"dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)\n",
+		"dst = sszutils.ExtendBytes(dst, 8)\n",
 		"binary.LittleEndian.PutUint32(dst[dstlen+416:], uint32(off))\n",
 		"binary.LittleEndian.PutUint32(dst[dstlen+420:], uint32(off))\n",
 	} {
@@ -289,7 +289,7 @@ func TestGenerateStoredFieldRuns(t *testing.T) {
 			t.Errorf("generated code lacks %q", want)
 		}
 	}
-	if n := strings.Count(code, "sszutils.ExtendBytes(dst, "); n != 2 {
+	if n := strings.Count(code, "b := (*["); n != 2 {
 		t.Errorf("emitted %d runs, want 2", n)
 	}
 }

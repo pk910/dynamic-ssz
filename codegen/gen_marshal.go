@@ -36,7 +36,6 @@ type marshalContext struct {
 	typePrinter    *TypePrinter
 	options        *CodeGeneratorOptions
 	usedDynSpecs   bool
-	usedZeroBytes  bool
 	indexCounter   int
 	exprVars       *exprVarGenerator
 	staticSizeVars *staticSizeVarGenerator
@@ -126,9 +125,6 @@ func generateMarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 			appendCode(codeBuilder, 1, "dst = buf\n")
 			appendCode(codeBuilder, 1, ctx.exprVars.getCode())
 			appendCode(codeBuilder, 1, ctx.staticSizeVars.getCode())
-			if ctx.usedZeroBytes {
-				appendCode(codeBuilder, 1, "zeroBytes := sszutils.ZeroBytes()\n")
-			}
 			appendCode(codeBuilder, 1, codeBuf.String())
 			appendCode(codeBuilder, 1, "return dst, nil\n")
 			appendCode(codeBuilder, 0, "}\n\n")
@@ -154,9 +150,6 @@ func generateMarshal(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 			appendCode(codeBuilder, 1, "dst = buf\n")
 			appendCode(codeBuilder, 1, ctx.exprVars.getCode())
 			appendCode(codeBuilder, 1, ctx.staticSizeVars.getCode())
-			if ctx.usedZeroBytes {
-				appendCode(codeBuilder, 1, "zeroBytes := sszutils.ZeroBytes()\n")
-			}
 			appendCode(codeBuilder, 1, codeBuf.String())
 			appendCode(codeBuilder, 1, "return dst, nil\n")
 			appendCode(codeBuilder, 0, "}\n\n")
@@ -539,19 +532,10 @@ func (ctx *marshalContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 	offsetGroup := -2
 	offsetGroupDiff := 0
 	offsetGroupBytes := 0
+	// Offsets are not cleared: each is written by its dynamic field.
 	appendOffsetBytes := func(count int) {
-		switch {
-		case count > 1024:
-			ctx.appendCode(indent, "dst = sszutils.AppendZeroPadding(dst, %d)\n", count)
-		case count == 4:
-			ctx.appendCode(indent, "dst = append(dst, 0, 0, 0, 0)\n")
-		case count == 8:
-			ctx.appendCode(indent, "dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)\n")
-		case count > 0:
-			ctx.appendCode(indent, "dst = append(dst, zeroBytes[:%d]...)\n", count)
-			ctx.usedZeroBytes = true
-		default:
-			return
+		if count > 0 {
+			ctx.appendCode(indent, "dst = sszutils.ExtendBytes(dst, %d)\n", count)
 		}
 	}
 
@@ -956,7 +940,7 @@ func (ctx *marshalContext) marshalVector(desc *ssztypes.TypeDescriptor, varName 
 		defer indexDefer()
 
 		ctx.appendCode(indent, "dstlen := len(dst)\n")
-		ctx.appendCode(indent, "dst = sszutils.AppendZeroPadding(dst, %s*4)\n", intLimit)
+		ctx.appendCode(indent, "dst = sszutils.ExtendBytes(dst, %s*4)\n", intLimit)
 		ctx.appendCode(indent, "for %s := range %s {\n", indexVar, lenVar)
 		binaryPkgName := ctx.typePrinter.AddImport("encoding/binary", "binary")
 		mathPkgName := ctx.typePrinter.AddImport("math", "math")
@@ -1115,7 +1099,7 @@ func (ctx *marshalContext) marshalList(desc *ssztypes.TypeDescriptor, varName st
 		// pass the size limit; bound the count before the product is formed.
 		appendListLenBound(ctx.appendCode, ctx.typePrinter, indent, "vlen", "4", literalListMax(desc, ctx.options),
 			"return nil, "+typePath.getErrorWith(`sszutils.ErrSszSizeLimitFn("list offset table", uint64(vlen), 4)`))
-		ctx.appendCode(indent, "dst = sszutils.AppendZeroPadding(dst, vlen*4)\n")
+		ctx.appendCode(indent, "dst = sszutils.ExtendBytes(dst, vlen*4)\n")
 		ctx.appendCode(indent, "for %s := range vlen {\n", indexVar)
 		binaryPkgName := ctx.typePrinter.AddImport("encoding/binary", "binary")
 		mathPkgName := ctx.typePrinter.AddImport("math", "math")

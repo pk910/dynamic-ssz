@@ -246,7 +246,7 @@ func (t *CachedRegistry) MarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) (ds
 	}
 	dstlen := len(dst)
 	// Offset Field #0 'Validators'
-	dst = append(dst, 0, 0, 0, 0)
+	dst = sszutils.ExtendBytes(dst, 4)
 	{ // Dynamic Field #0 'Validators'
 		if off := uint64(len(dst)) - uint64(dstlen); off > math.MaxUint32 {
 			return nil, sszutils.ErrOffsetOverflowFn(off)
@@ -405,7 +405,7 @@ func (t *PlainRegistry) MarshalSSZDyn(ds sszutils.DynamicSpecs, buf []byte) (dst
 	}
 	dstlen := len(dst)
 	// Offset Field #0 'Validators'
-	dst = append(dst, 0, 0, 0, 0)
+	dst = sszutils.ExtendBytes(dst, 4)
 	{ // Dynamic Field #0 'Validators'
 		if off := uint64(len(dst)) - uint64(dstlen); off > math.MaxUint32 {
 			return nil, sszutils.ErrOffsetOverflowFn(off)
