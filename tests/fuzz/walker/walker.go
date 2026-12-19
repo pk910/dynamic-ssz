@@ -87,8 +87,8 @@ func opBytes(n int) []byte {
 // runProgram drives one walker. It keeps that walker's own scope indices, since
 // the two walkers number their scopes in their own way, and every reduction
 // closes the innermost scope the program opened. When check is non-nil it runs
-// after every op with that op's index.
-func Run(hh sszutils.HashWalker, prog []Op, check func(int)) (root [32]byte, err error) {
+// after every op with that op's index. The root is one chunk of the walker.
+func Run(hh sszutils.HashWalker, prog []Op, check func(int)) (root []byte, err error) {
 	var open []int
 
 	defer func() {
@@ -177,7 +177,7 @@ func Run(hh sszutils.HashWalker, prog []Op, check func(int)) (root [32]byte, err
 		}
 	}
 
-	return hh.HashRoot()
+	return hh.HashRootTo(nil)
 }
 
 // bitlistOf builds a bitlist of n bits with the sentinel bit set.
@@ -286,13 +286,55 @@ func GenerateWithScopes(rng *rand.Rand) ([]Op, [][]sszutils.TreeType) {
 	return prog, openAfter
 }
 
+// Sized returns the program as code written for walkers of any chunk size
+// calls them: a packed scope names the size of its values, any other scope of
+// a tree shape is marked as unpacked, a scope the program opens with Index is
+// opened with StartTree, and a list is reduced with a chunk limit only where
+// its scope vouches for it. Every other list reduction becomes a plain one.
+// openAfter is what GenerateWithScopes reported for the program, and is
+// updated with it.
+func Sized(prog []Op, openAfter [][]sszutils.TreeType) []Op {
+	sized := append([]Op(nil), prog...)
+	var open []sszutils.TreeType
+	for i := range sized {
+		op := &sized[i]
+		switch op.kind { //nolint:exhaustive // only the scope ops are rewritten
+		case opStartTree:
+			if op.treeType&sszutils.TreeTypePacked != 0 {
+				op.treeType = op.treeType.Shape() | sszutils.PackedTreeType(1<<(op.num%6))
+			} else if op.treeType != sszutils.TreeTypeNone {
+				op.treeType |= sszutils.TreeTypeUnpacked
+			}
+			open = append(open, op.treeType)
+		case opIndex:
+			op.kind = opStartTree
+			op.treeType = sszutils.TreeTypeNone
+			open = append(open, op.treeType)
+		case opMerkleize, opMerkleizeWithMixin, opMerkleizeProgressive,
+			opMerkleizeProgressiveWithMixin, opMerkleizeProgressiveWithActiveFields:
+			if len(open) == 0 {
+				continue
+			}
+			scope := open[len(open)-1]
+			open = open[:len(open)-1]
+			if op.kind == opMerkleizeWithMixin && !scope.HasLayout() {
+				op.kind = opMerkleize
+			}
+		}
+		if i < len(openAfter) {
+			openAfter[i] = append([]sszutils.TreeType(nil), open...)
+		}
+	}
+	return sized
+}
+
 // closeScopes returns the reductions that close the given open scopes,
 // innermost first, so a prefix of a program can be finished and compared.
 func CloseScopes(open []sszutils.TreeType) []Op {
 	ops := make([]Op, 0, len(open))
 	for i := len(open) - 1; i >= 0; i-- {
 		kind := opMerkleize
-		if open[i]&^sszutils.TreeTypePacked == sszutils.TreeTypeProgressive {
+		if open[i].Shape() == sszutils.TreeTypeProgressive {
 			kind = opMerkleizeProgressive
 		}
 		ops = append(ops, Op{kind: kind, n: 1})
@@ -302,7 +344,7 @@ func CloseScopes(open []sszutils.TreeType) []Op {
 
 // reduceFor picks a reduction that matches the scope's shape.
 func reduceFor(shape sszutils.TreeType, rng *rand.Rand) opKind {
-	if shape&^sszutils.TreeTypePacked == sszutils.TreeTypeProgressive {
+	if shape.Shape() == sszutils.TreeTypeProgressive {
 		return []opKind{
 			opMerkleizeProgressive,
 			opMerkleizeProgressiveWithMixin,
@@ -318,13 +360,26 @@ func reduceFor(shape sszutils.TreeType, rng *rand.Rand) opKind {
 // it. Both runs must agree on the root, and a panic must happen in both or in
 // neither.
 func Compare(prog []Op) error {
+	return CompareWith(nil, prog)
+}
+
+// CompareWith is Compare for walkers of the given Algorithm, and of SHA256
+// without one.
+func CompareWith(alg *hasher.Algorithm, prog []Op) error {
+	newHasher := hasher.NewHasher
+	newWrapper := func() *treeproof.Wrapper { return treeproof.NewWrapper() }
+	if alg != nil {
+		newHasher = func() *hasher.Hasher { return hasher.NewHasherWithAlgorithm(alg) }
+		newWrapper = func() *treeproof.Wrapper { return treeproof.NewWrapper(treeproof.WithAlgorithm(alg)) }
+	}
+
 	// The hasher may hold several completed scopes as raw chunks, batching
 	// their reduction, so the two buffers are not the same length at every
 	// step; the tail each walker reports is what both must agree on.
 	var tails [][2]string
 	var lens [][2]int
-	hasherRoot, hasherErr := Run(hasher.NewHasher(), prog, nil)
-	wrapperRoot, wrapperErr := Run(treeproof.NewWrapper(), prog, nil)
+	hasherRoot, hasherErr := Run(newHasher(), prog, nil)
+	wrapperRoot, wrapperErr := Run(newWrapper(), prog, nil)
 
 	// A collapse hint tells the hasher to reduce part of a scope early, so from
 	// the first one the two walkers hold different intermediate shapes of the
@@ -338,7 +393,7 @@ func Compare(prog []Op) error {
 		}
 	}
 
-	h, w := hasher.NewHasher(), treeproof.NewWrapper()
+	h, w := newHasher(), newWrapper()
 	var stepErr error
 	_, _ = Run(h, prog, func(i int) {
 		if stepErr != nil {
@@ -375,8 +430,8 @@ func Compare(prog []Op) error {
 				plain = append(plain, op)
 			}
 		}
-		plainRoot, plainErr := Run(hasher.NewHasher(), plain, nil)
-		if (plainErr == nil) != (hasherErr == nil) || (hasherErr == nil && plainRoot != hasherRoot) {
+		plainRoot, plainErr := Run(newHasher(), plain, nil)
+		if (plainErr == nil) != (hasherErr == nil) || (hasherErr == nil && !bytes.Equal(plainRoot, hasherRoot)) {
 			return fmt.Errorf("collapse hints moved the hasher root: %x (%v) with, %x (%v) without",
 				hasherRoot, hasherErr, plainRoot, plainErr)
 		}
@@ -387,7 +442,7 @@ func Compare(prog []Op) error {
 		return fmt.Errorf("hasher err = %v, wrapper err = %v", hasherErr, wrapperErr)
 	case hasherErr != nil:
 		return nil
-	case !bytes.Equal(hasherRoot[:], wrapperRoot[:]):
+	case !bytes.Equal(hasherRoot, wrapperRoot):
 		return fmt.Errorf("root: hasher %x, wrapper %x", hasherRoot, wrapperRoot)
 	}
 	return nil

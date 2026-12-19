@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
@@ -43,11 +44,11 @@ func TestNewNodeWithValue(t *testing.T) {
 			if node.n.left != nil || node.n.right != nil {
 				t.Error("leaf node should have nil children")
 			}
-			if !bytes.Equal(node.n.value[:], tt.value) {
+			if !bytes.Equal(nodeBytes(node.n), tt.value) {
 				t.Error("node value mismatch")
 			}
-			if node.n.isEmpty != tt.expectEmpty {
-				t.Errorf("expected isEmpty=%v, got %v", tt.expectEmpty, node.n.isEmpty)
+			if isPadding(node.n) != tt.expectEmpty {
+				t.Errorf("expected isEmpty=%v, got %v", tt.expectEmpty, isPadding(node.n))
 			}
 		})
 	}
@@ -60,10 +61,10 @@ func TestNewEmptyNode(t *testing.T) {
 	if node == nil {
 		t.Fatal("node should not be nil")
 	}
-	if !node.n.isEmpty {
+	if !isPadding(node.n) {
 		t.Error("empty node should have isEmpty=true")
 	}
-	if !bytes.Equal(node.n.value[:], zeroHash) {
+	if node.n.value != nil || !bytes.Equal(node.Value(), zeroHash) {
 		t.Error("empty node value should match zero hash")
 	}
 	if node.n.left != nil || node.n.right != nil {
@@ -86,7 +87,7 @@ func TestNewNodeWithLR(t *testing.T) {
 	if node.n.right != right.n {
 		t.Error("right child mismatch")
 	}
-	if node.n.hasValue {
+	if node.n.value != nil {
 		t.Error("branch node should have no value initially")
 	}
 }
@@ -214,7 +215,7 @@ var TestCasesTreeFromNodes = []struct {
 			if n.IsLeaf() {
 				t.Error("expected branch node")
 			}
-			if n.n.right == nil || !n.n.right.isEmpty {
+			if n.n.right == nil || !isPadding(n.n.right) {
 				t.Error("expected empty right child")
 			}
 		},
@@ -341,7 +342,7 @@ func TestTreeFromNodesProgressive(t *testing.T) {
 				if n.IsLeaf() {
 					t.Error("expected branch node")
 				}
-				if !n.n.right.isEmpty {
+				if !isPadding(n.n.right) {
 					t.Error("expected empty right child")
 				}
 			},
@@ -406,7 +407,7 @@ func TestTreeFromNodesWithMixin(t *testing.T) {
 	// Right child should be the length mixin
 	lengthBuf := make([]byte, 32)
 	binary.LittleEndian.PutUint64(lengthBuf[:8], 4)
-	if !bytes.Equal(tree.n.right.value[:], lengthBuf) {
+	if !bytes.Equal(nodeBytes(tree.n.right), lengthBuf) {
 		t.Error("right child should be length mixin")
 	}
 }
@@ -430,7 +431,7 @@ func TestTreeFromNodesProgressiveWithMixin(t *testing.T) {
 	// Right child should be the length mixin
 	lengthBuf := make([]byte, 32)
 	binary.LittleEndian.PutUint64(lengthBuf[:8], 3)
-	if !bytes.Equal(tree.n.right.value[:], lengthBuf) {
+	if !bytes.Equal(nodeBytes(tree.n.right), lengthBuf) {
 		t.Error("right child should be length mixin")
 	}
 }
@@ -457,8 +458,35 @@ func TestTreeFromNodesProgressiveWithActiveFields(t *testing.T) {
 	expectedLeaf := make([]byte, 0, 32)
 	expectedLeaf = append(expectedLeaf, activeFields...)
 	expectedLeaf = append(expectedLeaf, make([]byte, 30)...)
-	if !bytes.Equal(tree.n.right.value[:], expectedLeaf) {
+	if !bytes.Equal(nodeBytes(tree.n.right), expectedLeaf) {
 		t.Error("right child should be active fields bitvector")
+	}
+}
+
+// TreeFromChunks and LeafFromBytes allocate their leaves together: the
+// allocations do not grow with the number of chunks.
+func TestLeafBuildersAllocateLeavesTogether(t *testing.T) {
+	allocs := func(n int) (fromChunks, fromBytes float64) {
+		chunks := make([][]byte, n)
+		for i := range chunks {
+			chunks[i] = bytes.Repeat([]byte{byte(i)}, 32)
+		}
+		data := bytes.Repeat([]byte{7}, n*32)
+		fromChunks = testing.AllocsPerRun(10, func() {
+			if _, err := TreeFromChunks(chunks); err != nil {
+				t.Fatal(err)
+			}
+		})
+		fromBytes = testing.AllocsPerRun(10, func() { LeafFromBytes(data) })
+		return fromChunks, fromBytes
+	}
+	small1, small2 := allocs(64)
+	large1, large2 := allocs(1024)
+	if small1 != large1 {
+		t.Errorf("TreeFromChunks allocations grow with the chunks: %v for 64, %v for 1024", small1, large1)
+	}
+	if small2 != large2 {
+		t.Errorf("LeafFromBytes allocations grow with the chunks: %v for 64, %v for 1024", small2, large2)
 	}
 }
 
@@ -556,7 +584,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		buf := make([]byte, 32)
 		binary.LittleEndian.PutUint64(buf[:8], val)
 
-		if !bytes.Equal(leaf.n.value[:], buf) {
+		if !bytes.Equal(nodeBytes(leaf.n), buf) {
 			t.Error("LeafFromUint64 value mismatch")
 		}
 	})
@@ -568,7 +596,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		buf := make([]byte, 32)
 		binary.LittleEndian.PutUint32(buf[:4], val)
 
-		if !bytes.Equal(leaf.n.value[:], buf) {
+		if !bytes.Equal(nodeBytes(leaf.n), buf) {
 			t.Error("LeafFromUint32 value mismatch")
 		}
 	})
@@ -580,7 +608,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		buf := make([]byte, 32)
 		binary.LittleEndian.PutUint16(buf[:2], val)
 
-		if !bytes.Equal(leaf.n.value[:], buf) {
+		if !bytes.Equal(nodeBytes(leaf.n), buf) {
 			t.Error("LeafFromUint16 value mismatch")
 		}
 	})
@@ -592,7 +620,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		buf := make([]byte, 32)
 		buf[0] = val
 
-		if !bytes.Equal(leaf.n.value[:], buf) {
+		if !bytes.Equal(nodeBytes(leaf.n), buf) {
 			t.Error("LeafFromUint8 value mismatch")
 		}
 	})
@@ -603,7 +631,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		bufTrue := make([]byte, 32)
 		bufTrue[0] = 1
 
-		if !bytes.Equal(leafTrue.n.value[:], bufTrue) {
+		if !bytes.Equal(nodeBytes(leafTrue.n), bufTrue) {
 			t.Error("LeafFromBool(true) value mismatch")
 		}
 
@@ -611,7 +639,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		leafFalse := LeafFromBool(false)
 		bufFalse := make([]byte, 32)
 
-		if !bytes.Equal(leafFalse.n.value[:], bufFalse) {
+		if !bytes.Equal(nodeBytes(leafFalse.n), bufFalse) {
 			t.Error("LeafFromBool(false) value mismatch")
 		}
 	})
@@ -625,7 +653,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		expectedSmall = append(expectedSmall, smallBytes...)
 		expectedSmall = append(expectedSmall, make([]byte, 28)...)
 
-		if !bytes.Equal(leafSmall.n.value[:], expectedSmall) {
+		if !bytes.Equal(nodeBytes(leafSmall.n), expectedSmall) {
 			t.Error("LeafFromBytes (small) value mismatch")
 		}
 
@@ -633,7 +661,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 		fullBytes := bytes.Repeat([]byte{0xFF}, 32)
 		leafFull := LeafFromBytes(fullBytes)
 
-		if !bytes.Equal(leafFull.n.value[:], fullBytes) {
+		if !bytes.Equal(nodeBytes(leafFull.n), fullBytes) {
 			t.Error("LeafFromBytes (32 bytes) value mismatch")
 		}
 	})
@@ -641,10 +669,10 @@ func TestLeafCreationFunctions(t *testing.T) {
 	t.Run("EmptyLeaf", func(t *testing.T) {
 		leaf := EmptyLeaf()
 
-		if !bytes.Equal(leaf.n.value[:], sszutils.ZeroBytes()[:32]) {
+		if leaf.n.value != nil || !bytes.Equal(leaf.Value(), sszutils.ZeroBytes()[:32]) {
 			t.Error("EmptyLeaf value mismatch")
 		}
-		if !leaf.n.isEmpty {
+		if !isPadding(leaf.n) {
 			t.Error("EmptyLeaf should have isEmpty=true")
 		}
 	})
@@ -671,7 +699,7 @@ func TestLeafCreationFunctions(t *testing.T) {
 			binary.LittleEndian.PutUint64(buf[i*8:(i+1)*8], v)
 		}
 
-		if !bytes.Equal(leaves[0].n.value[:], buf) {
+		if !bytes.Equal(nodeBytes(leaves[0].n), buf) {
 			t.Error("LeavesFromUint64 packed value mismatch")
 		}
 
@@ -739,7 +767,7 @@ func TestTreeFromNodesWithMixinLimitBelowCount(t *testing.T) {
 		t.Fatalf("a limit below the leaf count was accepted: %v", err)
 	}
 
-	rawTree, err := treeFromNodesWithMixin64(nodesOf(nodes), 8, 2)
+	rawTree, err := treeFromNodesWithMixin64(nodesOf(nodes), 8, 2, 32)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -760,7 +788,7 @@ func TestTreeFromNodesWithMixinLimitBelowCount(t *testing.T) {
 	altered := make([]*Node, len(nodes))
 	copy(altered, nodes)
 	altered[7] = NewNodeWithValue([]byte{0xff})
-	rawAlt, err := treeFromNodesWithMixin64(nodesOf(altered), 8, 2)
+	rawAlt, err := treeFromNodesWithMixin64(nodesOf(altered), 8, 2, 32)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -945,7 +973,7 @@ func TestTreeFromNodesRejectsNonPositiveLimitWithLeaves(t *testing.T) {
 // LeafFromBytes stays the constructor for longer input, merkleizing it into
 // a subtree.
 func TestNewNodeWithValueOversized(t *testing.T) {
-	if n := NewNodeWithValue(bytes.Repeat([]byte{7}, 32)); !n.n.hasValue {
+	if n := NewNodeWithValue(bytes.Repeat([]byte{7}, 32)); n.n.value == nil {
 		t.Fatal("32-byte value must build a leaf")
 	}
 	defer func() {
@@ -1421,7 +1449,7 @@ func TestWrapperAddMethods(t *testing.T) {
 
 		expected := make([]byte, 32)
 		binary.LittleEndian.PutUint64(expected[:8], 0xFFFFFFFFFFFFFFFF)
-		if !bytes.Equal(nodeAt(w, 0).n.value[:], expected) {
+		if !bytes.Equal(nodeBytes(nodeAt(w, 0).n), expected) {
 			t.Error("AddUint64 value mismatch")
 		}
 	})
@@ -1443,7 +1471,7 @@ func TestWrapperAddMethods(t *testing.T) {
 			}
 			want := make([]byte, 32)
 			copy(want, tc.want)
-			if got := nodeAt(w, 0).n.value[:]; !bytes.Equal(got, want) {
+			if got := nodeBytes(nodeAt(w, 0).n); !bytes.Equal(got, want) {
 				t.Errorf("%s value = %x, want %x", tc.name, got, want)
 			}
 		}
@@ -1550,7 +1578,7 @@ func TestWrapperCommitAliases(t *testing.T) {
 	// AddEmpty adds a zero leaf like the internal addEmpty.
 	w := NewWrapper()
 	w.AddEmpty()
-	if nodeCount(w) != 1 || !w.nodes[0].node.isEmpty {
+	if nodeCount(w) != 1 || !isPadding(w.nodes[0].node) {
 		t.Error("AddEmpty should append a single zero leaf")
 	}
 }
@@ -1694,5 +1722,175 @@ func TestNewNodeWithLRAllocations(t *testing.T) {
 	}
 	if branch.Left().node() != left.node() || branch.Right().node() != right.node() {
 		t.Error("the branch does not hold its children")
+	}
+}
+
+// The hand-built trees of the compat API are made of chunks of the Algorithm
+// they are built for.
+func TestCompatBuildersChunkSizes(t *testing.T) {
+	for _, chunk := range []int{32, 40, 100} {
+		alg := chunkAlgorithm(t, chunk)
+		opt := WithAlgorithm(alg)
+		pair := func(left, right []byte) []byte {
+			return dummyhash.Sum(append(append([]byte(nil), left...), right...))
+		}
+		padded := func(value []byte) []byte {
+			out := make([]byte, chunk)
+			copy(out, value)
+			return out
+		}
+
+		full := bytes.Repeat([]byte{7}, chunk)
+		if leaf := NewNodeWithValue(full, opt); !bytes.Equal(leaf.Value(), full) || !bytes.Equal(leaf.Hash(), full) {
+			t.Errorf("chunk %d: leaf of a full chunk holds %x", chunk, leaf.Value())
+		}
+		if leaf := NewNodeWithValue([]byte{1, 2}, opt); !bytes.Equal(leaf.Value(), padded([]byte{1, 2})) {
+			t.Errorf("chunk %d: leaf of two bytes holds %x", chunk, leaf.Value())
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("chunk %d: NewNodeWithValue took more than a chunk", chunk)
+				}
+			}()
+			NewNodeWithValue(make([]byte, chunk+1), opt)
+		}()
+
+		number := LeafFromUint64(0x0807060504030201, opt)
+		if want := padded([]byte{1, 2, 3, 4, 5, 6, 7, 8}); !bytes.Equal(number.Value(), want) {
+			t.Errorf("chunk %d: LeafFromUint64 holds %x", chunk, number.Value())
+		}
+		if leaf := LeafFromBytes(bytes.Repeat([]byte{9}, chunk), opt); !leaf.IsLeaf() || len(leaf.Value()) != chunk {
+			t.Errorf("chunk %d: LeafFromBytes of one chunk is no leaf", chunk)
+		}
+		long := bytes.Repeat([]byte{9}, chunk+1)
+		if node := LeafFromBytes(long, opt); node.IsLeaf() || !bytes.Equal(node.Hash(), pair(long[:chunk], padded(long[chunk:]))) {
+			t.Errorf("chunk %d: LeafFromBytes of %d bytes hashes to %x", chunk, len(long), node.Hash())
+		}
+
+		// As many uint64 values per leaf as fit a chunk.
+		items := make([]uint64, 2*(chunk/8)+1)
+		var encoded []byte
+		for i := range items {
+			items[i] = uint64(i + 1)
+			encoded = binary.LittleEndian.AppendUint64(encoded, items[i])
+		}
+		leaves := LeavesFromUint64(items, opt)
+		held := chunk / 8 * 8
+		if len(leaves) != 3 || !bytes.Equal(leaves[0].Value(), padded(encoded[:held])) ||
+			!bytes.Equal(leaves[2].Value(), padded(encoded[2*held:])) {
+			t.Errorf("chunk %d: LeavesFromUint64 made %d leaves, first %x", chunk, len(leaves), leaves[0].Value())
+		}
+		if len(LeavesFromUint64(nil, opt)) != 0 {
+			t.Errorf("chunk %d: LeavesFromUint64 of nothing made leaves", chunk)
+		}
+
+		chunks := [][]byte{padded([]byte{1}), padded([]byte{2}), padded([]byte{3}), padded([]byte{4})}
+		tree, err := TreeFromChunks(chunks, opt)
+		if want := pair(pair(chunks[0], chunks[1]), pair(chunks[2], chunks[3])); err != nil || !bytes.Equal(tree.Hash(), want) {
+			t.Errorf("chunk %d: TreeFromChunks hashes to %x, %v; want %x", chunk, tree.Hash(), err, want)
+		}
+		if _, err = TreeFromChunks([][]byte{make([]byte, chunk-1)}, opt); err == nil {
+			t.Errorf("chunk %d: TreeFromChunks took a chunk of %d bytes", chunk, chunk-1)
+		}
+
+		// The length and the active fields are mixed in as chunks.
+		nodes := []*Node{NewNodeWithValue(chunks[0], opt), NewNodeWithValue(chunks[1], opt)}
+		mixed, err := TreeFromNodesWithMixin(nodes, 2, 2, opt)
+		length := padded([]byte{2})
+		if want := pair(pair(chunks[0], chunks[1]), length); err != nil || !bytes.Equal(mixed.Hash(), want) {
+			t.Errorf("chunk %d: TreeFromNodesWithMixin hashes to %x, %v; want %x", chunk, mixed.Hash(), err, want)
+		}
+		progressive, err := TreeFromNodesProgressiveWithMixin([]*Node{NewNodeWithValue(chunks[0], opt)}, 1, opt)
+		zero := make([]byte, chunk)
+		if want := pair(pair(chunks[0], zero), padded([]byte{1})); err != nil || !bytes.Equal(progressive.Hash(), want) {
+			t.Errorf("chunk %d: TreeFromNodesProgressiveWithMixin hashes to %x, %v; want %x", chunk, progressive.Hash(), err, want)
+		}
+		active := bytes.Repeat([]byte{0xff}, chunk+1)
+		fields, err := TreeFromNodesProgressiveWithActiveFields([]*Node{NewNodeWithValue(chunks[0], opt)}, active, opt)
+		if want := pair(pair(chunks[0], zero), pair(active[:chunk], padded(active[chunk:]))); err != nil || !bytes.Equal(fields.Hash(), want) {
+			t.Errorf("chunk %d: TreeFromNodesProgressiveWithActiveFields hashes to %x, %v; want %x", chunk, fields.Hash(), err, want)
+		}
+
+		// The Add methods of a wrapper place leaves of the tree's chunk size.
+		w := NewWrapper(opt)
+		idx := w.StartTree(sszutils.TreeTypeNone)
+		w.AddUint64(1)
+		w.AddUint8(2)
+		w.AddBytes([]byte{3})
+		w.AddBytes(long)
+		w.AddNode(NewNodeWithValue(chunks[3], opt))
+		w.Commit(idx)
+		added, err := w.HashRootTo(nil)
+		want := pair(pair(pair(padded([]byte{1}), padded([]byte{2})), pair(padded([]byte{3}), pair(long[:chunk], padded(long[chunk:])))),
+			pair(pair(chunks[3], zero), pair(zero, zero)))
+		if err != nil || !bytes.Equal(added, want) {
+			t.Errorf("chunk %d: added nodes hash to %x, %v; want %x", chunk, added, err, want)
+		}
+	}
+}
+
+// A node holds one chunk of its Algorithm, so it joins only a tree of that
+// chunk size, leaf or not.
+func TestNodeJoinsChunkSize(t *testing.T) {
+	wide := chunkAlgorithm(t, 40)
+	leaf := NewNodeWithValue([]byte{1})
+	if _, err := TreeFromNodes([]*Node{leaf}, 1, WithAlgorithm(wide)); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("a 32-byte leaf joined a tree of 40-byte chunks: %v", err)
+	}
+	wideLeaf := NewNodeWithValue([]byte{1}, WithAlgorithm(wide))
+	if _, err := TreeFromNodes([]*Node{wideLeaf}, 1); !errors.Is(err, sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("a 40-byte leaf joined a SHA256 tree: %v", err)
+	}
+	if tree, err := TreeFromNodes([]*Node{wideLeaf}, 1, WithAlgorithm(chunkAlgorithm(t, 40))); err != nil || !tree.Same(wideLeaf) {
+		t.Errorf("a 40-byte leaf did not join a tree of another 40-byte hash: %v", err)
+	}
+
+	w := NewWrapper(WithAlgorithm(wide))
+	w.AddNode(leaf)
+	if !errors.Is(w.HashErr(), sszutils.ErrHashAlgorithmMismatch) {
+		t.Errorf("a wrapper of 40-byte chunks took a 32-byte leaf: %v", w.HashErr())
+	}
+}
+
+// A padding node that keeps a root of its own is a leaf with that root, cut
+// or zero padded to the chunk of its Algorithm, and nothing below it.
+func TestRootedEmptyNode(t *testing.T) {
+	for _, chunk := range []int{32, 40} {
+		alg := chunkAlgorithm(t, chunk)
+		root := bytes.Repeat([]byte{0x5c}, chunk)
+		empty := NewEmptyNode(root, WithAlgorithm(alg))
+		if !empty.IsEmpty() || !empty.IsLeaf() || empty.Left() != nil || empty.Right() != nil {
+			t.Errorf("chunk %d: a rooted padding node is no empty leaf", chunk)
+		}
+		if !bytes.Equal(empty.Value(), root) || !bytes.Equal(empty.Hash(), root) {
+			t.Errorf("chunk %d: a rooted padding node holds %x", chunk, empty.Value())
+		}
+		if _, err := empty.Get(2); err == nil {
+			t.Errorf("chunk %d: a rooted padding node has a child", chunk)
+		}
+		if _, err := empty.Prove(2); err == nil {
+			t.Errorf("chunk %d: a rooted padding node proves a child", chunk)
+		}
+		empty.Show(0)
+
+		leaf := NewNodeWithValue([]byte{1}, WithAlgorithm(alg))
+		branch := NewNodeWithLR(leaf, empty, WithAlgorithm(alg))
+		want := dummyhash.Sum(append(bytes.Clone(leaf.Value()), root...))
+		if hash := branch.Hash(); !bytes.Equal(hash, want) {
+			t.Errorf("chunk %d: branch over a rooted padding node hashes to %x, want %x", chunk, hash, want)
+		}
+		if right := branch.Right(); !right.IsEmpty() || !right.IsLeaf() {
+			t.Errorf("chunk %d: the rooted padding node is no empty leaf as a child", chunk)
+		}
+
+		// The zero subtree roots of the Algorithm make the shared padding nodes.
+		padding := NewEmptyNode(alg.ZeroHash(3), WithAlgorithm(alg))
+		if !padding.IsEmpty() || padding.n != emptyNode(3) || !bytes.Equal(padding.Value(), alg.ZeroHash(3)) {
+			t.Errorf("chunk %d: the zero subtree root of depth 3 makes no padding node of that depth", chunk)
+		}
+		if child, err := padding.Get(2); err != nil || child.n != emptyNode(2) {
+			t.Errorf("chunk %d: the child of a padding node of depth 3 is not one of depth 2: %v", chunk, err)
+		}
 	}
 }

@@ -358,6 +358,10 @@ types:
     output: gen_edgecases.go
   - name: ForeignHashWithHolder
     output: gen_edgecases.go
+  - name: ForeignLegacyRootsHolder
+    output: gen_edgecases.go
+  - name: ForeignSizedRootsHolder
+    output: gen_edgecases.go
   - name: ForeignRootOnlyListHolder
     output: gen_edgecases.go
   - name: ForeignRootOnlyWordsHolder

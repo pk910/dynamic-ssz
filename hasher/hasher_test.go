@@ -7,15 +7,18 @@ package hasher
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	hashtree "github.com/pk910/hashtree-bindings"
 
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
@@ -3133,10 +3136,10 @@ func TestDeferredHoles(t *testing.T) {
 	var small deferred
 	small.small[0].in = make([]byte, 64)
 	small.small[0].off = []int{16} // a hole at 16..48, as a value in a packed scope leaves
-	if !small.across(0, 32) {
+	if !small.across(0, 32, 32) {
 		t.Error("a small value's hole across the end of a region went unnoticed")
 	}
-	if small.across(64, 128) {
+	if small.across(64, 128, 32) {
 		t.Error("a hole in front of a region counted as reaching across it")
 	}
 
@@ -3144,7 +3147,7 @@ func TestDeferredHoles(t *testing.T) {
 	climbs.climbs.node = node(1)
 	climbs.climbs.off = []int{16}
 	climbs.climbs.meta = []climbMeta{{num: 1}}
-	if !climbs.across(32, 64) {
+	if !climbs.across(32, 64, 32) {
 		t.Error("a list root's hole across the start of a region went unnoticed")
 	}
 
@@ -3155,7 +3158,7 @@ func TestDeferredHoles(t *testing.T) {
 		d.climbs.off = append(d.climbs.off, off)
 		d.climbs.meta = append(d.climbs.meta, climbMeta{num: uint64(i + 1), level: uint8(i), depth: 9})
 	}
-	if left := d.carry(&job, 64, 96); left != 160 {
+	if left := d.carry(&job, 64, 96, 32); left != 160 {
 		t.Errorf("highest hole left ends at %d, want 160", left)
 	}
 	if len(job.climbs.off) != 1 || job.climbs.off[0] != 64 || job.climbs.meta[0].num != 2 || !bytes.Equal(job.climbs.node, node(2)) {
@@ -3173,7 +3176,7 @@ func TestDeferredHoles(t *testing.T) {
 
 	// A region that holds every list root takes the queue as it is.
 	var whole deferred
-	if left := d.carry(&whole, 0, 128); left != 0 {
+	if left := d.carry(&whole, 0, 128, 32); left != 0 {
 		t.Errorf("highest hole left ends at %d, want none", left)
 	}
 	if len(whole.climbs.off) != 2 || len(d.climbs.off) != 0 {
@@ -3269,5 +3272,761 @@ func TestHasherMisorderedCollapseFillsHoles(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("root %x, want %x", got, want)
+	}
+}
+
+// chunkAlgorithms holds the Algorithm of the dummy hash per chunk size.
+var chunkAlgorithms sync.Map
+
+// chunkAlgorithm returns the Algorithm of the dummy hash of the given chunk
+// size.
+func chunkAlgorithm(t *testing.T, chunk int) *Algorithm {
+	t.Helper()
+	if known, ok := chunkAlgorithms.Load(chunk); ok {
+		if alg, isAlg := known.(*Algorithm); isAlg {
+			return alg
+		}
+	}
+	alg, err := AlgorithmFor(dummyhash.Pairs(chunk), chunk)
+	if err != nil {
+		t.Fatalf("AlgorithmFor: %v", err)
+	}
+	chunkAlgorithms.Store(chunk, alg)
+	return alg
+}
+
+// The functions below are the merkleization of the specification over chunks
+// of any size, written chunk by chunk with the dummy hash.
+
+// refChunks cuts data into chunks of the given size, the last one zero padded.
+func refChunks(data []byte, chunk int) [][]byte {
+	chunks := make([][]byte, 0, (len(data)+chunk-1)/chunk)
+	for off := 0; off < len(data); off += chunk {
+		c := make([]byte, chunk)
+		copy(c, data[off:min(off+chunk, len(data))])
+		chunks = append(chunks, c)
+	}
+	return chunks
+}
+
+// refPack packs values of size bytes each into chunks: a chunk holds as many
+// whole values as fit it and is zero up to its end.
+func refPack(values []byte, size, chunk int) [][]byte {
+	held := chunk / size * size
+	chunks := make([][]byte, 0, (len(values)+held-1)/held)
+	for off := 0; off < len(values); off += held {
+		c := make([]byte, chunk)
+		copy(c, values[off:min(off+held, len(values))])
+		chunks = append(chunks, c)
+	}
+	return chunks
+}
+
+// refChunkPair hashes two chunks into one.
+func refChunkPair(left, right []byte) []byte {
+	return dummyhash.Sum(append(append([]byte(nil), left...), right...))
+}
+
+// refChunkTree is the binary merkleization of chunks, padded with zero subtrees up
+// to limit leaves, and to the chunks there are without a limit.
+func refChunkTree(chunks [][]byte, chunk int, limit uint64) []byte {
+	layer := append([][]byte(nil), chunks...)
+	limit = max(limit, uint64(len(layer)))
+	zero := make([]byte, chunk)
+	for width := uint64(1); width < limit; width <<= 1 {
+		if len(layer)%2 == 1 {
+			layer = append(layer, zero)
+		}
+		next := make([][]byte, len(layer)/2)
+		for i := range next {
+			next[i] = refChunkPair(layer[2*i], layer[2*i+1])
+		}
+		layer = next
+		zero = refChunkPair(zero, zero)
+	}
+	if len(layer) == 0 {
+		return zero
+	}
+	return layer[0]
+}
+
+// refChunkProgressive is the progressive merkleization of chunks: subtrees of 1,
+// 4, 16, ... leaves, each the left child of the node that holds the rest.
+func refChunkProgressive(chunks [][]byte, chunk int, depth uint) []byte {
+	if len(chunks) == 0 {
+		return make([]byte, chunk)
+	}
+	base := min(1<<depth, len(chunks))
+	return refChunkPair(refChunkTree(chunks[:base], chunk, 1<<depth), refChunkProgressive(chunks[base:], chunk, depth+2))
+}
+
+// refChunkMixIn mixes a length into a root.
+func refChunkMixIn(root []byte, num uint64) []byte {
+	length := make([]byte, len(root))
+	binary.LittleEndian.PutUint64(length, num)
+	return refChunkPair(root, length)
+}
+
+// refValues returns count values of size bytes each, none of them zero.
+func refValues(count, size int) []byte {
+	values := make([]byte, count*size)
+	for i := range values {
+		values[i] = byte(i%251 + 1)
+	}
+	return values
+}
+
+// refBitlist returns the SSZ encoding of a bitlist of n bits and the bytes
+// its bits take without the sentinel.
+func refBitlist(n int) (encoded, bits []byte) {
+	encoded = make([]byte, n/8+1)
+	for i := 0; i < n; i++ {
+		if i%3 != 0 {
+			encoded[i/8] |= 1 << (i % 8)
+		}
+	}
+	bits = bytes.Clone(encoded[:(n+7)/8])
+	encoded[n/8] |= 1 << (n % 8)
+	return encoded, bits
+}
+
+// rootOf returns the root a walk leaves on a hasher of the given Algorithm.
+func rootOf(t *testing.T, alg *Algorithm, walk func(h *Hasher)) []byte {
+	t.Helper()
+	h := NewHasherWithAlgorithm(alg)
+	walk(h)
+	root, err := h.HashRootTo(nil)
+	if err != nil {
+		t.Fatalf("HashRootTo: %v", err)
+	}
+	if len(root) != alg.ChunkSize() {
+		t.Fatalf("root of %d bytes, want %d", len(root), alg.ChunkSize())
+	}
+	return root
+}
+
+// A hasher merkleizes chunks of the size of its Algorithm: every node, leaf
+// and root is one chunk, a chunk holds as many whole packed values as fit it,
+// and the limits follow from that. The chunk sizes cover the 32 bytes every
+// value size divides, sizes that some value sizes do not divide (36, 40, 48,
+// 100), and one that is a power of two again (64).
+func TestHasherChunkSizes(t *testing.T) {
+	for _, chunk := range []int{32, 36, 40, 48, 64, 100} {
+		alg := chunkAlgorithm(t, chunk)
+		check := func(t *testing.T, name string, want []byte, walk func(h *Hasher)) {
+			t.Helper()
+			if got := rootOf(t, alg, walk); !bytes.Equal(got, want) {
+				t.Errorf("chunk %d, %s: root %x, want %x", chunk, name, got, want)
+			}
+		}
+
+		t.Run(fmt.Sprintf("chunk%d/container", chunk), func(t *testing.T) {
+			full := refValues(1, chunk)
+			var fields [][]byte
+			for _, field := range [][]byte{
+				binary.LittleEndian.AppendUint64(nil, 0x0102030405060708), {1}, {0xfe},
+				binary.LittleEndian.AppendUint16(nil, 0xbeef), binary.LittleEndian.AppendUint32(nil, 0xdeadbeef),
+				refValues(1, 20), full,
+			} {
+				fields = append(fields, refChunks(field, chunk)...)
+			}
+			check(t, "basic fields", refChunkTree(fields, chunk, 0), func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeNone)
+				h.PutUint64(0x0102030405060708)
+				h.PutBool(true)
+				h.PutUint8(0xfe)
+				h.PutUint16(0xbeef)
+				h.PutUint32(0xdeadbeef)
+				h.PutBytes(refValues(1, 20))
+				h.PutBytes(full)
+				h.Merkleize(idx)
+			})
+		})
+
+		t.Run(fmt.Sprintf("chunk%d/bytes", chunk), func(t *testing.T) {
+			// A value of more than one chunk is merkleized to its root: up to
+			// four chunks through the queue of small values, longer in place.
+			for _, length := range []int{chunk + 1, 2 * chunk, 2*chunk + 1, 4 * chunk, 4*chunk + 1, 11*chunk + 3} {
+				value := refValues(length, 1)
+				check(t, fmt.Sprintf("%d bytes", length), refChunkTree(refChunks(value, chunk), chunk, 0), func(h *Hasher) {
+					h.PutBytes(value)
+				})
+			}
+			// Many of them in one container are reduced together.
+			var fields [][]byte
+			for i := 0; i < 600; i++ {
+				fields = append(fields, refChunkTree(refChunks(refValues(chunk+1+i%(3*chunk), 1), chunk), chunk, 0))
+			}
+			check(t, "queued values", refChunkTree(fields, chunk, 0), func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeNone)
+				for i := 0; i < 600; i++ {
+					h.PutBytes(refValues(chunk+1+i%(3*chunk), 1))
+				}
+				h.Merkleize(idx)
+			})
+		})
+
+		t.Run(fmt.Sprintf("chunk%d/packed", chunk), func(t *testing.T) {
+			for _, size := range []int{1, 2, 4, 8, 16, 32} {
+				for _, count := range []int{0, 1, 5, 7, 33, 700} {
+					values := refValues(count, size)
+					packed := refPack(values, size, chunk)
+					name := fmt.Sprintf("%d values of %d bytes", count, size)
+					appendValues := func(h *Hasher) {
+						for i := 0; i < count; i++ {
+							h.Append(values[i*size : (i+1)*size])
+							if (i+1)%256 == 0 {
+								h.Collapse()
+							}
+						}
+					}
+
+					check(t, name+" as vector", refChunkTree(packed, chunk, 0), func(h *Hasher) {
+						idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(int64(size)))
+						appendValues(h)
+						h.Merkleize(idx)
+					})
+
+					limit := sszutils.PackedChunkLimit(chunk, 1000, uint64(count), uint64(size))
+					check(t, name+" as list", refChunkMixIn(refChunkTree(packed, chunk, limit), uint64(count)), func(h *Hasher) {
+						idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(int64(size)))
+						appendValues(h)
+						h.MerkleizeWithMixin(idx, uint64(count), limit)
+					})
+
+					check(t, name+" as progressive list", refChunkMixIn(refChunkProgressive(packed, chunk, 0), uint64(count)), func(h *Hasher) {
+						idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.PackedTreeType(int64(size)))
+						appendValues(h)
+						h.MerkleizeProgressiveWithMixin(idx, uint64(count))
+					})
+
+					check(t, name+" as progressive vector", refChunkProgressive(packed, chunk, 0), func(h *Hasher) {
+						idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.PackedTreeType(int64(size)))
+						appendValues(h)
+						h.MerkleizeProgressive(idx)
+					})
+				}
+			}
+
+			// The values of a packed scope are put as well as appended.
+			values := binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(nil, 7), 9)
+			check(t, "put values", refChunkTree(refPack(values, 8, chunk), chunk, 0), func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+				h.PutUint64(7)
+				h.PutUint64(9)
+				h.Merkleize(idx)
+			})
+		})
+
+		t.Run(fmt.Sprintf("chunk%d/composite", chunk), func(t *testing.T) {
+			for _, count := range []int{0, 1, 3, 300, 1100} {
+				roots := make([][]byte, count)
+				for i := range roots {
+					var fields [][]byte
+					for f := 0; f < 3; f++ {
+						fields = append(fields, refChunks(binary.LittleEndian.AppendUint64(nil, uint64(i*3+f)), chunk)...)
+					}
+					roots[i] = refChunkTree(fields, chunk, 0)
+				}
+				walkElements := func(h *Hasher) {
+					for i := 0; i < count; i++ {
+						elem := h.StartTree(sszutils.TreeTypeNone)
+						for f := 0; f < 3; f++ {
+							h.PutUint64(uint64(i*3 + f))
+						}
+						h.Merkleize(elem)
+						if (i+1)%256 == 0 {
+							h.Collapse()
+						}
+					}
+				}
+				check(t, fmt.Sprintf("list of %d containers", count), refChunkMixIn(refChunkTree(roots, chunk, 2048), uint64(count)), func(h *Hasher) {
+					idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
+					walkElements(h)
+					h.MerkleizeWithMixin(idx, uint64(count), 2048)
+				})
+				check(t, fmt.Sprintf("progressive list of %d containers", count), refChunkMixIn(refChunkProgressive(roots, chunk, 0), uint64(count)), func(h *Hasher) {
+					idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
+					walkElements(h)
+					h.MerkleizeProgressiveWithMixin(idx, uint64(count))
+				})
+			}
+		})
+
+		t.Run(fmt.Sprintf("chunk%d/bitlist", chunk), func(t *testing.T) {
+			for _, n := range []int{0, 1, 7, 8, 8*chunk - 1, 8 * chunk, 8*chunk + 1, 40 * chunk} {
+				encoded, bits := refBitlist(n)
+				limit := sszutils.BitlistChunkLimit(chunk, 64*uint64(chunk))
+				want := refChunkMixIn(refChunkTree(refChunks(bits, chunk), chunk, limit), uint64(n))
+				check(t, fmt.Sprintf("bitlist of %d bits", n), want, func(h *Hasher) {
+					h.PutBitlist(encoded, 64*uint64(chunk))
+				})
+				check(t, fmt.Sprintf("bitlist of %d bits in a scope", n), want, func(h *Hasher) {
+					content, size := ParseBitlistWithHasher(h, encoded)
+					idx := h.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(1))
+					h.AppendBytes32(content)
+					h.MerkleizeWithMixin(idx, size, limit)
+				})
+
+				// The progressive tree counts every chunk the bits take.
+				padded := refChunks(bits, chunk)
+				for len(padded) < (n+8*chunk-1)/(8*chunk) {
+					padded = append(padded, make([]byte, chunk))
+				}
+				progressive := refChunkMixIn(refChunkProgressive(padded, chunk, 0), uint64(n))
+				check(t, fmt.Sprintf("progressive bitlist of %d bits", n), progressive, func(h *Hasher) {
+					h.PutProgressiveBitlist(encoded)
+				})
+				check(t, fmt.Sprintf("progressive bitlist of %d bits in a scope", n), progressive, func(h *Hasher) {
+					content, size := ParseProgressiveBitlistWithHasher(h, encoded)
+					idx := h.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(1))
+					h.AppendBytes32(content)
+					h.MerkleizeProgressiveWithMixin(idx, size)
+				})
+			}
+		})
+
+		t.Run(fmt.Sprintf("chunk%d/active fields", chunk), func(t *testing.T) {
+			var fields [][]byte
+			for f := 0; f < 5; f++ {
+				fields = append(fields, refChunks(binary.LittleEndian.AppendUint64(nil, uint64(f+1)), chunk)...)
+			}
+			for _, length := range []int{0, 1, chunk, chunk + 1, 3 * chunk} {
+				active := refValues(length, 1)
+				mixin := make([]byte, chunk)
+				copy(mixin, active)
+				if length > chunk {
+					mixin = refChunkTree(refChunks(active, chunk), chunk, 0)
+				}
+				want := refChunkPair(refChunkProgressive(fields, chunk, 0), mixin)
+				check(t, fmt.Sprintf("%d bytes of active fields", length), want, func(h *Hasher) {
+					idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
+					for f := 0; f < 5; f++ {
+						h.PutUint64(uint64(f + 1))
+					}
+					h.MerkleizeProgressiveWithActiveFields(idx, active)
+				})
+			}
+		})
+
+		t.Run(fmt.Sprintf("chunk%d/arrays", chunk), func(t *testing.T) {
+			numbers := make([]uint64, 23)
+			var encoded []byte
+			for i := range numbers {
+				numbers[i] = uint64(i)*0x0101010101010101 + 1
+				encoded = binary.LittleEndian.AppendUint64(encoded, numbers[i])
+			}
+			packed := refPack(encoded, 8, chunk)
+			check(t, "uint64 array", refChunkTree(packed, chunk, 0), func(h *Hasher) {
+				h.PutUint64Array(numbers)
+			})
+			limit := sszutils.PackedChunkLimit(chunk, 100, 23, 8)
+			check(t, "uint64 array with a limit", refChunkMixIn(refChunkTree(packed, chunk, limit), 23), func(h *Hasher) {
+				h.PutUint64Array(numbers, 100)
+			})
+
+			roots := make([][]byte, 5)
+			for i := range roots {
+				roots[i] = bytes.Repeat([]byte{byte(i + 1)}, chunk)
+			}
+			check(t, "root vector", refChunkTree(roots, chunk, 0), func(h *Hasher) {
+				if err := h.PutRootVector(roots); err != nil {
+					t.Fatalf("PutRootVector: %v", err)
+				}
+			})
+			check(t, "root vector with a limit", refChunkMixIn(refChunkTree(roots, chunk, 16), 5), func(h *Hasher) {
+				if err := h.PutRootVector(roots, 16); err != nil {
+					t.Fatalf("PutRootVector: %v", err)
+				}
+			})
+			h := NewHasherWithAlgorithm(alg)
+			if err := h.PutRootVector([][]byte{make([]byte, chunk-1)}); err == nil {
+				t.Errorf("chunk %d: PutRootVector took a root of %d bytes", chunk, chunk-1)
+			}
+		})
+	}
+}
+
+// The root of a hasher is one chunk: HashRootTo appends it whatever its size,
+// and HashRoot hands out the 32 bytes of a hasher of 32-byte chunks and
+// refuses any other.
+func TestHasherRootSizes(t *testing.T) {
+	for _, chunk := range []int{32, 40, 64} {
+		alg := chunkAlgorithm(t, chunk)
+		h := NewHasherWithAlgorithm(alg)
+		if h.ChunkSize() != chunk || alg.ChunkSize() != chunk {
+			t.Errorf("chunk %d: hasher reports %d, algorithm %d", chunk, h.ChunkSize(), alg.ChunkSize())
+		}
+		h.PutUint64(5)
+		want := make([]byte, chunk)
+		want[0] = 5
+		if tail := h.Hash(); !bytes.Equal(tail, want) {
+			t.Errorf("chunk %d: Hash = %x, want %x", chunk, tail, want)
+		}
+		if root, err := h.HashRootTo([]byte{0xaa}); err != nil || !bytes.Equal(root, append([]byte{0xaa}, want...)) {
+			t.Errorf("chunk %d: HashRootTo = %x, %v", chunk, root, err)
+		}
+
+		root, err := h.HashRoot()
+		switch {
+		case chunk == 32 && (err != nil || !bytes.Equal(root[:], want)):
+			t.Errorf("chunk 32: HashRoot = %x, %v", root, err)
+		case chunk != 32 && (!errors.Is(err, sszutils.ErrChunkSizeMismatch) || root != [32]byte{}):
+			t.Errorf("chunk %d: HashRoot = %x, %v; want ErrChunkSizeMismatch", chunk, root, err)
+		}
+
+		// A walk that is not finished has no root of any size, and a failure
+		// of the walk is what both report.
+		h.Reset()
+		h.PutUint64(1)
+		h.PutUint64(2)
+		if rootBytes, rootErr := h.HashRootTo([]byte{1}); rootErr == nil || !bytes.Equal(rootBytes, []byte{1}) {
+			t.Errorf("chunk %d: HashRootTo of two chunks = %x, %v", chunk, rootBytes, rootErr)
+		}
+		h.Reset()
+		h.StartTree(sszutils.TreeTypeNone)
+		if _, rootErr := h.HashRootTo(nil); rootErr == nil {
+			t.Errorf("chunk %d: HashRootTo with an open scope succeeded", chunk)
+		}
+		refusal := errors.New("refused")
+		h.Reset()
+		h.setHashErr(refusal)
+		if _, rootErr := h.HashRootTo(nil); !errors.Is(rootErr, refusal) {
+			t.Errorf("chunk %d: HashRootTo after a failure: %v", chunk, rootErr)
+		}
+		if _, rootErr := h.HashRoot(); !errors.Is(rootErr, refusal) {
+			t.Errorf("chunk %d: HashRoot after a failure: %v", chunk, rootErr)
+		}
+	}
+}
+
+// A packed scope whose values do not fit in a chunk cannot be laid out in
+// chunks of that size: the hasher refuses it instead of failing.
+func TestHasherRefusesPackedValuesLargerThanAChunk(t *testing.T) {
+	for _, chunk := range []int{32, 36, 40, 48, 64} {
+		h := NewHasherWithAlgorithm(chunkAlgorithm(t, chunk))
+		idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(64))
+		h.Append(make([]byte, 64))
+		h.Merkleize(idx)
+		_, err := h.HashRootTo(nil)
+		switch {
+		case chunk == 32 || chunk == 64:
+			if err != nil {
+				t.Errorf("chunk %d: %v", chunk, err)
+			}
+		case !errors.Is(err, sszutils.ErrChunkSizeMismatch):
+			t.Errorf("chunk %d: err = %v, want ErrChunkSizeMismatch", chunk, err)
+		}
+	}
+}
+
+// Code written for chunks of 32 bytes says nothing about the layout of its
+// scopes and computes its chunk limits for 32 bytes. A hasher of 32-byte
+// chunks takes it as it is; a hasher of another chunk size refuses every
+// tree scope that names no layout, every legacy scope and every limit no
+// scope vouches for, where it would otherwise answer with the root of another
+// tree.
+func TestHasherRefusesUnsizedWalks(t *testing.T) {
+	walks := map[string]func(h *Hasher){
+		"packed scope without a value size": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+			h.AppendUint64(1)
+			h.Merkleize(idx)
+		},
+		"tree scope that names no layout": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			h.PutUint64(1)
+			h.Merkleize(idx)
+		},
+		"limit on a scope of no shape": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeNone)
+			h.PutUint64(1)
+			h.MerkleizeWithMixin(idx, 1, 4)
+		},
+		"progressive scope that names no layout": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeProgressive)
+			h.PutUint64(1)
+			h.MerkleizeProgressive(idx)
+		},
+		"packed values in a tree scope, empty": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			h.FillUpTo32()
+			h.MerkleizeWithMixin(idx, 0, 3)
+		},
+		"packed values in a tree scope": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			h.AppendUint32(1)
+			h.AppendUint32(2)
+			h.FillUpTo32()
+			h.MerkleizeWithMixin(idx, 2, 3)
+		},
+		"wide values in a tree scope without a limit": func(h *Hasher) {
+			idx := h.StartTree(sszutils.TreeTypeBinary)
+			for i := range uint64(6) {
+				h.AppendUint64(i)
+			}
+			h.FillUpTo32()
+			h.Merkleize(idx)
+		},
+		"legacy scope": func(h *Hasher) {
+			idx := h.Index()
+			h.PutUint64(1)
+			h.Merkleize(idx)
+		},
+		"limit on a legacy scope": func(h *Hasher) {
+			idx := h.Index()
+			h.PutUint64(1)
+			h.MerkleizeWithMixin(idx, 1, 4)
+		},
+		"limit without a scope": func(h *Hasher) {
+			idx := h.CurrentIndex()
+			h.PutUint64(1)
+			h.MerkleizeWithMixin(idx, 1, 4)
+		},
+	}
+	for name, walk := range walks {
+		for _, chunk := range []int{32, 40, 64} {
+			h := NewHasherWithAlgorithm(chunkAlgorithm(t, chunk))
+			walk(h)
+			_, err := h.HashRootTo(nil)
+			switch {
+			case chunk == 32 && err != nil:
+				t.Errorf("%s, chunk 32: %v", name, err)
+			case chunk != 32 && !errors.Is(err, sszutils.ErrChunkSizeMismatch):
+				t.Errorf("%s, chunk %d: err = %v, want ErrChunkSizeMismatch", name, chunk, err)
+			}
+		}
+	}
+
+	// A scope of no shape, an unpacked tree scope and a packed scope that
+	// names its value size are taken under every chunk size, and the latter
+	// two vouch for the limit.
+	for _, chunk := range []int{32, 40, 64} {
+		h := NewHasherWithAlgorithm(chunkAlgorithm(t, chunk))
+		outer := h.StartTree(sszutils.TreeTypeNone)
+		list := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
+		h.PutUint64(1)
+		h.MerkleizeWithMixin(list, 1, 4)
+		packed := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+		h.AppendUint64(1)
+		h.MerkleizeWithMixin(packed, 1, 4)
+		h.Merkleize(outer)
+		if _, err := h.HashRootTo(nil); err != nil {
+			t.Errorf("chunk %d: sized walk refused: %v", chunk, err)
+		}
+	}
+}
+
+// The chunks of a region are counted exactly for every chunk size and every
+// buffer length of up to 48 bits.
+func TestHasherChunkCount(t *testing.T) {
+	for _, chunk := range []int{32, 33, 36, 40, 48, 63, 64, 100, 127, 1000, 4096, 65535, 65536, 65537, 1 << 20} {
+		family := &hashFamily{}
+		family.table.Store(newZeroTable(chunk))
+		h := &Hasher{}
+		h.bind(&Algorithm{chunk: chunk, family: family})
+		if (h.recip == 0) != (chunk > maxRecipChunk) {
+			t.Fatalf("chunk %d: recip %d", chunk, h.recip)
+		}
+		for _, length := range []uint64{0, 1, uint64(chunk) - 1, uint64(chunk), uint64(chunk) + 1, 2*uint64(chunk) - 1, 1<<20 - 1, 1 << 20, 1<<31 - 1, 1<<32 - 1, 1 << 32, 1<<40 + 12345, 1<<47 - 1, 1<<48 - 1} {
+			if length > math.MaxInt-uint64(chunk) {
+				// no buffer of this platform is that long
+				continue
+			}
+			n := int(length)
+			for _, m := range []int{n, n / chunk * chunk, n/chunk*chunk + chunk - 1} {
+				if got := h.chunks(m); got != m/chunk {
+					t.Fatalf("chunk %d: chunks(%d) = %d, want %d", chunk, m, got, m/chunk)
+				}
+				if got := h.rest(m); got != m%chunk {
+					t.Fatalf("chunk %d: rest(%d) = %d, want %d", chunk, m, got, m%chunk)
+				}
+			}
+		}
+		for _, n := range []int{-1, -chunk + 1, -chunk, -chunk - 1, -1 << 20, math.MinInt} {
+			if got := h.chunks(n); got != 0 {
+				t.Fatalf("chunk %d: chunks(%d) = %d, want 0", chunk, n, got)
+			}
+		}
+	}
+}
+
+// A scope closed below one that is still open leaves that one beginning past
+// the end of the buffer. It holds nothing: a hint on it reduces nothing and
+// grows nothing, with and without background hashing, and the walk ends
+// reporting the scope that was never closed.
+func TestHasherScopeClosedBelowOpenScope(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	defer DisableAsyncHashing()
+
+	walks := map[string]func(h *Hasher, outer int){
+		"binary scope": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
+			h.PutUint64(3)
+			h.PutUint64(4)
+			h.Merkleize(outer)
+			h.Collapse()
+		},
+		"progressive scope": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
+			h.PutUint64(3)
+			h.PutUint64(4)
+			h.Merkleize(outer)
+			h.Collapse()
+		},
+		"packed scope appended to": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+			h.AppendUint64(3)
+			h.Merkleize(outer)
+			h.AppendUint64(4)
+			h.Collapse()
+		},
+		"collapsed binary scope": func(h *Hasher, outer int) {
+			h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
+			for i := 0; i < 600; i++ {
+				h.PutUint64(uint64(i))
+			}
+			h.Collapse()
+			h.Merkleize(outer)
+			h.PutUint64(5)
+			h.Collapse()
+		},
+		"progressive scope behind its roots": func(h *Hasher, _ int) {
+			inner := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
+			for i := 0; i < 600; i++ {
+				h.PutUint64(uint64(i))
+			}
+			h.Collapse()
+			h.Merkleize(inner + h.ChunkSize())
+			h.Collapse()
+		},
+	}
+	for _, chunk := range []int{32, 40} {
+		alg := SHA256Native
+		if chunk != sszutils.DefaultChunkSize {
+			alg = chunkAlgorithm(t, chunk)
+		}
+		for _, async := range []bool{false, true} {
+			DisableAsyncHashing()
+			if async {
+				EnableAsyncHashing(2)
+			}
+			for name, walk := range walks {
+				h := NewHasherWithAlgorithm(alg)
+				h.SetAsyncHashing(async)
+				before := cap(h.buf)
+				outer := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
+				h.PutUint64(1)
+				h.PutUint64(2)
+				walk(h, outer)
+				if cap(h.buf) != before {
+					t.Errorf("chunk %d, async %v, %s: buffer grew from %d to %d bytes", chunk, async, name, before, cap(h.buf))
+				}
+				if _, err := h.HashRootTo(nil); err == nil || err.Error() != "unfinished hashing scopes" {
+					t.Errorf("chunk %d, async %v, %s: err = %v, want the unfinished scopes", chunk, async, name, err)
+				}
+			}
+		}
+	}
+}
+
+// A scope reduced in another shape than it was opened for is refused whether
+// its values fill the chunks of the hasher evenly or are laid out in chunks
+// when it closes.
+func TestHasherPackedScopeShape(t *testing.T) {
+	closes := map[string]struct {
+		shape sszutils.TreeType
+		close func(h *Hasher, idx int)
+	}{
+		"binary as progressive":               {sszutils.TreeTypeBinary, func(h *Hasher, idx int) { h.MerkleizeProgressive(idx) }},
+		"binary as progressive with mixin":    {sszutils.TreeTypeBinary, func(h *Hasher, idx int) { h.MerkleizeProgressiveWithMixin(idx, 4) }},
+		"binary as progressive active fields": {sszutils.TreeTypeBinary, func(h *Hasher, idx int) { h.MerkleizeProgressiveWithActiveFields(idx, []byte{1}) }},
+		"progressive as binary":               {sszutils.TreeTypeProgressive, func(h *Hasher, idx int) { h.Merkleize(idx) }},
+		"progressive as binary with mixin":    {sszutils.TreeTypeProgressive, func(h *Hasher, idx int) { h.MerkleizeWithMixin(idx, 4, 8) }},
+	}
+	for _, chunk := range []int{32, 40} {
+		alg := SHA256Native
+		if chunk != sszutils.DefaultChunkSize {
+			alg = chunkAlgorithm(t, chunk)
+		}
+		// Values of 8 bytes fill a chunk of 40 bytes evenly, values of 16 do
+		// not.
+		for _, size := range []int64{8, 16} {
+			for name, tc := range closes {
+				h := NewHasherWithAlgorithm(alg)
+				idx := h.StartTree(tc.shape | sszutils.PackedTreeType(size))
+				h.Append(make([]byte, 64))
+				tc.close(h, idx)
+				if err := h.HashErr(); !errors.Is(err, sszutils.ErrScopeShapeMismatch) {
+					t.Errorf("chunk %d, values of %d bytes, %s: err = %v, want ErrScopeShapeMismatch", chunk, size, name, err)
+				}
+
+				// A scope opened without a shape takes either reduction.
+				h = NewHasherWithAlgorithm(alg)
+				idx = h.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(size))
+				h.Append(make([]byte, 64))
+				tc.close(h, idx)
+				if err := h.HashErr(); errors.Is(err, sszutils.ErrScopeShapeMismatch) {
+					t.Errorf("chunk %d, values of %d bytes, undeclared scope closed like %q: err = %v", chunk, size, name, err)
+				}
+			}
+		}
+	}
+}
+
+// A pooled hasher takes the chunk size of the Algorithm it is drawn for, and
+// a hasher made from a hash.Hash that of its digest.
+func TestHasherChunkSizeSources(t *testing.T) {
+	wide := chunkAlgorithm(t, 40)
+	h := wide.Pool().Get()
+	if h.ChunkSize() != 40 || len(h.pair) != 80 || h.chunks(119) != 2 || h.rest(119) != 39 {
+		t.Errorf("pooled hasher: chunk %d, pair %d, chunks %d, rest %d", h.ChunkSize(), len(h.pair), h.chunks(119), h.rest(119))
+	}
+	wide.Pool().Put(h)
+	if sha := NewHasher(); sha.ChunkSize() != 32 || sha.chunks(95) != 2 || sha.rest(95) != 31 {
+		t.Errorf("SHA256 hasher: chunk %d, chunks %d, rest %d", sha.ChunkSize(), sha.chunks(95), sha.rest(95))
+	}
+	// A hasher handed to the pool of another Algorithm follows it.
+	other := chunkAlgorithm(t, 64)
+	other.Pool().Put(NewHasherWithAlgorithm(wide))
+	if h = other.Pool().Get(); h.Algorithm() != other || h.ChunkSize() != 64 || h.chunks(191) != 2 || len(h.pair) != 128 {
+		t.Errorf("rebound hasher: chunk %d, chunks %d, pair %d", h.ChunkSize(), h.chunks(191), len(h.pair))
+	}
+
+	// SHA-512 digests are 64 bytes: the hasher merkleizes 64-byte chunks.
+	digest := NewHasherWithHash(sha512.New())
+	sha512Alg, err := AlgorithmFor(NativeHashWrapperFactory(sha512.New), 64)
+	if err != nil {
+		t.Fatalf("AlgorithmFor: %v", err)
+	}
+	walk := func(h *Hasher) {
+		idx := h.StartTree(sszutils.TreeTypeNone)
+		h.PutUint64(1)
+		h.PutBytes(refValues(100, 1))
+		h.PutUint64(3)
+		h.Merkleize(idx)
+	}
+	walk(digest)
+	got, err := digest.HashRootTo(nil)
+	if want := rootOf(t, sha512Alg, walk); err != nil || !bytes.Equal(got, want) || len(got) != 64 {
+		t.Errorf("hasher of a SHA-512 instance: root %x, %v; want %x", got, err, want)
+	}
+	if !digest.Algorithm().Compatible(sha512Alg) {
+		t.Error("the hasher of a SHA-512 instance is not compatible with the SHA-512 algorithm")
+	}
+
+	// A digest below 32 bytes is no chunk a basic value fits.
+	short := NewHasherWithHash(sha512.New512_224())
+	for range 2 {
+		short.PutUint64(1)
+		if _, err = short.HashRootTo(nil); err == nil {
+			t.Error("a hasher of 28-byte digests has a root")
+		}
+		idx := short.StartTree(sszutils.TreeTypeNone)
+		short.PutUint64(2)
+		short.Merkleize(idx)
+		if short.HashErr() == nil {
+			t.Error("a hasher of 28-byte digests hashed a pair")
+		}
+		short.Reset()
 	}
 }

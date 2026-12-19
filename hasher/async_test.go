@@ -517,7 +517,7 @@ func TestAsyncEnableDisable(t *testing.T) {
 	jobs := make([]*asyncJob, 0, asyncRunners.Load())
 	for int64(len(jobs)) < asyncRunners.Load() {
 		st.admit <- struct{}{}
-		job := &asyncJob{st: st, fn: blockFn, in: make([]byte, 64), outLen: 32,
+		job := &asyncJob{st: st, fn: blockFn, in: make([]byte, 64), outLen: 32, chunk: 32,
 			done: make(chan struct{}, 1)}
 		asyncHandoff <- job
 		<-started
@@ -2154,7 +2154,7 @@ func TestAsyncHandoffFullWalkReducesJob(t *testing.T) { //nolint:paralleltest //
 	jobs := make([]*asyncJob, 0, workers+cap(asyncHandoff))
 	hand := func(fn HashFn) {
 		st.admit <- struct{}{}
-		job := &asyncJob{st: st, fn: fn, in: make([]byte, 64), outLen: 32, done: make(chan struct{}, 1)}
+		job := &asyncJob{st: st, fn: fn, in: make([]byte, 64), outLen: 32, chunk: 32, done: make(chan struct{}, 1)}
 		ensureAsyncRunner(st)
 		asyncHandoff <- job
 		jobs = append(jobs, job)
@@ -2268,6 +2268,93 @@ func TestAsyncFullQueueTravelsWithJob(t *testing.T) { //nolint:paralleltest // a
 		if onWalker.Load() != 0 || onRunner.Load() == 0 {
 			t.Errorf("%s: %d full-queue hash calls on the walk and %d in a job, want all in a job",
 				tc.name, onWalker.Load(), onRunner.Load())
+		}
+	}
+}
+
+// Background reduction hashes chunks of the hasher's size: runs, element
+// subtrees and progressive groups of a hasher of another chunk size than 32
+// bytes reduce to the roots its synchronous walk gives.
+func TestAsyncChunkSizes(t *testing.T) {
+	defer DisableAsyncHashing()
+
+	for _, chunk := range []int{36, 40, 64} {
+		alg := chunkAlgorithm(t, chunk)
+		values := make([]byte, 8*300000)
+		for i := range values {
+			values[i] = byte(i*7 + 1)
+		}
+
+		walks := map[string]func(h *Hasher){
+			"packed list appended whole": func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+				h.Append(values)
+				h.MerkleizeWithMixin(idx, uint64(len(values)/8), sszutils.PackedChunkLimit(chunk, 1<<30, 0, 8))
+			},
+			"packed list appended in pieces": func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+				for off := 0; off < len(values); off += 8 * 250 {
+					h.Append(values[off : off+8*250])
+					h.Collapse()
+				}
+				h.MerkleizeWithMixin(idx, uint64(len(values)/8), sszutils.PackedChunkLimit(chunk, 1<<30, 0, 8))
+			},
+			"progressive packed list": func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.PackedTreeType(8))
+				h.Append(values)
+				h.MerkleizeProgressiveWithMixin(idx, uint64(len(values)/8))
+			},
+			"list of containers": func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
+				for i := 0; i < 20000; i++ {
+					elem := h.StartTree(sszutils.TreeTypeNone)
+					for f := 0; f < 6; f++ {
+						h.PutUint64(uint64(i*8 + f))
+					}
+					h.PutBytes(values[i : i+48])
+					h.PutBytes(values[i : i+chunk])
+					h.Merkleize(elem)
+					if (i+1)%256 == 0 {
+						h.Collapse()
+					}
+				}
+				h.MerkleizeWithMixin(idx, 20000, 1<<20)
+			},
+			"progressive list of containers": func(h *Hasher) {
+				idx := h.StartTree(sszutils.TreeTypeProgressive | sszutils.TreeTypeUnpacked)
+				for i := 0; i < 20000; i++ {
+					elem := h.StartTree(sszutils.TreeTypeNone)
+					for f := 0; f < 4; f++ {
+						h.PutUint64(uint64(i*4 + f))
+					}
+					h.Merkleize(elem)
+					if (i+1)%256 == 0 {
+						h.Collapse()
+					}
+				}
+				h.MerkleizeProgressiveWithMixin(idx, 20000)
+			},
+		}
+		for name, walk := range walks {
+			DisableAsyncHashing()
+			sync := NewHasherWithAlgorithm(alg)
+			walk(sync)
+			want, err := sync.HashRootTo(nil)
+			if err != nil {
+				t.Fatalf("chunk %d, %s: synchronous root: %v", chunk, name, err)
+			}
+
+			EnableAsyncHashing(4)
+			async := NewHasherWithAlgorithm(alg)
+			for round := 0; round < 2; round++ {
+				async.SetAsyncHashing(true)
+				walk(async)
+				got, rootErr := async.HashRootTo(nil)
+				if rootErr != nil || !bytes.Equal(got, want) {
+					t.Errorf("chunk %d, %s, round %d: async root %x, %v; want %x", chunk, name, round, got, rootErr, want)
+				}
+				async.Reset()
+			}
 		}
 	}
 }
