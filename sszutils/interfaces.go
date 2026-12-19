@@ -11,6 +11,8 @@
 // with fastssz and dynamic SSZ implementations.
 package sszutils
 
+import "math/bits"
+
 // FastsszValueMarshaler is the interface implemented by types that marshal
 // themselves into a buffer of their own.
 type FastsszValueMarshaler interface {
@@ -147,7 +149,18 @@ type DynamicSpecs interface {
 	ResolveSpecValue(name string) (bool, uint64, error)
 }
 
-// TreeType specifies the merkle tree shape for an SSZ object scope.
+// TreeType specifies the merkle tree shape for an SSZ object scope, and how
+// the scope is laid out in chunks. Its bits:
+//
+//	bit 7   bits 6-4  bits 3-2  bits 1-0
+//	packed  layout    unused    shape
+//
+//	shape:  TreeTypeNone (0), TreeTypeBinary (1), TreeTypeProgressive (2)
+//	packed: TreeTypePacked, the scope packs basic values
+//	layout: in a packed scope the size of its values as PackedTreeType
+//	        writes it (1 to 7 for 1, 2, 4, 8, 16, 32 and 64 bytes), in any
+//	        other scope TreeTypeUnpacked (1); 0 for a scope that says
+//	        nothing about its layout
 type TreeType uint8
 
 const (
@@ -162,14 +175,80 @@ const (
 	// is combined with the shape (TreeTypeBinary|TreeTypePacked). Inside a
 	// packed scope the walker's Put* methods append the value's packed bytes
 	// instead of a padded chunk; the scope pads the trailing chunk itself.
+	//
+	// A chunk holds as many whole values as fit it, so a walker has to know
+	// the size of the values to lay them out: PackedTreeType names it. A
+	// packed scope without a size is one of chunks of DefaultChunkSize bytes,
+	// which every basic value size divides; a walker of another chunk size
+	// refuses it.
 	TreeTypePacked TreeType = 0x80
+
+	// TreeTypeUnpacked marks a tree scope that is not packed and whose
+	// elements are one chunk of the walker each, whatever the size of a
+	// chunk: the elements of a composite list or vector. It is combined with
+	// the shape (TreeTypeBinary|TreeTypeUnpacked), and not with
+	// TreeTypePacked or PackedTreeType.
+	//
+	// A scope of the shape TreeTypeBinary or TreeTypeProgressive that is
+	// neither marked with it nor names the size of its packed values may hold
+	// values packed into chunks of DefaultChunkSize bytes; a walker of
+	// another chunk size refuses it.
+	TreeTypeUnpacked TreeType = 0x10
+
+	// treeTypeSizeMask holds what a scope says about its layout. In a packed
+	// scope it is the size of the values: the bit length of the size, which
+	// is a power of two, and 0 for none. In a scope that is not packed it is
+	// TreeTypeUnpacked, or 0.
+	treeTypeSizeMask TreeType = 0x70
 )
+
+// treeTypeSizeShift is the position of treeTypeSizeMask in a TreeType.
+const treeTypeSizeShift = 4
+
+// DefaultChunkSize is the chunk size of the SHA256 merkleization of the
+// consensus specification, and of a hash walker that reports none.
+const DefaultChunkSize = 32
+
+// PackedTreeType returns the flags of a scope that packs basic values of size
+// bytes each, to be combined with the shape of the scope
+// (TreeTypeBinary|PackedTreeType(8)). The size is a power of two of up to 64
+// bytes; any other size gives TreeTypePacked without a size. It is taken as
+// a type descriptor holds it.
+func PackedTreeType(size int64) TreeType {
+	if size <= 0 || size > 64 || size&(size-1) != 0 {
+		return TreeTypePacked
+	}
+
+	return TreeTypePacked | TreeType(bits.Len8(uint8(size)))<<treeTypeSizeShift
+}
+
+// PackedSize returns the size in bytes of the values a packed scope of this
+// type holds, and 0 for a scope that names none.
+func (t TreeType) PackedSize() int {
+	if t&TreeTypePacked == 0 || t&treeTypeSizeMask == 0 {
+		return 0
+	}
+
+	return 1 << ((t&treeTypeSizeMask)>>treeTypeSizeShift - 1)
+}
+
+// HasLayout reports whether a scope of this type says how it is laid out in
+// the chunks of its walker: a packed scope by the size of its values, any
+// other scope by TreeTypeUnpacked.
+func (t TreeType) HasLayout() bool {
+	return t&treeTypeSizeMask != 0
+}
+
+// Shape returns the tree shape of the scope without its packing flags.
+func (t TreeType) Shape() TreeType {
+	return t &^ (TreeTypePacked | treeTypeSizeMask)
+}
 
 // HashWalker is our own interface that mirrors fastssz.HashWalker
 // This allows us to avoid importing fastssz directly while still being
 // compatible with types that implement HashTreeRootWith
 type HashWalker interface {
-	// Hash returns the last 32 bytes of the walker's state: the latest hash
+	// Hash returns the last chunk of the walker's state: the latest hash
 	// generated during merkleize, or bytes appended since that are not
 	// merkleized yet; deferred reductions are completed first. The returned
 	// slice is only valid until the next walker operation.
@@ -177,6 +256,10 @@ type HashWalker interface {
 
 	// HashErr reports the first failure the walker recorded, or nil.
 	HashErr() error
+
+	// ChunkSize returns the size in bytes of the chunks the walker hashes: of
+	// every node, leaf and root of its tree.
+	ChunkSize() int
 
 	// Methods for appending single values
 	AppendBool(b bool)
@@ -217,6 +300,10 @@ type HashWalker interface {
 	MerkleizeProgressiveWithMixin(indx int, num uint64)
 	MerkleizeProgressiveWithActiveFields(indx int, activeFields []byte)
 
-	// HashRoot methods
+	// HashRoot returns the root of a walker of 32-byte chunks; a walker of
+	// another chunk size reports ErrChunkSizeMismatch. HashRootTo appends
+	// the root, one chunk of any size, to buf and returns the extended
+	// slice; on an error buf is returned as it is.
 	HashRoot() ([32]byte, error)
+	HashRootTo(buf []byte) ([]byte, error)
 }

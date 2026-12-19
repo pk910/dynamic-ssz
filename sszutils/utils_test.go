@@ -307,6 +307,8 @@ func (m *mockHashWalker) MerkleizeProgressive(_ int)                           {
 func (m *mockHashWalker) MerkleizeProgressiveWithMixin(_ int, _ uint64)        {}
 func (m *mockHashWalker) MerkleizeProgressiveWithActiveFields(_ int, _ []byte) {}
 func (m *mockHashWalker) HashRoot() ([32]byte, error)                          { return [32]byte{}, nil }
+func (m *mockHashWalker) HashRootTo(buf []byte) ([]byte, error)                { return buf, nil }
+func (m *mockHashWalker) ChunkSize() int                                       { return 32 }
 
 func TestHashUint64Slice_Empty(t *testing.T) {
 	hh := &mockHashWalker{}

@@ -44,6 +44,15 @@ func (e *Engine) oracleChecks(entry corpus.TypeEntry, ds *dynssz.DynSsz, instanc
 			} else if detail, ok = referenceSecondHashCheck(instance, secondRoot); !ok {
 				report(IssueReferenceMismatch, "reference", detail, encoded)
 			}
+			// And one under every chunk size, where the tree takes another shape.
+			for i, wideHash := range wideHashes {
+				wideRoot, wideErr := ds.HashTreeRootTo(instance, nil, dynssz.WithHashAlgorithm(wideHash))
+				if wideErr != nil {
+					report(IssueReferenceMismatch, "reference", fmt.Sprintf("root of %d byte chunks: %v", oracleWide[i].chunk, wideErr), encoded)
+				} else if detail, ok = referenceWideHashCheck(instance, oracleWide[i], wideRoot); !ok {
+					report(IssueReferenceMismatch, "reference", detail, encoded)
+				}
+			}
 		} else {
 			e.stats.ReferenceSkips.Add(1)
 		}

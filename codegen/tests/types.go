@@ -10,6 +10,7 @@ import (
 
 	dynssz "github.com/pk910/dynamic-ssz"
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
@@ -2127,6 +2128,58 @@ type ForeignHashWithHolder struct {
 }
 
 var ForeignHashWithHolder_Payload = ForeignHashWithHolder{F: ForeignHashWith{A: 0x0102030405060708}, Y: 9}
+
+// LegacyWalker stands for the walker interface of a third-party library: it
+// has what a hash method laid out for 32-byte chunks calls, and no ChunkSize.
+type LegacyWalker interface {
+	Index() int
+	Append(b []byte)
+	Merkleize(indx int)
+}
+
+// ForeignLegacyRoots hashes its two roots as a method written against
+// LegacyWalker does: appended as the 32-byte chunks they are.
+type ForeignLegacyRoots struct{ R [2][32]byte }
+
+func (f *ForeignLegacyRoots) HashTreeRootWith(hh LegacyWalker) error {
+	indx := hh.Index()
+	hh.Append(f.R[0][:])
+	hh.Append(f.R[1][:])
+	hh.Merkleize(indx)
+	return nil
+}
+
+type ForeignLegacyRootsHolder struct {
+	X uint64
+	L ForeignLegacyRoots
+}
+
+var ForeignLegacyRootsHolder_Payload = ForeignLegacyRootsHolder{
+	X: 7,
+	L: ForeignLegacyRoots{R: [2][32]byte{{1, 31: 2}, {3, 31: 4}}},
+}
+
+// ForeignSizedRoots is ForeignLegacyRoots with a method over the walker of
+// this library, which gives every root a chunk of the walker's size.
+type ForeignSizedRoots struct{ R [2][32]byte }
+
+func (f *ForeignSizedRoots) HashTreeRootWith(hh sszutils.HashWalker) error {
+	indx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)
+	hh.PutBytes(f.R[0][:])
+	hh.PutBytes(f.R[1][:])
+	hh.Merkleize(indx)
+	return nil
+}
+
+type ForeignSizedRootsHolder struct {
+	X uint64
+	L ForeignSizedRoots
+}
+
+var ForeignSizedRootsHolder_Payload = ForeignSizedRootsHolder{
+	X: 7,
+	L: ForeignSizedRoots{R: [2][32]byte{{1, 31: 2}, {3, 31: 4}}},
+}
 
 // ForeignRootOnlyList carries the fastssz method set without a
 // HashTreeRootWith, over a list without a limit: its structure has no hash
@@ -6742,6 +6795,59 @@ type HashUnannotated struct {
 	A     uint64
 	B     []uint16 `ssz-max:"64"`
 	Inner HashAnnotatedInner
+}
+
+// WideHash and OddHash are stand-in hashes of chunks of another size than 32
+// bytes for the tests: 40 bytes, which hold five packed uint64 values, and 36
+// bytes, which hold four and stay empty past them. WideHash is registered
+// under a name so that a type can declare it with ssz-hash.
+var WideHash, OddHash = func() (wide, odd *hasher.Algorithm) {
+	wide, err := hasher.AlgorithmFor(dummyhash.Pairs(40), 40)
+	if err == nil {
+		err = hasher.RegisterAlgorithm("dummy-320", wide)
+	}
+	if err == nil {
+		odd, err = hasher.AlgorithmFor(dummyhash.Pairs(36), 36)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return wide, odd
+}()
+
+// HashWide declares the hash of 40-byte chunks for its tree: its root is 40
+// bytes, and its packed values fill chunks of that size.
+type HashWide struct {
+	A     uint64
+	B     []uint16    `ssz-max:"80"`
+	C     [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`
+	D     [40]byte
+	E     [][40]byte `ssz-max:"8"`
+	Bits  []byte     `ssz-type:"bitlist" ssz-max:"600"`
+	Inner HashAnnotatedInner
+}
+
+var _ = sszutils.Annotate[HashWide](`ssz-hash:"dummy-320"`)
+
+// HashWidePlain has the layout of HashWide and declares no hash.
+type HashWidePlain struct {
+	A     uint64
+	B     []uint16    `ssz-max:"80"`
+	C     [][2]uint64 `ssz-type:"?,uint128" ssz-max:"5"`
+	D     [40]byte
+	E     [][40]byte `ssz-max:"8"`
+	Bits  []byte     `ssz-type:"bitlist" ssz-max:"600"`
+	Inner HashAnnotatedInner
+}
+
+var HashWide_Payload = HashWide{
+	A:     7,
+	B:     []uint16{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21},
+	C:     [][2]uint64{{1, 2}, {3, 4}, {5, 6}},
+	D:     [40]byte{1, 2, 3, 39: 40},
+	E:     [][40]byte{{1}, {2}, {39: 3}},
+	Bits:  []byte{0xff, 0x0f, 0x01},
+	Inner: HashAnnotatedInner{X: 9, Y: [48]byte{1, 2, 3}},
 }
 
 var HashAnnotated_Payload = HashAnnotated{

@@ -4366,3 +4366,72 @@ func TestParserSameRunCustomDescriptorFlags(t *testing.T) {
 		})
 	}
 }
+
+// genHashDeclared declares a hash of its own for its tree.
+type genHashDeclared struct {
+	A uint64
+	B []uint16         `ssz-max:"8"`
+	C []byte           `ssz-type:"bitlist" ssz-max:"64"`
+	D []genHashElement `ssz-max:"4"`
+}
+
+type genHashElement struct{ X, Y uint64 }
+
+var _ = sszutils.Annotate[genHashDeclared](`ssz-hash:"some-hash"`)
+
+// genHashUndeclared has the layout of genHashDeclared and declares no hash.
+type genHashUndeclared struct {
+	A uint64
+	B []uint16         `ssz-max:"8"`
+	C []byte           `ssz-type:"bitlist" ssz-max:"64"`
+	D []genHashElement `ssz-max:"4"`
+}
+
+// Generated hash code names no chunk size: a packed scope names the size of
+// its values, and a chunk limit is computed for the chunk size of the walker.
+// A type that declares a hash of its own gets the root methods every type
+// gets, run on that hash.
+func TestGenerateHashCodeForAnyChunkSize(t *testing.T) {
+	generate := func(t *testing.T, typ reflect.Type) string {
+		t.Helper()
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen_test.go", WithReflectType(typ, WithCreateLegacyFn()))
+		files, err := cg.GenerateToMap()
+		if err != nil {
+			t.Fatalf("generation: %v", err)
+		}
+		return files["gen_test.go"]
+	}
+
+	declared := generate(t, reflect.TypeFor[genHashDeclared]())
+	for _, want := range []string{
+		"hh.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(2))",
+		"hh.MerkleizeWithMixin(idx, vlen, sszutils.PackedChunkLimit(hh.ChunkSize(), 8, vlen, 2))",
+		"hh.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(1))",
+		"hh.MerkleizeWithMixin(idx, size, sszutils.BitlistChunkLimit(hh.ChunkSize(), 64))",
+		"hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked)\n",
+		"hh.MerkleizeWithMixin(idx, vlen, sszutils.CalculateLimit(4, vlen, 32))",
+		"func (t *genHashDeclared) HashTreeRoot() (root [32]byte, err error) {",
+		"func (t *genHashDeclared) HashTreeRootDyn(ds sszutils.DynamicSpecs) (root [32]byte, err error) {",
+	} {
+		if !strings.Contains(declared, want) {
+			t.Errorf("generated code of a type that declares a hash lacks %q", want)
+		}
+	}
+	if got := strings.Count(declared, `hasher.WithNamedHasher("some-hash", `); got != 2 {
+		t.Errorf("%d root methods run on the declared hash, want 2", got)
+	}
+	for _, unwanted := range []string{"sszutils.TreeTypePacked", "CalculateBitlistLimit", "WithDefaultHasher", "HashRootTo", "TreeRootTo(", "TreeRootDynTo("} {
+		if strings.Contains(declared, unwanted) {
+			t.Errorf("generated code of a type that declares a hash holds %q", unwanted)
+		}
+	}
+
+	undeclared := generate(t, reflect.TypeFor[genHashUndeclared]())
+	if strings.Contains(undeclared, "WithNamedHasher") {
+		t.Error("a type that declares no hash has root methods of a declared hash")
+	}
+	if got := strings.Count(undeclared, "hasher.WithDefaultHasher("); got != 2 {
+		t.Errorf("%d root methods run on the default hash, want 2", got)
+	}
+}

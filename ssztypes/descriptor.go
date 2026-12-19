@@ -67,6 +67,7 @@ const (
 	SszCompatFlagDynamicViewHashRoot                              // Whether the type implements DynamicViewHashRoot
 	SszCompatFlagDynamicViewEncoder                               // Whether the type implements DynamicViewEncoder
 	SszCompatFlagDynamicViewDecoder                               // Whether the type implements DynamicViewDecoder
+	SszCompatFlagFixedChunkHashRootWith                           // Whether the walker interface the type's HashTreeRootWith takes has no ChunkSize: the method lays out chunks of sszutils.DefaultChunkSize bytes
 )
 
 // SszCompatFlagFastsszSurface is every fastssz-style method that answers for a whole

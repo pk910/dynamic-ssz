@@ -24,5 +24,9 @@ types:
     legacy: true
   - name: HashUnannotated
     legacy: true
+  - name: HashWide
+    legacy: true
+  - name: HashWidePlain
+    legacy: true
   - AnnotatedRootsField
   - AnnotatedRootsHolder
