@@ -7317,6 +7317,136 @@ func TestCodegenHashAnnotation(t *testing.T) {
 	}
 }
 
+// A type that declares a hash of another chunk size than 32 bytes is hashed
+// with it by both engines: its root is one chunk of that hash, its packed
+// values fill chunks of that size, and its generated argument-less methods,
+// which return 32 bytes, have no root to return.
+func TestCodegenHashAnnotationChunkSize(t *testing.T) {
+	engines := map[string]*dynssz.DynSsz{
+		"generated":  dynssz.NewDynSsz(nil),
+		"reflection": dynssz.NewDynSsz(nil, dynssz.WithNoDelegation(), dynssz.WithNoFastSsz()),
+	}
+	annotated := HashWide_Payload
+	plain := HashWidePlain(annotated)
+
+	want, err := engines["reflection"].HashTreeRootTo(&plain, nil, dynssz.WithHashAlgorithm(WideHash))
+	if err != nil || len(want) != 40 {
+		t.Fatalf("root of the unannotated twin under the hash of 40-byte chunks: %x, %v", want, err)
+	}
+	wantSHA256, err := engines["reflection"].HashTreeRoot(&plain)
+	if err != nil {
+		t.Fatalf("SHA256 root of the unannotated twin: %v", err)
+	}
+
+	for name, ds := range engines {
+		if root, rootErr := ds.HashTreeRootTo(&annotated, []byte{0xaa}); rootErr != nil || !bytes.Equal(root, append([]byte{0xaa}, want...)) {
+			t.Errorf("%s: root %x, %v; want the root of the declared hash %x", name, root, rootErr, want)
+		}
+		if root, rootErr := ds.HashTreeRootTo(&plain, nil, dynssz.WithHashAlgorithm(WideHash)); rootErr != nil || !bytes.Equal(root, want) {
+			t.Errorf("%s: root of the unannotated twin %x, %v; want %x", name, root, rootErr, want)
+		}
+		if root, rootErr := ds.HashTreeRoot(&annotated); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) || root != [32]byte{} {
+			t.Errorf("%s: 32-byte root %x, %v; want ErrChunkSizeMismatch", name, root, rootErr)
+		}
+		if root, rootErr := ds.HashTreeRoot(&annotated, dynssz.WithHashAlgorithm(hasher.SHA256)); rootErr != nil || root != wantSHA256 {
+			t.Errorf("%s with the call option: root %x, %v; want the SHA-256 root %x", name, root, rootErr, wantSHA256)
+		}
+		tree, treeErr := ds.GetTree(&annotated)
+		if treeErr != nil || !bytes.Equal(tree.Hash(), want) {
+			t.Errorf("%s: GetTree root differs from the root of the declared hash: %v", name, treeErr)
+		}
+	}
+
+	type rootMethods interface {
+		HashTreeRoot() ([32]byte, error)
+		HashTreeRootDyn(ds sszutils.DynamicSpecs) ([32]byte, error)
+	}
+	generated, ok := any(&annotated).(rootMethods)
+	if !ok {
+		t.Skip("no generated code present")
+	}
+	if root, rootErr := generated.HashTreeRoot(); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) || root != [32]byte{} {
+		t.Errorf("generated HashTreeRoot(): root %x, %v; want ErrChunkSizeMismatch", root, rootErr)
+	}
+	if root, rootErr := generated.HashTreeRootDyn(engines["generated"]); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) || root != [32]byte{} {
+		t.Errorf("generated HashTreeRootDyn(): root %x, %v; want ErrChunkSizeMismatch", root, rootErr)
+	}
+
+	// The generated methods of a type that declares a hash of 32-byte chunks
+	// return its root.
+	second := HashAnnotated_Payload
+	secondRoot, err := engines["reflection"].HashTreeRoot(&second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondMethods, ok := any(&second).(rootMethods)
+	if !ok {
+		t.Fatal("a type that declares a hash of 32-byte chunks has no generated root methods")
+	}
+	if root, rootErr := secondMethods.HashTreeRoot(); rootErr != nil || root != secondRoot {
+		t.Errorf("generated HashTreeRoot() of a 32-byte hash: root %x, %v; want %x", root, rootErr, secondRoot)
+	}
+	for name, value := range map[string]any{"wide": &annotated, "32-byte": &second, "undeclared": &plain} {
+		if _, has := value.(interface {
+			HashTreeRootTo(buf []byte) ([]byte, error)
+		}); has {
+			t.Errorf("%s: the type has a generated HashTreeRootTo method", name)
+		}
+	}
+}
+
+// Both engines build the same tree for every payload under a hash of another
+// chunk size: one whose chunks hold whole packed values of every size but the
+// widest (40 bytes), and one they do not fill evenly (36 bytes). The payloads
+// are the ones both engines hash alike under SHA256: a hand-written root
+// method answers for its value itself, and only generated code calls it.
+func TestCodegenChunkSizes(t *testing.T) {
+	for _, alg := range []*hasher.Algorithm{WideHash, OddHash} {
+		roots := 0
+		for i := range testMatrix {
+			payload := &testMatrix[i]
+			dsOpts := []dynssz.DynSszOption{}
+			if payload.Extended {
+				dsOpts = append(dsOpts, dynssz.WithExtendedTypes())
+			}
+			opts := []dynssz.CallOption{dynssz.WithHashAlgorithm(alg)}
+			if payload.View != nil {
+				opts = append(opts, dynssz.WithViewDescriptor(payload.View))
+			}
+
+			genDS := dynssz.NewDynSsz(payload.Specs, dsOpts...)
+			reflDS := dynssz.NewDynSsz(payload.Specs, append(dsOpts, dynssz.WithNoDelegation(), dynssz.WithNoFastSsz())...)
+			genSHA, genErr := genDS.HashTreeRoot(payload.Payload, opts[1:]...)
+			reflSHA, reflErr := reflDS.HashTreeRoot(payload.Payload, opts[1:]...)
+			if genErr != nil || reflErr != nil || genSHA != reflSHA {
+				continue
+			}
+
+			generated, genErr := genDS.HashTreeRootTo(payload.Payload, nil, opts...)
+			if errors.Is(genErr, sszutils.ErrHashAlgorithmMismatch) {
+				// A child with only an argument-less root method has no root
+				// under another hash than SHA256.
+				continue
+			}
+			reflected, reflErr := reflDS.HashTreeRootTo(payload.Payload, nil, opts...)
+			if genErr != nil || reflErr != nil || len(generated) != alg.ChunkSize() || !bytes.Equal(generated, reflected) {
+				t.Errorf("%s, chunks of %d bytes: generated %x (%v), reflection %x (%v)",
+					payload.Name, alg.ChunkSize(), generated, genErr, reflected, reflErr)
+				continue
+			}
+
+			tree, treeErr := genDS.GetTree(payload.Payload, opts...)
+			if treeErr != nil || !bytes.Equal(tree.Hash(), generated) {
+				t.Errorf("%s, chunks of %d bytes: tree root differs from %x: %v", payload.Name, alg.ChunkSize(), generated, treeErr)
+			}
+			roots++
+		}
+		if roots < len(testMatrix)*3/4 {
+			t.Errorf("chunks of %d bytes: only %d of %d payloads have a root", alg.ChunkSize(), roots, len(testMatrix))
+		}
+	}
+}
+
 // A child that has only an argument-less HashTreeRoot() is hashed by its
 // method under SHA256, whatever its structure, and has no root under another
 // hash, with both engines.
@@ -7346,6 +7476,51 @@ func TestCodegenRootOnlyChildWithoutStructureRoot(t *testing.T) {
 	}
 }
 
+// A child whose HashTreeRootWith takes a walker interface without ChunkSize
+// is hashed by its method under 32-byte chunks and has no root under another
+// chunk size, with both engines. A child whose method takes the walker of
+// this library is hashed by it under either.
+func TestCodegenFixedChunkChild(t *testing.T) {
+	legacy := ForeignLegacyRootsHolder_Payload
+	sized := ForeignSizedRootsHolder_Payload
+	plain := struct {
+		X uint64
+		L struct{ R [2][32]byte }
+	}{X: legacy.X}
+	plain.L.R = legacy.L.R
+	wide := dynssz.WithHashAlgorithm(WideHash)
+
+	walked := dynssz.NewDynSsz(nil)
+	want, err := walked.HashTreeRoot(&plain)
+	if err != nil {
+		t.Fatalf("plain root: %v", err)
+	}
+	wantWide, err := walked.HashTreeRootTo(&plain, nil, wide)
+	if err != nil {
+		t.Fatalf("plain root of 40-byte chunks: %v", err)
+	}
+
+	for name, ds := range map[string]*dynssz.DynSsz{
+		"generated":  dynssz.NewDynSsz(nil),
+		"reflection": dynssz.NewDynSsz(nil, dynssz.WithNoDelegation()),
+	} {
+		for kind, value := range map[string]any{"legacy": &legacy, "sized": &sized} {
+			if root, rootErr := ds.HashTreeRoot(value); rootErr != nil || root != want {
+				t.Errorf("%s %s: root %x, %v; want %x", name, kind, root, rootErr, want)
+			}
+		}
+		if root, rootErr := ds.HashTreeRootTo(&sized, nil, wide); rootErr != nil || !bytes.Equal(root, wantWide) {
+			t.Errorf("%s sized under 40-byte chunks: root %x, %v; want %x", name, root, rootErr, wantWide)
+		}
+		if _, rootErr := ds.HashTreeRootTo(&legacy, nil, wide); !errors.Is(rootErr, sszutils.ErrChunkSizeMismatch) {
+			t.Errorf("%s legacy under 40-byte chunks: err = %v, want ErrChunkSizeMismatch", name, rootErr)
+		}
+		if _, treeErr := ds.GetTree(&legacy, wide); !errors.Is(treeErr, sszutils.ErrChunkSizeMismatch) {
+			t.Errorf("%s legacy tree of 40-byte chunks: err = %v, want ErrChunkSizeMismatch", name, treeErr)
+		}
+	}
+}
+
 // A child with an argument-less HashTreeRoot() and a limit expression is
 // walked under another hash by both engines, whether the expression resolves
 // to the static limit or to another one.
@@ -7367,8 +7542,9 @@ func TestCodegenRootOnlyChildWithExpression(t *testing.T) {
 }
 
 // A child with an argument-less HashTreeRoot() and a spec-aware hash method
-// is hashed through the first under SHA256 and through the second, which
-// takes the walker, under another hash.
+// is hashed by generated code through the second, which takes the walker and
+// leaves the tree of the child on it. The reflection engine hashes it through
+// the first under SHA256 and through the second under another hash.
 func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 	second := dynssz.WithHashAlgorithm(SecondHash)
 	ds := dynssz.NewDynSsz(nil)
@@ -7378,23 +7554,17 @@ func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 	var pair [64]byte
 	binary.LittleEndian.PutUint64(pair[:], generated.F.A)
 	pair[32] = generated.Y
-	wantSHA256 := sha256.Sum256(pair[:])
+	wantStatic := sha256.Sum256(pair[:])
 	binary.LittleEndian.PutUint64(pair[:], ^generated.F.A)
+	wantDynamic := sha256.Sum256(pair[:])
 	var wantSecond [32]byte
-	if err := SecondHash.HashPair(&wantSecond, &pair); err != nil {
+	if err := SecondHash.HashPair(wantSecond[:], pair[:]); err != nil {
 		t.Fatalf("HashPair: %v", err)
 	}
 
-	// The specs are needed under another hash alone: the type keeps the
-	// static methods it has without them.
-	var value any = &generated
-	if _, hasCode := value.(sszutils.DynamicHashRoot); hasCode {
-		if _, ok := value.(interface {
-			HashTreeRoot() ([32]byte, error)
-			HashTreeRootWith(sszutils.HashWalker) error
-		}); !ok {
-			t.Error("the generated type has no static hash methods")
-		}
+	wantSHA256 := map[string][32]byte{"generated": wantStatic, "reflection": wantStatic}
+	if _, hasCode := any(&generated).(sszutils.DynamicHashRoot); hasCode {
+		wantSHA256["generated"] = wantDynamic
 	}
 	if root, err := dynssz.NewDynSsz(nil, dynssz.WithNoFastSsz()).HashTreeRoot(&generated, second); err != nil || root != wantSecond {
 		t.Errorf("generated under another hash without fastssz: root %x, %v; want %x", root, err, wantSecond)
@@ -7406,8 +7576,8 @@ func TestCodegenRootOnlyChildWithDynamicHashRoot(t *testing.T) {
 		"generated":  {&generated, &refusedGenerated},
 		"reflection": {&reflected, &refusedReflected},
 	} {
-		if root, err := ds.HashTreeRoot(values[0]); err != nil || root != wantSHA256 {
-			t.Errorf("%s under SHA256: root %x, %v; want %x", name, root, err, wantSHA256)
+		if root, err := ds.HashTreeRoot(values[0]); err != nil || root != wantSHA256[name] {
+			t.Errorf("%s under SHA256: root %x, %v; want %x", name, root, err, wantSHA256[name])
 		}
 		if root, err := ds.HashTreeRoot(values[0], second); err != nil || root != wantSecond {
 			t.Errorf("%s under another hash: root %x, %v; want %x", name, root, err, wantSecond)
@@ -7460,7 +7630,7 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 	binary.LittleEndian.PutUint64(chunks[:], holder.F.A)
 	chunks[32] = holder.Y
 	var want [32]byte
-	err := SecondHash.HashPair(&want, &chunks)
+	err := SecondHash.HashPair(want[:], chunks[:])
 	if err != nil {
 		t.Fatalf("HashPair: %v", err)
 	}

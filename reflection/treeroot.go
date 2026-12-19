@@ -133,6 +133,12 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 			sourceValuePtr := getPtr(sourceValue)
 
 			if sourceType.SszCompatFlags&ssztypes.SszCompatFlagFastsszHashRootWith != 0 && sourceType.HashTreeRootWithMethod != nil {
+				// A method over a walker interface without ChunkSize lays out
+				// chunks of sszutils.DefaultChunkSize bytes, so it has no root
+				// under a walker of another chunk size.
+				if sourceType.SszCompatFlags&ssztypes.SszCompatFlagFixedChunkHashRootWith != 0 && hh.ChunkSize() != sszutils.DefaultChunkSize {
+					return sszutils.NewSszErrorf(sszutils.ErrChunkSizeMismatch, "%s has a HashTreeRootWith over a walker interface without ChunkSize, which lays out %d-byte chunks", sourceType.Type, sszutils.DefaultChunkSize)
+				}
 				results := sourceType.HashTreeRootWithMethod.Func.Call([]reflect.Value{sourceValuePtr, reflect.ValueOf(hh)})
 				if len(results) > 0 && !results[0].IsNil() {
 					// The compat gate only admits methods whose return type is
@@ -688,10 +694,11 @@ func (ctx *ReflectionCtx) buildRootFromVector(sourceType *ssztypes.TypeDescripto
 		return nil
 	}
 
-	packed := packedElemSize(sourceType.ElemDesc) > 0
-	treeType := sszutils.TreeTypeBinary
+	packedSize := packedElemSize(sourceType.ElemDesc)
+	packed := packedSize > 0
+	treeType := sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked
 	if packed {
-		treeType |= sszutils.TreeTypePacked
+		treeType = sszutils.TreeTypeBinary | sszutils.PackedTreeType(packedSize)
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -809,7 +816,9 @@ func (ctx *ReflectionCtx) buildRootFromList(sourceType *ssztypes.TypeDescriptor,
 	}
 	itemSize := packedElemSize(sourceType.ElemDesc)
 	if itemSize > 0 {
-		treeType |= sszutils.TreeTypePacked
+		treeType |= sszutils.PackedTreeType(itemSize)
+	} else {
+		treeType |= sszutils.TreeTypeUnpacked
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -865,11 +874,12 @@ func (ctx *ReflectionCtx) buildRootFromList(sourceType *ssztypes.TypeDescriptor,
 			return sszutils.ErrListLengthFn(sliceLen, sourceType.Limit)
 		}
 
-		// The chunk count of a packed list is derived from the item size, that
-		// of a composite list is the element limit itself.
+		// The chunk count of a packed list is derived from the item size and
+		// the chunk size of the walker, that of a composite list is the
+		// element limit itself.
 		var limit uint64
 		if itemSize > 0 {
-			limit = sszutils.CalculateLimit(sourceType.Limit, uint64(sliceLen), uint64(itemSize))
+			limit = sszutils.PackedChunkLimit(hh.ChunkSize(), sourceType.Limit, uint64(sliceLen), uint64(itemSize))
 		} else {
 			limit = sourceType.Limit
 		}
@@ -987,13 +997,13 @@ func (ctx *ReflectionCtx) buildRootFromBitlist(sourceType *ssztypes.TypeDescript
 		return sszutils.ErrBitlistLengthFn(size, maxSize)
 	}
 
-	// merkleize the content with mix in length
-	indx := hh.StartTree(sszutils.TreeTypeNone)
+	// merkleize the content with mix in length: the bits are packed bytes
+	indx := hh.StartTree(sszutils.TreeTypeNone | sszutils.PackedTreeType(1))
 	hh.AppendBytes32(bitlist)
 	if isProgressive {
 		hh.MerkleizeProgressiveWithMixin(indx, size)
 	} else {
-		hh.MerkleizeWithMixin(indx, size, sszutils.CalculateBitlistLimit(maxSize))
+		hh.MerkleizeWithMixin(indx, size, sszutils.BitlistChunkLimit(hh.ChunkSize(), maxSize))
 	}
 
 	return nil
@@ -1023,10 +1033,11 @@ func (ctx *ReflectionCtx) buildRootFromBitlist(sourceType *ssztypes.TypeDescript
 // Returns:
 //   - error: An error if hashing fails
 func (ctx *ReflectionCtx) buildRootFromOptional(sourceType *ssztypes.TypeDescriptor, sourceValue reflect.Value, hh sszutils.HashWalker, depth reflectionDepth) error {
-	packed := packedElemSize(sourceType.ElemDesc) > 0
-	treeType := sszutils.TreeTypeBinary
+	packedSize := packedElemSize(sourceType.ElemDesc)
+	packed := packedSize > 0
+	treeType := sszutils.TreeTypeBinary | sszutils.TreeTypeUnpacked
 	if packed {
-		treeType |= sszutils.TreeTypePacked
+		treeType = sszutils.TreeTypeBinary | sszutils.PackedTreeType(packedSize)
 	}
 	hashIndex := hh.StartTree(treeType)
 
@@ -1107,10 +1118,11 @@ func packedElemSize(elemDesc *ssztypes.TypeDescriptor) int64 {
 // hashBulkElements appends the first n elements of value as blocks when
 // bulkElements allows it, collapsing every 256 elements as the element walk
 // does, and returns how many it appended. A byte array is its own root only
-// when it fills exactly one chunk.
+// when it fills exactly one chunk of the walker.
 func (ctx *ReflectionCtx) hashBulkElements(elem *ssztypes.TypeDescriptor, value reflect.Value, n int, hh sszutils.HashWalker) int {
 	isUint64 := elem.SszType == ssztypes.SszUint64Type
-	if n == 0 || (!isUint64 && elem.Size != 32) {
+	chunk := hh.ChunkSize()
+	if n == 0 || (!isUint64 && elem.Size != int64(chunk)) {
 		return 0
 	}
 	ptr := ctx.bulkElements(elem, value)
@@ -1122,7 +1134,7 @@ func (ctx *ReflectionCtx) hashBulkElements(elem *ssztypes.TypeDescriptor, value 
 		if isUint64 {
 			sszutils.HashUint64Slice(hh, unsafe.Slice((*uint64)(ptr), n)[i:end])
 		} else {
-			hh.Append(unsafe.Slice((*byte)(ptr), n*32)[i*32 : end*32])
+			hh.Append(unsafe.Slice((*byte)(ptr), n*chunk)[i*chunk : end*chunk])
 		}
 		if end%256 == 0 {
 			hh.Collapse()

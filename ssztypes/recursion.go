@@ -116,7 +116,7 @@ func FixupRecursiveFlags(roots ...*TypeDescriptor) {
 			changed = true
 
 			if raised&(SszTypeFlagHasDynamicSize|SszTypeFlagHasDynamicMax) != 0 {
-				desc.SszCompatFlags &^= SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith
+				desc.SszCompatFlags &^= SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith | SszCompatFlagFixedChunkHashRootWith
 				desc.HashTreeRootWithMethod = nil
 			}
 		}

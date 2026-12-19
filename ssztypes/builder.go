@@ -797,6 +797,14 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 				}
 			} else {
 				desc.SszTypeFlags |= SszTypeFlagIsDynamic
+				if tc.noSpecResolution {
+					// The type is not traversed, so what a size or limit
+					// below it takes from the spec is not seen. For code
+					// generation it is treated as carrying a spec expression,
+					// and the types that hold it are not served by a static
+					// method that baked the values in.
+					desc.SszTypeFlags |= SszTypeFlagHasMaxExpr
+				}
 			}
 			b.detectCompatFlags(desc, runtimeType, schemaType)
 			// Without traversal the descriptor cannot know whether the type uses
@@ -805,7 +813,7 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 			// only taken for types that delegate through the spec-aware dynamic
 			// (or dynamic view) interfaces, so suppress the fastssz family and let
 			// those handle every operation correctly.
-			desc.SszCompatFlags &^= SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith
+			desc.SszCompatFlags &^= SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith | SszCompatFlagFixedChunkHashRootWith
 			desc.HashTreeRootWithMethod = nil
 			desc.SszTypeFlags |= b.customSpecFlags(desc)
 			// A shallow descriptor has no traversed subtree: a static one still
@@ -1095,7 +1103,7 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// surface: a static generation reaches such a child only through its static
 	// methods, and they are what break its recursion there.
 	if tc.NoDelegation && !tc.noSpecResolution && desc.SszType != SszCustomType && fullyDelegatesSSZ(runtimeType, tc.PromotedDelegationMethods(runtimeType)) {
-		desc.SszCompatFlags &^= SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith
+		desc.SszCompatFlags &^= SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith | SszCompatFlagFixedChunkHashRootWith
 		desc.HashTreeRootWithMethod = nil
 	}
 
@@ -1164,7 +1172,7 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 				desc.SszCompatFlags &^= SszCompatFlagFastsszHashRoot
 			}
 			if promoted["HashTreeRootWith"] {
-				desc.SszCompatFlags &^= SszCompatFlagFastsszHashRootWith
+				desc.SszCompatFlags &^= SszCompatFlagFastsszHashRootWith | SszCompatFlagFixedChunkHashRootWith
 				desc.HashTreeRootWithMethod = nil
 			}
 		}
@@ -1182,7 +1190,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 			SszCompatFlagDynamicDecoder |
 			SszCompatFlagFastsszSurface |
 			SszCompatFlagFastsszHashRoot |
-			SszCompatFlagFastsszHashRootWith
+			SszCompatFlagFastsszHashRootWith |
+			SszCompatFlagFixedChunkHashRootWith
 	}
 
 	// Optional and optional-list reshape the encoding around the inner type
@@ -1198,7 +1207,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 			SszCompatFlagDynamicDecoder |
 			SszCompatFlagFastsszSurface |
 			SszCompatFlagFastsszHashRoot |
-			SszCompatFlagFastsszHashRootWith
+			SszCompatFlagFastsszHashRootWith |
+			SszCompatFlagFixedChunkHashRootWith
 	}
 
 	// Per the SSZ spec, containers (including progressive containers) must have
@@ -1302,6 +1312,11 @@ func (b *builder) detectCompatFlags(desc *TypeDescriptor, runtimeType, schemaTyp
 		if method := getHashTreeRootWithCompatibility(runtimeType); method != nil {
 			desc.HashTreeRootWithMethod = method
 			desc.SszCompatFlags |= SszCompatFlagFastsszHashRootWith
+			// A method cannot lay out chunks of a size its walker interface
+			// does not report.
+			if _, sized := method.Type.In(1).MethodByName("ChunkSize"); !sized {
+				desc.SszCompatFlags |= SszCompatFlagFixedChunkHashRootWith
+			}
 		}
 	}
 

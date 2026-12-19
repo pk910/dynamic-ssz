@@ -798,37 +798,6 @@ func TestNewDescendingIndexCursorEmpty(t *testing.T) {
 	}
 }
 
-func TestAppendProofLeafNormalizesChunkWidth(t *testing.T) {
-	h := hasher.NewHasher()
-	zeroChunk := hasher.GetZeroHash(0)
-
-	oversized := make([]byte, 40)
-	for i := range oversized {
-		oversized[i] = byte(i + 1)
-	}
-	appendProofLeaf(h, zeroChunk, oversized)
-	if !bytes.Equal(h.Hash(), oversized[:32]) {
-		t.Fatalf("expected oversized leaf to be truncated to first 32 bytes, got %x", h.Hash())
-	}
-
-	h.Reset()
-
-	shortLeaf := []byte{0xAA, 0xBB, 0xCC}
-	appendProofLeaf(h, zeroChunk, shortLeaf)
-	expected := make([]byte, 32)
-	copy(expected, shortLeaf)
-	if !bytes.Equal(h.Hash(), expected) {
-		t.Fatalf("expected short leaf to be right-padded to 32 bytes, got %x", h.Hash())
-	}
-
-	h.Reset()
-
-	appendProofLeaf(h, zeroChunk, nil)
-	if !bytes.Equal(h.Hash(), zeroChunk) {
-		t.Fatalf("expected empty leaf to use zero chunk, got %x", h.Hash())
-	}
-}
-
 func hashFn(data []byte) []byte {
 	res := sha256.Sum256(data)
 	return res[:]
@@ -1376,7 +1345,7 @@ var errBackendRefused = errors.New("backend refused")
 
 func customAlgorithm(t *testing.T, salt byte, fail *atomic.Bool) *hasher.Algorithm {
 	t.Helper()
-	alg, err := hasher.AlgorithmFor(saltedSHA256(salt, fail))
+	alg, err := hasher.AlgorithmFor(saltedSHA256(salt, fail), 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
@@ -1718,5 +1687,162 @@ func TestRequiredIndicesCacheBudget(t *testing.T) {
 	small := []int{1<<16 + 3, 1<<16 + 1000}
 	if first, second := getRequiredIndices(small), getRequiredIndices(small); &first[0] != &second[0] {
 		t.Error("small set was not served from the cache")
+	}
+}
+
+// treeLeaves collects the generalized index of every leaf below the node,
+// bounded so that a wide tree stays a handful of proofs.
+func treeLeaves(n *Node, gindex int) []int {
+	if n == nil {
+		return nil
+	}
+	if n.IsLeaf() {
+		return []int{gindex}
+	}
+	indices := treeLeaves(n.Left(), gindex*2)
+	if len(indices) < 48 {
+		indices = append(indices, treeLeaves(n.Right(), gindex*2+1)...)
+	}
+	return indices
+}
+
+// Proofs are made of chunks of the tree's Algorithm: every leaf of a tree of
+// any chunk size proves against its root, one by one and together, and a
+// proof read under an Algorithm of another chunk size is refused.
+func TestProofChunkSizes(t *testing.T) {
+	for _, chunk := range []int{32, 36, 40, 64, 100} {
+		alg := chunkAlgorithm(t, chunk)
+		w := NewWrapper(WithAlgorithm(alg))
+		chunkSizeWalk(w)
+		tree, err := w.Root()
+		if err != nil {
+			t.Fatalf("chunk %d: Root: %v", chunk, err)
+		}
+		root := tree.Hash()
+		leaves := treeLeaves(tree, 1)
+		if len(leaves) < 20 {
+			t.Fatalf("chunk %d: only %d leaves", chunk, len(leaves))
+		}
+
+		for _, gindex := range leaves {
+			proof, proveErr := tree.Prove(gindex)
+			if proveErr != nil {
+				t.Fatalf("chunk %d: Prove(%d): %v", chunk, gindex, proveErr)
+			}
+			if len(proof.Leaf) != chunk || (len(proof.Hashes) > 0 && len(proof.Hashes[0]) != chunk) {
+				t.Fatalf("chunk %d: proof of %d holds a leaf of %d bytes", chunk, gindex, len(proof.Leaf))
+			}
+			if ok, verifyErr := VerifyProof(root, proof, WithAlgorithm(alg)); verifyErr != nil || !ok {
+				t.Fatalf("chunk %d: proof of %d verified = %v, %v", chunk, gindex, ok, verifyErr)
+			}
+			proof.Leaf[0] ^= 0xff
+			if ok, verifyErr := VerifyProof(root, proof, WithAlgorithm(alg)); verifyErr != nil || ok {
+				t.Fatalf("chunk %d: proof of a changed leaf %d verified = %v, %v", chunk, gindex, ok, verifyErr)
+			}
+		}
+
+		// Leaves of one depth, of several depths, and a whole layer.
+		byDepth := map[int][]int{}
+		for _, gindex := range leaves {
+			byDepth[getPathLength(gindex)] = append(byDepth[getPathLength(gindex)], gindex)
+		}
+		sets := make([][]int, 0, 4+len(byDepth))
+		sets = append(sets, leaves, []int{leaves[0]}, []int{leaves[len(leaves)-1], leaves[0]}, []int{2, 3})
+		for _, indices := range byDepth {
+			sets = append(sets, indices)
+		}
+		for _, indices := range sets {
+			multi, proveErr := tree.ProveMulti(indices)
+			if proveErr != nil {
+				t.Fatalf("chunk %d: ProveMulti(%v): %v", chunk, indices, proveErr)
+			}
+			if ok, verifyErr := VerifyMultiproof(root, multi.Hashes, multi.Leaves, multi.Indices, WithAlgorithm(alg)); verifyErr != nil || !ok {
+				t.Fatalf("chunk %d: multiproof of %v verified = %v, %v", chunk, indices, ok, verifyErr)
+			}
+
+			restored := multi.Compress(WithAlgorithm(alg)).Decompress(WithAlgorithm(alg))
+			if ok, verifyErr := VerifyMultiproof(root, restored.Hashes, restored.Leaves, restored.Indices, WithAlgorithm(alg)); verifyErr != nil || !ok {
+				t.Fatalf("chunk %d: restored multiproof of %v verified = %v, %v", chunk, indices, ok, verifyErr)
+			}
+
+			changed := cloneChunks(multi.Leaves)
+			changed[0][chunk-1] ^= 0x01
+			if ok, verifyErr := VerifyMultiproof(root, multi.Hashes, changed, multi.Indices, WithAlgorithm(alg)); verifyErr != nil || ok {
+				t.Fatalf("chunk %d: multiproof of changed leaves %v verified = %v, %v", chunk, indices, ok, verifyErr)
+			}
+		}
+
+		// A proof of chunks of another size than the Algorithm's is refused.
+		if chunk != 32 {
+			proof, _ := tree.Prove(leaves[0])
+			if ok, verifyErr := VerifyProof(root, proof); verifyErr == nil || ok {
+				t.Errorf("chunk %d: proof verified under SHA256: %v, %v", chunk, ok, verifyErr)
+			}
+			multi, _ := tree.ProveMulti(leaves[:2])
+			if ok, verifyErr := VerifyMultiproof(root, multi.Hashes, multi.Leaves, multi.Indices); verifyErr == nil || ok {
+				t.Errorf("chunk %d: multiproof verified under SHA256: %v, %v", chunk, ok, verifyErr)
+			}
+			short := &Proof{Index: proof.Index, Leaf: proof.Leaf, Hashes: cloneChunks(proof.Hashes)}
+			short.Hashes[0] = short.Hashes[0][:chunk-1]
+			if ok, verifyErr := VerifyProof(root, short, WithAlgorithm(alg)); verifyErr == nil || ok {
+				t.Errorf("chunk %d: proof with a short hash verified: %v, %v", chunk, ok, verifyErr)
+			}
+		}
+	}
+}
+
+// A same-depth multiproof of more hashes than the stack-backed scratch holds
+// verifies through heap memory, under every chunk size.
+func TestVerifyMultiproofLargeSameDepth(t *testing.T) {
+	for _, chunk := range []int{32, 40, 100} {
+		alg := chunkAlgorithm(t, chunk)
+		chunks := make([][]byte, 256)
+		for i := range chunks {
+			chunks[i] = bytes.Repeat([]byte{byte(i + 1)}, chunk)
+		}
+		tree, err := TreeFromChunks(chunks, WithAlgorithm(alg))
+		if err != nil {
+			t.Fatalf("chunk %d: TreeFromChunks: %v", chunk, err)
+		}
+		indices := make([]int, 0, 120)
+		for i := 0; i < 240; i += 2 {
+			indices = append(indices, 256+i)
+		}
+		multi, err := tree.ProveMulti(indices)
+		if err != nil {
+			t.Fatalf("chunk %d: ProveMulti: %v", chunk, err)
+		}
+		if ok, verifyErr := VerifyMultiproof(tree.Hash(), multi.Hashes, multi.Leaves, multi.Indices, WithAlgorithm(alg)); verifyErr != nil || !ok {
+			t.Errorf("chunk %d: multiproof of %d leaves verified = %v, %v", chunk, len(indices), ok, verifyErr)
+		}
+	}
+}
+
+// Verifying a multiproof of leaves on one level holds the hashes it computes
+// on the stack, so it does not allocate.
+func TestVerifyMultiproofSameDepthDoesNotAllocate(t *testing.T) {
+	chunks := make([][]byte, 16)
+	for i := range chunks {
+		chunks[i] = make([]byte, 32)
+		chunks[i][0] = byte(i + 1)
+	}
+	tree, err := TreeFromChunks(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tree.Hash()
+	for _, indices := range [][]int{{16, 19}, {16, 17, 22}, {18, 25, 31}} {
+		multi, err := tree.ProveMulti(indices)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			if ok, verifyErr := VerifyMultiproof(root, multi.Hashes, multi.Leaves, multi.Indices); !ok || verifyErr != nil {
+				t.Fatalf("indices %v: verified = %v, %v", indices, ok, verifyErr)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("indices %v: %.0f allocations, want 0", indices, allocs)
+		}
 	}
 }

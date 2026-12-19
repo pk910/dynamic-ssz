@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/pk910/dynamic-ssz/internal/dummyhash"
 	"github.com/pk910/dynamic-ssz/internal/zerohash"
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
@@ -47,7 +48,7 @@ func sha512256Twin(dst, input []byte) error {
 // otherAlgorithm is the Algorithm of a hash that is not SHA256.
 func otherAlgorithm(t *testing.T) *Algorithm {
 	t.Helper()
-	alg, err := AlgorithmFor(sha512256Fn)
+	alg, err := AlgorithmFor(sha512256Fn, 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
@@ -95,11 +96,11 @@ type algorithmRef struct {
 
 func algorithmRefs(t *testing.T) []algorithmRef {
 	t.Helper()
-	custom, err := AlgorithmFor(saltedSHA256(0x01))
+	custom, err := AlgorithmFor(saltedSHA256(0x01), 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
-	strict, err := AlgorithmFor(strictSaltedSHA256(0x02))
+	strict, err := AlgorithmFor(strictSaltedSHA256(0x02), 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
@@ -170,9 +171,39 @@ func TestAlgorithmZeroHashKnownAnswers(t *testing.T) {
 	}
 }
 
+// zeroHashTable returns the zero subtree roots ZeroHashes hands out as the
+// array of chunks the tests compare.
+func zeroHashTable(hashes [][]byte) (table [65][32]byte) {
+	for depth := range table {
+		table[depth] = [32]byte(hashes[depth])
+	}
+
+	return table
+}
+
+// zeroHashFlat returns the zero subtree roots of 32-byte chunks the packages
+// of this module share in one slice as the array of chunks the tests compare.
+func zeroHashFlat(hashes []byte) (table [65][32]byte) {
+	for depth := range table {
+		table[depth] = [32]byte(hashes[depth*32:])
+	}
+
+	return table
+}
+
 func TestAlgorithmZeroHashes(t *testing.T) {
 	for _, tt := range algorithmRefs(t) {
-		hashes := tt.alg.ZeroHashes()
+		// The returned roots are the caller's, one chunk each.
+		all := tt.alg.ZeroHashes()
+		if len(all) != 65 || len(all[1]) != tt.alg.ChunkSize() || cap(all[1]) != tt.alg.ChunkSize() {
+			t.Fatalf("%s: ZeroHashes returned %d roots of %d bytes", tt.name, len(all), len(all[1]))
+		}
+		all[1][0] ^= 0xff
+		if again := tt.alg.ZeroHashes(); again[1][0] == all[1][0] {
+			t.Errorf("%s: ZeroHashes returned shared memory", tt.name)
+		}
+
+		hashes := zeroHashTable(tt.alg.ZeroHashes())
 		if hashes[0] != ([32]byte{}) {
 			t.Errorf("%s: zero hash at depth 0 is not the zero chunk", tt.name)
 		}
@@ -191,11 +222,11 @@ func TestAlgorithmZeroHashes(t *testing.T) {
 		if got := tt.alg.ZeroHash(1000); [32]byte(got) != hashes[64] {
 			t.Errorf("%s: ZeroHash(1000) is not clamped to depth 64", tt.name)
 		}
-		if _, table, err := zerohash.Hashing(tt.alg); err != nil || *table != hashes {
+		if _, table, chunk, err := zerohash.Hashing(tt.alg); err != nil || chunk != 32 || zeroHashFlat(table) != hashes {
 			t.Errorf("%s: the shared zero subtree roots are not those of the Algorithm: %v", tt.name, err)
 		}
 		for _, none := range []any{nil, (*Algorithm)(nil)} {
-			if _, table, err := zerohash.Hashing(none); table != nil || err == nil {
+			if _, table, _, err := zerohash.Hashing(none); table != nil || err == nil {
 				t.Error("a value that is no Algorithm has zero subtree roots")
 			}
 		}
@@ -243,33 +274,33 @@ func TestAlgorithmCompatible(t *testing.T) {
 
 func TestAlgorithmFor(t *testing.T) {
 	fn := saltedSHA256(0x10)
-	alg, err := AlgorithmFor(fn)
+	alg, err := AlgorithmFor(fn, 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
-	again, err := AlgorithmFor(fn)
+	again, err := AlgorithmFor(fn, 32)
 	if err != nil || again != alg {
 		t.Errorf("the same function gave another algorithm: %v", err)
 	}
 	// Another closure of the same literal is another function value: it gets
 	// an Algorithm of its own, of the same hash.
-	twin, err := AlgorithmFor(saltedSHA256(0x10))
+	twin, err := AlgorithmFor(saltedSHA256(0x10), 32)
 	if err != nil || twin == alg || !twin.Compatible(alg) || twin.family != alg.family {
 		t.Errorf("an equal closure is not a separate algorithm of the same hash: %v", err)
 	}
 	// Two functions around hash instances of their own keep their instances.
 	first, second := sha256.New(), sha256.New()
-	firstAlg, err := AlgorithmFor(NativeHashWrapper(first))
+	firstAlg, err := AlgorithmFor(NativeHashWrapper(first), 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
-	secondAlg, err := AlgorithmFor(NativeHashWrapper(second))
+	secondAlg, err := AlgorithmFor(NativeHashWrapper(second), 32)
 	if err != nil || firstAlg == secondAlg {
 		t.Errorf("two functions of two hash instances share an algorithm: %v", err)
 	}
 	// One that computes another hash is not compatible, though it shares the
 	// code.
-	other, err := AlgorithmFor(saltedSHA256(0x11))
+	other, err := AlgorithmFor(saltedSHA256(0x11), 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
@@ -279,7 +310,7 @@ func TestAlgorithmFor(t *testing.T) {
 
 	// A SHA256 backend gets an algorithm of its own that is compatible with
 	// the built-in one.
-	backend, err := AlgorithmFor(NativeHashWrapperFactory(sha256.New))
+	backend, err := AlgorithmFor(NativeHashWrapperFactory(sha256.New), 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
@@ -287,12 +318,70 @@ func TestAlgorithmFor(t *testing.T) {
 		t.Error("a SHA256 backend is not a separate algorithm compatible with SHA256")
 	}
 
-	if _, err = AlgorithmFor(nil); err == nil {
+	if _, err = AlgorithmFor(nil, 32); err == nil {
 		t.Error("AlgorithmFor accepted a nil function")
+	}
+	for _, size := range []int{-32, 0, 31} {
+		if _, err = AlgorithmFor(saltedSHA256(0x12), size); err == nil {
+			t.Errorf("AlgorithmFor accepted a chunk size of %d", size)
+		}
+	}
+
+	// A function is the algorithm of one chunk size.
+	wideFn := HashFn(dummyhash.Pairs(40))
+	wide, err := AlgorithmFor(wideFn, 40)
+	if err != nil || wide.ChunkSize() != 40 {
+		t.Fatalf("AlgorithmFor of 40-byte chunks: %v", err)
+	}
+	if again, againErr := AlgorithmFor(wideFn, 40); againErr != nil || again != wide {
+		t.Errorf("the same function and chunk size gave another algorithm: %v", againErr)
+	}
+	if _, err = AlgorithmFor(wideFn, 48); err == nil {
+		t.Error("AlgorithmFor accepted a function for a second chunk size")
+	}
+	if _, err = AlgorithmFor(fn, 40); err == nil {
+		t.Error("AlgorithmFor accepted a function of 32-byte chunks for 40-byte chunks")
+	}
+
+	// Hashes of different chunk sizes are never compatible, and each has the
+	// zero subtree roots of its chunk size.
+	if wide.Compatible(SHA256) || SHA256.Compatible(wide) || wide.Compatible(alg) {
+		t.Error("algorithms of different chunk sizes are compatible")
+	}
+	zero := wide.ZeroHashes()
+	if len(zero) != 65 || len(zero[0]) != 40 || !bytes.Equal(zero[0], make([]byte, 40)) {
+		t.Fatalf("zero subtree roots of 40-byte chunks: %d roots of %d bytes", len(zero), len(zero[0]))
+	}
+	for depth := 1; depth < len(zero); depth++ {
+		want := dummyhash.Sum(append(bytes.Clone(zero[depth-1]), zero[depth-1]...))
+		if !bytes.Equal(zero[depth], want) || !bytes.Equal(wide.ZeroHash(depth), want) {
+			t.Fatalf("zero subtree root of depth %d = %x, want %x", depth, zero[depth], want)
+		}
+		if level, ok := wide.ZeroHashLevel(want); !ok || level != depth {
+			t.Errorf("ZeroHashLevel of depth %d = %d, %v", depth, level, ok)
+		}
+	}
+	if _, ok := wide.ZeroHashLevel(zero[1][:32]); ok {
+		t.Error("ZeroHashLevel accepted a root of another chunk size")
+	}
+
+	pair := make([]byte, 80)
+	for i := range pair {
+		pair[i] = byte(i)
+	}
+	got := make([]byte, 40)
+	if err = wide.HashPair(got, pair); err != nil || !bytes.Equal(got, dummyhash.Sum(pair)) {
+		t.Errorf("HashPair of 40-byte chunks = %x, %v", got, err)
+	}
+	if wide.HashPair(got[:39], pair) == nil || wide.HashPair(got, pair[:64]) == nil {
+		t.Error("HashPair of 40-byte chunks accepted a short destination or a pair of 32-byte chunks")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = wide.HashPair(got, pair) }); allocs > 1 {
+		t.Errorf("HashPair of 40-byte chunks allocates %v times", allocs)
 	}
 
 	refusal := errors.New("backend refused")
-	if _, err = AlgorithmFor(func(_, _ []byte) error { return refusal }); !errors.Is(err, refusal) {
+	if _, err = AlgorithmFor(func(_, _ []byte) error { return refusal }, 32); !errors.Is(err, refusal) {
 		t.Errorf("a failing function: err = %v, want the refusal", err)
 	}
 	// A function that fails after the first pair fails while the zero
@@ -305,7 +394,7 @@ func TestAlgorithmFor(t *testing.T) {
 			return refusal
 		}
 		return late(dst, input)
-	})
+	}, 32)
 	if !errors.Is(err, refusal) {
 		t.Errorf("a function failing late: err = %v, want the refusal", err)
 	}
@@ -342,8 +431,11 @@ func TestAlgorithmAccessors(t *testing.T) {
 		copy(pair[32:], b[:])
 		want := tt.ref(a, b)
 		var got [32]byte
-		if err := tt.alg.HashPair(&got, &pair); err != nil || got != want {
+		if err := tt.alg.HashPair(got[:], pair[:]); err != nil || got != want {
 			t.Errorf("%s: HashPair = %x, %v, want %x", tt.name, got, err, want)
+		}
+		if tt.alg.HashPair(got[:31], pair[:]) == nil || tt.alg.HashPair(got[:], pair[:63]) == nil {
+			t.Errorf("%s: HashPair accepted a short destination or pair", tt.name)
 		}
 		var dst [32]byte
 		if err := tt.alg.HashFn()(dst[:], pair[:]); err != nil || dst != want {
@@ -709,7 +801,7 @@ func TestAlgorithmForBuiltIns(t *testing.T) {
 	for name, alg := range map[string]*Algorithm{
 		"SHA256": SHA256, "SHA256Native": SHA256Native,
 	} {
-		got, err := AlgorithmFor(alg.HashFn())
+		got, err := AlgorithmFor(alg.HashFn(), 32)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -723,11 +815,11 @@ func TestAlgorithmForBuiltIns(t *testing.T) {
 // it, and nothing is compatible with no Algorithm.
 func TestAlgorithmsOfOneHashShareAFamily(t *testing.T) {
 	inner := saltedSHA256(0x51)
-	first, err := AlgorithmFor(inner)
+	first, err := AlgorithmFor(inner, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := AlgorithmFor(func(dst, input []byte) error { return inner(dst, input) })
+	second, err := AlgorithmFor(func(dst, input []byte) error { return inner(dst, input) }, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -775,7 +867,7 @@ func TestHashPair(t *testing.T) {
 	pair[0], pair[32] = 1, 2
 	a, b := [32]byte(pair[:32]), [32]byte(pair[32:])
 
-	salted, err := AlgorithmFor(saltedSHA256(0x52))
+	salted, err := AlgorithmFor(saltedSHA256(0x52), 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -791,14 +883,14 @@ func TestHashPair(t *testing.T) {
 		{"salted", salted, refSaltedSHA256(0x52), 0},
 	} {
 		var got [32]byte
-		hashErr := tc.alg.HashPair(&got, &pair)
+		hashErr := tc.alg.HashPair(got[:], pair[:])
 		if hashErr != nil {
 			t.Fatalf("%s: %v", tc.name, hashErr)
 		}
 		if got != tc.ref(a, b) {
 			t.Errorf("%s: HashPair = %x, want %x", tc.name, got, tc.ref(a, b))
 		}
-		allocs := testing.AllocsPerRun(100, func() { _ = tc.alg.HashPair(&got, &pair) })
+		allocs := testing.AllocsPerRun(100, func() { _ = tc.alg.HashPair(got[:], pair[:]) })
 		if allocs > tc.allocs {
 			t.Errorf("%s: HashPair allocates %v times, want at most %v", tc.name, allocs, tc.allocs)
 		}
@@ -814,17 +906,17 @@ func TestHashPairAsksTheFunction(t *testing.T) {
 			return refusal
 		}
 		return defaultHash(dst, input)
-	})
+	}, 32)
 	if err != nil || !alg.Compatible(SHA256) {
 		t.Fatalf("a SHA256 function is not a SHA256 algorithm: %v", err)
 	}
 	var pair [64]byte
 	var got [32]byte
-	if err = alg.HashPair(&got, &pair); err != nil || got != sha256.Sum256(pair[:]) {
+	if err = alg.HashPair(got[:], pair[:]); err != nil || got != sha256.Sum256(pair[:]) {
 		t.Errorf("HashPair = %x, %v", got, err)
 	}
 	pair[0] = 0xee
-	if err = alg.HashPair(&got, &pair); !errors.Is(err, refusal) {
+	if err = alg.HashPair(got[:], pair[:]); !errors.Is(err, refusal) {
 		t.Errorf("HashPair err = %v, want the refusal of the function", err)
 	}
 }
@@ -841,14 +933,14 @@ func TestAlgorithmsAgreeingOnTheZeroPair(t *testing.T) {
 			copy(dst[i/2:], sum[:])
 		}
 		return nil
-	})
+	}, 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
 	if alg.Compatible(SHA256) || alg.family == sha256Family {
 		t.Fatal("a function that agrees with SHA256 on the zero pair alone is SHA256")
 	}
-	own, sha := alg.ZeroHashes(), SHA256.ZeroHashes()
+	own, sha := zeroHashTable(alg.ZeroHashes()), zeroHashTable(SHA256.ZeroHashes())
 	if own[1] != sha[1] || own[2] == sha[2] {
 		t.Error("the zero subtree roots are not those of the function")
 	}
@@ -866,7 +958,7 @@ func TestAlgorithmsAgreeingOnTheZeroPair(t *testing.T) {
 			copy(dst[i/2:], sum[:])
 		}
 		return nil
-	})
+	}, 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}
@@ -884,9 +976,9 @@ func TestHashPairAsksTheInstalledFunction(t *testing.T) { //nolint:paralleltest 
 		pool := alg.Pool()
 		stock := pool.HashFn
 		pool.HashFn = func(_, _ []byte) error { return refusal }
-		err := alg.HashPair(&got, &pair)
+		err := alg.HashPair(got[:], pair[:])
 		pool.HashFn = saltedSHA256(0x44)
-		salted := alg.HashPair(&got, &pair)
+		salted := alg.HashPair(got[:], pair[:])
 		pool.HashFn = stock
 		if !errors.Is(err, refusal) {
 			t.Errorf("HashPair err = %v, want the refusal of the installed function", err)
@@ -894,7 +986,7 @@ func TestHashPairAsksTheInstalledFunction(t *testing.T) { //nolint:paralleltest 
 		if want := refSaltedSHA256(0x44)([32]byte{}, [32]byte{}); salted != nil || got != want {
 			t.Errorf("HashPair = %x, %v; want what the installed function computes", got, salted)
 		}
-		if err = alg.HashPair(&got, &pair); err != nil || got != sha256.Sum256(pair[:]) {
+		if err = alg.HashPair(got[:], pair[:]); err != nil || got != sha256.Sum256(pair[:]) {
 			t.Errorf("HashPair with the stock function = %x, %v", got, err)
 		}
 	}
@@ -947,7 +1039,7 @@ func TestUnidentifiedAlgorithmHasNoZeroHashes(t *testing.T) {
 	if hash := alg.ZeroHash(2); hash != nil {
 		t.Errorf("ZeroHash = %x, want none", hash)
 	}
-	if alg.ZeroHashes() != ([65][32]byte{}) {
+	if zeroHashTable(alg.ZeroHashes()) != ([65][32]byte{}) {
 		t.Error("ZeroHashes are not all zero")
 	}
 	if _, ok := alg.ZeroHashLevel(make([]byte, 32)); ok {
@@ -971,15 +1063,15 @@ func TestUnidentifiedAlgorithmIsIdentifiedAgain(t *testing.T) {
 
 	pair := [64]byte{1}
 	var got [32]byte
-	if err := alg.HashPair(&got, &pair); !errors.Is(err, refusal) {
+	if err := alg.HashPair(got[:], pair[:]); !errors.Is(err, refusal) {
 		t.Errorf("HashPair of a failing function: err = %v, want %v", err, refusal)
 	}
 	// What the function reports now is what is returned.
 	refusal = errors.New("refused again")
-	if err := alg.HashPair(&got, &pair); !errors.Is(err, refusal) {
+	if err := alg.HashPair(got[:], pair[:]); !errors.Is(err, refusal) {
 		t.Errorf("HashPair of a function failing again: err = %v, want %v", err, refusal)
 	}
-	if _, zero, err := zerohash.Hashing(alg); zero != nil || !errors.Is(err, refusal) {
+	if _, zero, _, err := zerohash.Hashing(alg); zero != nil || !errors.Is(err, refusal) {
 		t.Errorf("hashing of a failing function: roots %v, err = %v", zero != nil, err)
 	}
 	if again := alg.identified(); again.family.failure == nil {
@@ -1003,17 +1095,17 @@ func TestUnidentifiedAlgorithmIsIdentifiedAgain(t *testing.T) {
 	}
 
 	failing.Store(false)
-	if err := alg.HashPair(&got, &pair); err != nil || got != sha256.Sum256(pair[:]) {
+	if err := alg.HashPair(got[:], pair[:]); err != nil || got != sha256.Sum256(pair[:]) {
 		t.Errorf("HashPair once the function answers: %x, %v", got, err)
 	}
 	// The destination may lie on the pair.
 	var overlap [80]byte
 	copy(overlap[16:], pair[:])
-	if err := alg.HashPair((*[32]byte)(overlap[:32]), (*[64]byte)(overlap[16:])); err != nil || [32]byte(overlap[:32]) != sha256.Sum256(pair[:]) {
+	if err := alg.HashPair(overlap[:32], overlap[16:]); err != nil || [32]byte(overlap[:32]) != sha256.Sum256(pair[:]) {
 		t.Errorf("HashPair into its pair: %x, %v", overlap[:32], err)
 	}
-	fn, zero, err := zerohash.Hashing(alg)
-	if err != nil || *zero != SHA256.ZeroHashes() {
+	fn, zero, _, err := zerohash.Hashing(alg)
+	if err != nil || zeroHashFlat(zero) != zeroHashTable(SHA256.ZeroHashes()) {
 		t.Fatalf("hashing once the function answers: err = %v", err)
 	}
 	if err = fn(got[:], pair[:]); err != nil || got != sha256.Sum256(pair[:]) {
@@ -1037,7 +1129,7 @@ func TestUnidentifiedAlgorithmIsIdentifiedAgain(t *testing.T) {
 		t.Error("the Algorithm is not compatible with SHA256 once the function answers")
 	}
 	level, ok := alg.ZeroHashLevel(alg.ZeroHash(3))
-	if !ok || level != 3 || alg.ZeroHashes() != SHA256.ZeroHashes() {
+	if !ok || level != 3 || zeroHashTable(alg.ZeroHashes()) != zeroHashTable(SHA256.ZeroHashes()) {
 		t.Error("the Algorithm has no zero subtree roots once the function answers")
 	}
 	identified := alg.identified()
@@ -1065,7 +1157,7 @@ func TestRegisterAlgorithm(t *testing.T) {
 	}
 	// Another Algorithm of the same hash may claim the name too; the one
 	// registered first keeps it.
-	sameHash, err := AlgorithmFor(sha512256Twin)
+	sameHash, err := AlgorithmFor(sha512256Twin, 32)
 	if err != nil {
 		t.Fatalf("AlgorithmFor: %v", err)
 	}

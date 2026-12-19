@@ -491,14 +491,16 @@ func TestMachineSizedIntegersRejected(t *testing.T) {
 
 // HashTreeRootWith is only delegated to when its parameter is an interface the
 // generated code's sszutils.HashWalker satisfies; a concrete foreign hasher or
-// an unrelated interface falls back to HashTreeRoot().
+// an unrelated interface falls back to HashTreeRoot(). A method over a walker
+// interface without ChunkSize is flagged as laying out chunks of a fixed size.
 func TestHashTreeRootWithParameter(t *testing.T) {
 	p := NewParser()
 	pkg := types.NewPackage("example.com/hash", "hash")
 	errorType := types.Universe.Lookup("error").Type()
 
 	withParam := func(name string, param types.Type) types.Type {
-		named := types.NewNamed(types.NewTypeName(token.NoPos, pkg, name, nil), types.NewStruct(nil, nil), nil)
+		fields := []*types.Var{types.NewField(token.NoPos, pkg, "A", types.Typ[types.Uint64], false)}
+		named := types.NewNamed(types.NewTypeName(token.NoPos, pkg, name, nil), types.NewStruct(fields, nil), nil)
 		recv := types.NewVar(token.NoPos, pkg, "t", types.NewPointer(named))
 		params := types.NewTuple(types.NewVar(token.NoPos, pkg, "hh", param))
 		results := types.NewTuple(types.NewVar(token.NoPos, pkg, "", errorType))
@@ -513,21 +515,66 @@ func TestHashTreeRootWithParameter(t *testing.T) {
 		method("PutUint64", []*types.Var{types.NewVar(token.NoPos, pkg, "i", types.Typ[types.Uint64])}, nil),
 		method("Merkleize", []*types.Var{types.NewVar(token.NoPos, pkg, "indx", types.Typ[types.Int])}, nil),
 	}, nil).Complete()
+	sizedSubset := types.NewInterfaceType([]*types.Func{
+		method("PutUint64", []*types.Var{types.NewVar(token.NoPos, pkg, "i", types.Typ[types.Uint64])}, nil),
+		method("ChunkSize", nil, []*types.Var{types.NewVar(token.NoPos, pkg, "", types.Typ[types.Int])}),
+	}, nil).Complete()
 	unrelated := types.NewInterfaceType([]*types.Func{method("Frobnicate", nil, nil)}, nil).Complete()
 	wrongArity := types.NewInterfaceType([]*types.Func{method("PutUint64", nil, nil)}, nil).Complete()
+	sizedUnrelated := types.NewInterfaceType([]*types.Func{
+		method("Frobnicate", nil, nil),
+		method("ChunkSize", nil, []*types.Var{types.NewVar(token.NoPos, pkg, "", types.Typ[types.Int])}),
+	}, nil).Complete()
 
 	for name, tc := range map[string]struct {
 		param types.Type
 		want  bool
+		sized bool
 	}{
-		"walker subset interface": {walkerSubset, true},
-		"empty interface":         {types.NewInterfaceType(nil, nil).Complete(), true},
-		"foreign hasher pointer":  {foreignHasher, false},
-		"unrelated interface":     {unrelated, false},
-		"wrong arity":             {wrongArity, false},
+		"walker subset interface":      {walkerSubset, true, false},
+		"walker subset with ChunkSize": {sizedSubset, true, true},
+		"empty interface":              {types.NewInterfaceType(nil, nil).Complete(), true, false},
+		"foreign hasher pointer":       {foreignHasher, false, false},
+		"unrelated interface":          {unrelated, false, false},
+		"unrelated with ChunkSize":     {sizedUnrelated, false, false},
+		"wrong arity":                  {wrongArity, false, false},
 	} {
-		if got := p.getHashTreeRootWithCompatibility(withParam(name, tc.param)); got != tc.want {
+		typ := withParam(name, tc.param)
+		if got := p.getHashTreeRootWithCompatibility(typ); got != tc.want {
 			t.Errorf("%s: compatible = %v, want %v", name, got, tc.want)
+		}
+		if got := p.getSizedHashTreeRootWithCompatibility(typ); got != tc.sized {
+			t.Errorf("%s: sized = %v, want %v", name, got, tc.sized)
+		}
+
+		desc, err := NewParser().GetTypeDescriptor(typ, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("%s: descriptor: %v", name, err)
+		}
+		if got := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszHashRootWith != 0; got != tc.want {
+			t.Errorf("%s: HashTreeRootWith flag = %v, want %v", name, got, tc.want)
+		}
+		if got := desc.SszCompatFlags&ssztypes.SszCompatFlagFixedChunkHashRootWith != 0; got != (tc.want && !tc.sized) {
+			t.Errorf("%s: fixed chunks flag = %v, want %v", name, got, tc.want && !tc.sized)
+		}
+	}
+
+	// Where the method is not delegated to, as under a field tag that
+	// overrides the type, the descriptor says nothing about its chunks either.
+	list := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "walkerList", nil), types.NewSlice(types.Typ[types.Uint64]), nil)
+	list.AddMethod(types.NewFunc(token.NoPos, pkg, "HashTreeRootWith", types.NewSignatureType(
+		types.NewVar(token.NoPos, pkg, "l", types.NewPointer(list)), nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, pkg, "hh", walkerSubset)),
+		types.NewTuple(types.NewVar(token.NoPos, pkg, "", errorType)), false)))
+	const hashWith = ssztypes.SszCompatFlagFastsszHashRootWith | ssztypes.SszCompatFlagFixedChunkHashRootWith
+	for tag, want := range map[string]ssztypes.SszCompatFlag{"": hashWith, `ssz-max:"8"`: 0} {
+		holder := types.NewStruct([]*types.Var{types.NewField(token.NoPos, pkg, "L", list, false)}, []string{tag})
+		desc, err := NewParser().GetTypeDescriptor(holder, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("holder with tag %q: %v", tag, err)
+		}
+		if got := desc.ContainerDesc.Fields[0].Type.SszCompatFlags; got != want {
+			t.Errorf("field with tag %q: flags %b, want %b", tag, got, want)
 		}
 	}
 }

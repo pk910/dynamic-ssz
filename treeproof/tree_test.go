@@ -199,7 +199,7 @@ func TestTreeEdgeCases(t *testing.T) {
 
 		// First call computes hash
 		hash1 := branch.Hash()
-		if !branch.n.hasValue {
+		if branch.n.value == nil {
 			t.Error("hash should be cached")
 		}
 
@@ -217,7 +217,7 @@ func TestTreeEdgeCases(t *testing.T) {
 
 		// Hash should still be computed correctly
 		hash := branch.Hash()
-		expected := hashFn(append(left.n.value[:], emptyRight.n.value[:]...))
+		expected := hashFn(append(nodeBytes(left.n), emptyRight.Value()...))
 
 		if !bytes.Equal(hash, expected) {
 			t.Error("hash with empty right node mismatch")
@@ -313,7 +313,7 @@ func TestTreeFromNodesProgressiveImplEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !node.isEmpty {
+	if !isPadding(node) {
 		t.Fatal("expected empty node for nil leaves")
 	}
 }
@@ -681,10 +681,10 @@ func assertBranchesHashed(t *testing.T, n *node) {
 	if n == nil || (n.left == nil && n.right == nil) {
 		return
 	}
-	if !n.hasValue {
+	if n.value == nil {
 		t.Fatal("branch node has no cached value after finalization")
 	}
-	if n.isVisited {
+	if n.value == &pending {
 		t.Fatal("branch node still carries the pending flag after finalization")
 	}
 	assertBranchesHashed(t, n.left)
@@ -875,16 +875,16 @@ func TestFinalizeMalformedSubtree(t *testing.T) {
 		t.Fatal("expected the malformed-tree error")
 	}
 
-	if root.n.hasValue {
+	if root.n.value != nil {
 		t.Error("root above a malformed subtree must stay unhashed")
 	}
-	if malformed.n.hasValue {
+	if malformed.n.value != nil {
 		t.Error("malformed node must stay unhashed")
 	}
-	if healthy.n.hasValue {
+	if healthy.n.value != nil {
 		t.Error("hard abort must not hash the sibling walked before the malformed node")
 	}
-	if healthy.n.isVisited {
+	if healthy.n.value == &pending {
 		t.Error("pending flag must be cleared when the abort discards the batches")
 	}
 
@@ -1354,6 +1354,13 @@ func TestHashNodeFnMalformed(t *testing.T) {
 	if err := hashNodeFn(malformed.n, &h); err == nil {
 		t.Error("expected error for branch with a single child")
 	}
+
+	// A hash made without room reserved for it gets memory of its own.
+	chunks := finalizeTestChunks(2)
+	branch := newBranch(newLeaf(chunks[0], 32), newLeaf(chunks[1], 32))
+	if err := hashNodeFn(branch, &h); err != nil || !bytes.Equal(nodeBytes(branch), hashFn(append(bytes.Clone(chunks[0]), chunks[1]...))) {
+		t.Errorf("hash of a branch without reserved room: %x, %v", nodeBytes(branch), err)
+	}
 }
 
 // A custom hash function failing on the recursive path surfaces from every
@@ -1412,14 +1419,12 @@ func TestProveNavigationMissingChild(t *testing.T) {
 	leaf := LeafFromBytes(finalizeTestChunks(1)[0])
 	cached := sum256ToBytes([]byte{9})
 
-	missingSibling := &Node{n: &node{right: leaf.n, hasValue: true}, alg: hasher.SHA256}
-	copy(missingSibling.n.value[:], cached)
+	missingSibling := &Node{n: &node{right: leaf.n, value: &bytes.Clone(cached)[0]}, alg: hasher.SHA256}
 	if _, err := missingSibling.Prove(3); err == nil {
 		t.Error("expected error for missing left sibling")
 	}
 
-	missingTarget := &Node{n: &node{left: leaf.n, hasValue: true}, alg: hasher.SHA256}
-	copy(missingTarget.n.value[:], cached)
+	missingTarget := &Node{n: &node{left: leaf.n, value: &bytes.Clone(cached)[0]}, alg: hasher.SHA256}
 	if _, err := missingTarget.Prove(3); err == nil {
 		t.Error("expected error for missing right child")
 	}
@@ -1428,16 +1433,17 @@ func TestProveNavigationMissingChild(t *testing.T) {
 	}
 }
 
-// The Node layout is 56 bytes on 64-bit platforms: two pointers, the inline
-// 32-byte value and three flags swallowed by the struct padding. A size
-// regression means a field was added or reordered carelessly; the node size
-// directly bounds a mainnet-scale tree's memory footprint.
+// The Node layout is 24 bytes on 64-bit platforms: two child pointers and the
+// pointer to the value. The value is one chunk held next to it, so a node of
+// a 32-byte hash takes 56 bytes in all. A size regression means a field was added or reordered
+// carelessly; the node size directly bounds a mainnet-scale tree's memory
+// footprint.
 func TestNodeSize(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("layout pin applies to 64-bit platforms")
 	}
-	if size := unsafe.Sizeof(node{}); size != 56 {
-		t.Fatalf("Node size = %d bytes, want 56", size)
+	if size := unsafe.Sizeof(node{}); size != 24 {
+		t.Fatalf("Node size = %d bytes, want 24", size)
 	}
 }
 
@@ -1465,10 +1471,10 @@ func TestFinalizeDiamondDAG(t *testing.T) {
 	}
 }
 
-// A leaked isVisited flag (unreachable through the public API — the
+// A leaked pending mark (unreachable through the public API — the
 // deferred cleanup clears pending batches on every exit) must never cost
 // correctness: the walker reads it as an alias, and when the flush does not
-// produce the node's value it scrubs the flag and walks the subtree
+// produce the node's value it scrubs the mark and walks the subtree
 // normally, computing the correct root.
 func TestFinalizeStaleVisitedFlag(t *testing.T) {
 	chunks := finalizeTestChunks(64)
@@ -1483,7 +1489,7 @@ func TestFinalizeStaleVisitedFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree.n.left.isVisited = true
+	tree.n.left.value = &pending
 	if finalizeErr := tree.Finalize(); finalizeErr != nil {
 		t.Fatalf("Finalize: %v", finalizeErr)
 	}
@@ -1705,14 +1711,33 @@ func refHash(n *Node) []byte {
 	return refNodeHash(n.n)
 }
 
+// zeroChunk is one empty chunk of a SHA256 tree.
+var zeroChunk [32]byte
+
+// isPadding reports whether n is a zero-padding node.
+func isPadding(n *node) bool {
+	_, empty := n.padding()
+	return empty
+}
+
+// nodeBytes returns the value of a node of a SHA256 tree, or nil where it
+// holds none.
+func nodeBytes(n *node) []byte {
+	if n.value == nil {
+		return nil
+	}
+	return unsafe.Slice(n.value, 32)
+}
+
 func refNodeHash(n *node) []byte {
 	switch {
 	case n == nil:
 		panic("Tree incomplete")
-	case n.isEmpty && !n.hasValue:
-		return hasher.SHA256.ZeroHash(int(n.depth))
+	case isPadding(n) && n.value == nil:
+		depth, _ := n.padding()
+		return hasher.SHA256.ZeroHash(depth)
 	case n.left == nil && n.right == nil:
-		return bytes.Clone(n.value[:])
+		return bytes.Clone(nodeBytes(n))
 	case n.left == nil || n.right == nil:
 		panic("Tree incomplete")
 	}
@@ -1782,7 +1807,7 @@ func TestPaddingNodesAreShared(t *testing.T) {
 		if shared == nil {
 			shared = empty.n
 		}
-		if empty.n != shared || empty.n != emptyNode(5) || empty.n.hasValue {
+		if empty.n != shared || empty.n != emptyNode(5) || empty.n.value != nil {
 			t.Errorf("%s: the padding node is not the shared, valueless one", name)
 		}
 		if !empty.IsEmpty() || !empty.IsLeaf() || empty.Left() != nil || empty.Right() != nil || empty.Algorithm() != alg {

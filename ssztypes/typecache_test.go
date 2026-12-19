@@ -2687,6 +2687,80 @@ func TestTypeCache_InvalidHashTreeRootWith(t *testing.T) {
 	}
 }
 
+// A HashTreeRootWith is flagged as laying out chunks of a fixed size when the
+// walker interface it takes has no ChunkSize.
+func TestTypeCache_HashTreeRootWithFixedChunks(t *testing.T) {
+	cache := NewTypeCache(&dummyDynamicSpecs{})
+
+	for name, tc := range map[string]struct {
+		typ   reflect.Type
+		with  bool
+		fixed bool
+	}{
+		"walker interface without ChunkSize": {reflect.TypeOf(testHashTreeRootWith{}), true, true},
+		"library walker":                     {reflect.TypeOf(walkerOnlyInner{}), true, false},
+		"no walker parameter":                {reflect.TypeOf(TestTypeWithInvalidHashTreeRootWith1{}), false, false},
+	} {
+		desc, err := cache.GetTypeDescriptor(tc.typ, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", name, err)
+		}
+		if got := desc.SszCompatFlags&SszCompatFlagFastsszHashRootWith != 0; got != tc.with {
+			t.Errorf("%s: HashTreeRootWith flag = %v, want %v", name, got, tc.with)
+		}
+		if got := desc.SszCompatFlags&SszCompatFlagFixedChunkHashRootWith != 0; got != tc.fixed {
+			t.Errorf("%s: fixed chunks flag = %v, want %v", name, got, tc.fixed)
+		}
+	}
+}
+
+// legacyWalkerList is a list with a HashTreeRootWith over a walker interface
+// without ChunkSize.
+type legacyWalkerList []uint64
+
+func (l *legacyWalkerList) HashTreeRootWith(hh interface{ PutUint64(i uint64) }) error {
+	return nil
+}
+
+// Where the HashTreeRootWith of a type is not delegated to, the descriptor
+// says nothing about the chunks that method lays out either: a field tag that
+// overrides the type, and a method promoted from an embedded field.
+func TestTypeCache_FixedChunksFollowHashTreeRootWith(t *testing.T) {
+	cache := NewTypeCache(&dummyDynamicSpecs{})
+	const hashWith = SszCompatFlagFastsszHashRootWith | SszCompatFlagFixedChunkHashRootWith
+
+	own, err := cache.GetTypeDescriptor(reflect.TypeOf(struct {
+		L legacyWalkerList
+	}{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := own.ContainerDesc.Fields[0].Type.SszCompatFlags & hashWith; got != hashWith {
+		t.Errorf("untagged field: flags %b, want %b", got, hashWith)
+	}
+
+	tagged, err := cache.GetTypeDescriptor(reflect.TypeOf(struct {
+		L legacyWalkerList `ssz-max:"8"`
+	}{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := tagged.ContainerDesc.Fields[0].Type.SszCompatFlags; got != 0 {
+		t.Errorf("tagged field: flags %b, want none", got)
+	}
+
+	promoted, err := cache.GetTypeDescriptor(reflect.TypeOf(struct {
+		testHashTreeRootWith
+		B uint64
+	}{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := promoted.SszCompatFlags; got != 0 {
+		t.Errorf("promoted method: flags %b, want none", got)
+	}
+}
+
 // Test types for view descriptor tests
 type runtimeContainer struct {
 	FieldA uint64
@@ -8900,4 +8974,29 @@ func BenchmarkTypeCacheLookup(b *testing.B) {
 			}
 		})
 	})
+}
+
+// The store of published descriptors holds *typeEntry values only. A value of
+// another type is no descriptor to a lookup and no type to a listing, and
+// asking for the entry it stands in for is a broken invariant.
+func TestTypeCacheForeignStoreValue(t *testing.T) {
+	tc := NewTypeCache(nil)
+	typ := reflect.TypeOf(uint64(0))
+	tc.published.Store(TypeWord(typ), "not an entry")
+
+	if desc := tc.lookupPublished(typ, typ); desc != nil {
+		t.Errorf("lookup returned %v for a foreign store value", desc)
+	}
+	if types := tc.GetAllTypes(); len(types) != 0 {
+		t.Errorf("listing returned %v for a foreign store value", types)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Error("entryFor accepted a foreign store value")
+		}
+	}()
+	tc.buildMu.Lock()
+	defer tc.buildMu.Unlock()
+	tc.entryFor(typ)
 }
