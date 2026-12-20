@@ -118,7 +118,7 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 		useDynamicHashRoot := sourceType.SszCompatFlags&ssztypes.SszCompatFlagDynamicHashRoot != 0
 		hasDynamicSpec := sourceType.SszTypeFlags&(ssztypes.SszTypeFlagHasDynamicSize|ssztypes.SszTypeFlagHasDynamicMax) != 0
 		useFastSsz := !ctx.noFastSsz && isFastsszHasher && !hasDynamicSpec
-		if sourceType.SszType == ssztypes.SszCustomType {
+		if !useFastSsz && sourceType.SszType == ssztypes.SszCustomType {
 			// A custom type always delegates, to a static hasher its flags
 			// still carry: one that baked a value the spec resolves
 			// differently is left out of them.
@@ -346,10 +346,8 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 		if err != nil {
 			return err
 		}
-	case ssztypes.SszCustomType:
-		return customMethodError(sourceType, "hasher", "HashTreeRootWith", "HashTreeRoot")
 	default:
-		return sszutils.ErrUnknownTypeFn(sourceType)
+		return unservedTypeError(sourceType, opHashRoot)
 	}
 
 	if ctx.verbose {

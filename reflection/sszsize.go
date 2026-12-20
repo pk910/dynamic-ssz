@@ -127,7 +127,7 @@ func (ctx *ReflectionCtx) getSszValueSize(targetType *ssztypes.TypeDescriptor, t
 	} else if targetType.SszCompatFlags != 0 || targetType.SszType == ssztypes.SszCustomType {
 		// Fast path: skip compat interface checks for types that don't implement any
 		useFastSsz := !ctx.noFastSsz && targetType.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer != 0
-		if targetType.SszType == ssztypes.SszCustomType {
+		if !useFastSsz && targetType.SszType == ssztypes.SszCustomType {
 			// A custom type always delegates, to a static sizer its flags
 			// still carry: one that baked a value the spec resolves
 			// differently is left out of them.
@@ -412,11 +412,8 @@ func (ctx *ReflectionCtx) getSszValueSize(targetType *ssztypes.TypeDescriptor, t
 		}
 		staticSize = uint64(1 + len(mag))
 
-	case ssztypes.SszCustomType:
-		return 0, customMethodError(targetType, "sizer", "SizeSSZ")
-
 	default:
-		return 0, sszutils.ErrUnknownTypeFn(targetType.Kind)
+		return 0, unservedTypeError(targetType, opSize)
 	}
 
 	// The accumulated size is a size like any other: a value whose encoding no

@@ -237,25 +237,57 @@ func (ctx *ReflectionCtx) bulkElements(elem *ssztypes.TypeDescriptor, value refl
 	return nil
 }
 
-// customMethodError says why no method of a custom type serves an operation.
-// A custom type has no structure to walk, so it is reached through its own
-// methods only: its view methods under a view, its static or spec-aware ones
-// otherwise. A static method bakes its size and limit tags in, and is not
-// called where the spec resolves one of them differently.
-func customMethodError(desc *ssztypes.TypeDescriptor, method string, staticMethods ...string) error {
+// servedOp names the SSZ operation a type was reached for.
+type servedOp uint8
+
+const (
+	opMarshal servedOp = iota
+	opUnmarshal
+	opSize
+	opHashRoot
+)
+
+// servedOps names, per operation, the method that serves it and the static
+// methods a type may carry for it.
+var servedOps = [...]struct {
+	method string
+	static []string
+}{
+	opMarshal:   {"marshaler", []string{"MarshalSSZTo", "MarshalSSZ"}},
+	opUnmarshal: {"unmarshaler", []string{"UnmarshalSSZ"}},
+	opSize:      {"sizer", []string{"SizeSSZ"}},
+	opHashRoot:  {"hasher", []string{"HashTreeRootWith", "HashTreeRoot"}},
+}
+
+// unservedTypeError is the error for a type that no branch of an operation
+// handles: an SSZ type the engine does not know, or a custom type that no
+// method serves in the operation. A custom type has no structure to walk, so
+// it is reached through its own methods only: its view methods under a view,
+// its static or spec-aware ones otherwise. A static method bakes its size and
+// limit tags in, and is not called where the spec resolves one of them
+// differently. The operations call it from their fallback branch alone, which
+// keeps the reasons out of the code every value passes through.
+func unservedTypeError(desc *ssztypes.TypeDescriptor, op servedOp) error {
+	if desc.SszType != ssztypes.SszCustomType {
+		if op == opSize {
+			return sszutils.ErrUnknownTypeFn(desc.Kind)
+		}
+		return sszutils.ErrUnknownTypeFn(desc)
+	}
+	served := servedOps[op]
 	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
-		return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no view %s to serve view %v", desc.Type, method, desc.SchemaType)
+		return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no view %s to serve view %v", desc.Type, served.method, desc.SchemaType)
 	}
 	if desc.SszTypeFlags&(ssztypes.SszTypeFlagHasDynamicSize|ssztypes.SszTypeFlagHasDynamicMax) != 0 {
 		ptrType := desc.Type
 		if ptrType.Kind() != reflect.Pointer {
 			ptrType = reflect.PointerTo(ptrType)
 		}
-		for _, name := range staticMethods {
+		for _, name := range served.static {
 			if _, ok := ptrType.MethodByName(name); ok {
-				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v serves its %s only through the static %s, which bakes in a size or limit the spec resolves differently", desc.Type, method, name)
+				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v serves its %s only through the static %s, which bakes in a size or limit the spec resolves differently", desc.Type, served.method, name)
 			}
 		}
 	}
-	return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no fastssz or dynssz %s", desc.Type, method)
+	return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no fastssz or dynssz %s", desc.Type, served.method)
 }

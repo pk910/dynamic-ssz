@@ -115,7 +115,7 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 		useDynamicUnmarshal := targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicUnmarshaler != 0
 		useDynamicDecoder := targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0
 		useFastSsz := !ctx.noFastSsz && isFastsszUnmarshaler && !hasDynamicSpec
-		if targetType.SszType == ssztypes.SszCustomType {
+		if !useFastSsz && targetType.SszType == ssztypes.SszCustomType {
 			// A custom type always delegates, to a static unmarshaler its
 			// flags still carry: one that baked a value the spec resolves
 			// differently is left out of them.
@@ -314,10 +314,8 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 		if err != nil {
 			return err
 		}
-	case ssztypes.SszCustomType:
-		return customMethodError(targetType, "unmarshaler", "UnmarshalSSZ")
 	default:
-		return sszutils.ErrUnknownTypeFn(targetType)
+		return unservedTypeError(targetType, opUnmarshal)
 	}
 
 	return nil

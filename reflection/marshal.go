@@ -203,10 +203,8 @@ func (ctx *ReflectionCtx) marshalType(sourceType *ssztypes.TypeDescriptor, sourc
 		if err != nil {
 			return err
 		}
-	case ssztypes.SszCustomType:
-		return customMethodError(sourceType, "marshaler", "MarshalSSZTo", "MarshalSSZ")
 	default:
-		return sszutils.ErrUnknownTypeFn(sourceType)
+		return unservedTypeError(sourceType, opMarshal)
 	}
 
 	return nil
@@ -223,7 +221,7 @@ func (ctx *ReflectionCtx) tryMarshalCompat(sourceType *ssztypes.TypeDescriptor, 
 	useDynamicMarshal := sourceType.SszCompatFlags&ssztypes.SszCompatFlagDynamicMarshaler != 0
 	useDynamicEncoder := sourceType.SszCompatFlags&ssztypes.SszCompatFlagDynamicEncoder != 0
 	useFastSsz := !ctx.noFastSsz && isFastsszMarshaler && !hasDynamicSpec
-	if sourceType.SszType == ssztypes.SszCustomType {
+	if !useFastSsz && sourceType.SszType == ssztypes.SszCustomType {
 		// A custom type always delegates, to a static marshaler its flags
 		// still carry: one that baked a value the spec resolves differently
 		// is left out of them.
