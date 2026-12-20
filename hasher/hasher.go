@@ -161,6 +161,12 @@ type Hasher struct {
 	jobHead   int
 	jobCount  int
 	jobMaxEnd int
+
+	// par is the state of the parallel walk of this hasher (see
+	// WalkParallel), kept for its next one. spanWalker marks a hasher that
+	// walks a span of another one's parallel walk.
+	par        *parallelWalk
+	spanWalker bool
 }
 
 // defaultHash is the SHA256 compression of the Go standard library. The

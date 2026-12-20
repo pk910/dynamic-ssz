@@ -7677,3 +7677,70 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 		}
 	}
 }
+
+// A long list that generated code and the reflection engine offer for a
+// parallel walk has the root of a walk on one goroutine, and a warm walk
+// allocates no more than that one.
+func TestParallelWalkRoot(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	value := &KnownSizeLists{L: []uint32{1, 2, 3}, LL: make([][]uint16, 16384)}
+	for i := range value.LL {
+		value.LL[i] = []uint16{uint16(i), uint16(i >> 3), uint16(i % 7)}[:i%4]
+	}
+
+	// A hasher allocates what it walks in parallel with on its first walk,
+	// and a root may be hashed by any hasher of the pool: the count is that
+	// of the quietest of several rounds.
+	allocs := func(ds *dynssz.DynSsz) float64 {
+		const runs = 50
+		best := math.Inf(1)
+		for range 8 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range runs {
+				_, _ = ds.HashTreeRoot(value)
+			}
+			runtime.ReadMemStats(&after)
+			best = min(best, float64(after.Mallocs-before.Mallocs)/runs)
+		}
+		return best
+	}
+
+	for name, opts := range map[string][]dynssz.DynSszOption{
+		"generated":  nil,
+		"reflection": {dynssz.WithNoDelegation(), dynssz.WithNoFastSsz()},
+	} {
+		plain := dynssz.NewDynSsz(nil, opts...)
+		want, err := plain.HashTreeRoot(value)
+		if err != nil {
+			t.Fatalf("%s: root: %v", name, err)
+		}
+
+		async := dynssz.NewDynSsz(nil, append([]dynssz.DynSszOption{dynssz.WithAsyncHashing(24)}, opts...)...)
+		root, err := async.HashTreeRoot(value)
+		if err != nil || root != want {
+			t.Fatalf("%s: parallel root %x, %v; want %x", name, root, err, want)
+		}
+		// Where a pool drops what it is handed, hashers are made anew and
+		// the counts say nothing.
+		if poolDrops() {
+			continue
+		}
+		if base, got := allocs(plain), allocs(async); got >= base+1 {
+			t.Errorf("%s: %.1f allocations per parallel root, %.1f on one goroutine", name, got, base)
+		}
+	}
+}
+
+// poolDrops reports whether a sync.Pool drops what it is handed, as it does at
+// random under the race detector.
+func poolDrops() bool {
+	var pool sync.Pool
+	item := new(int)
+	for range 64 {
+		pool.Put(item)
+		if pool.Get() == nil {
+			return true
+		}
+	}
+	return false
+}

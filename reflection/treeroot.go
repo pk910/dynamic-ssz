@@ -844,16 +844,22 @@ func (ctx *ReflectionCtx) buildRootFromList(sourceType *ssztypes.TypeDescriptor,
 	} else {
 		// For other types, process each element
 		arrayLen := sourceValue.Len()
-		for i := ctx.hashBulkElements(sourceType.ElemDesc, sourceValue, arrayLen, hh); i < arrayLen; i++ {
-			fieldValue := sourceValue.Index(i)
+		first := ctx.hashBulkElements(sourceType.ElemDesc, sourceValue, arrayLen, hh)
 
-			err := ctx.buildRootFromType(sourceType.ElemDesc, fieldValue, hh, itemSize > 0, depth)
-			if err != nil {
-				return sszutils.ErrorWithPathf(err, "[%d]", i)
+		// A long list of elements that are one chunk each is offered to the
+		// walker for a parallel walk: the elements are hashed in ranges, each
+		// into the walker the range is called with, from the first element
+		// of the slice and the descriptor of the list, whose element type is
+		// that of the slice. A walk inside a recursive cycle carries its
+		// depth and stays on this goroutine.
+		pw, parallel := hh.(sszutils.ParallelWalker)
+		if parallel && first == 0 && itemSize == 0 && arrayLen >= sszutils.ParallelWalkMin && !ctx.verbose &&
+			depth.loop == 0 && sourceValue.Kind() == reflect.Slice && sourceValue.Type().Elem() == sourceType.ElemDesc.Type {
+			if err := pw.WalkParallel(arrayLen, sourceValue.UnsafePointer(), sourceType, (*listRanges)(ctx)); err != nil {
+				return err
 			}
-			if (i+1)%256 == 0 {
-				hh.Collapse()
-			}
+		} else if err := ctx.buildRootFromListRange(sourceType, sourceValue, hh, first, arrayLen, itemSize > 0, depth); err != nil {
+			return err
 		}
 	}
 
@@ -899,6 +905,49 @@ func (ctx *ReflectionCtx) buildRootFromList(sourceType *ssztypes.TypeDescriptor,
 		// tied to the value, matching how a progressive list (unbounded by
 		// design) is hashed.
 		hh.MerkleizeWithMixin(hashIndex, uint64(sliceLen), 0)
+	}
+
+	return nil
+}
+
+// listRanges is a ReflectionCtx as the sszutils.RangeHasher of a parallel
+// walk: data is the first element of the list and walk its descriptor.
+type listRanges ReflectionCtx
+
+// HashRange hashes the elements [from, to) of the list into hh.
+func (r *listRanges) HashRange(hh sszutils.HashWalker, data unsafe.Pointer, walk any, from, to int) error {
+	ctx := (*ReflectionCtx)(r)
+	listType, ok := walk.(*ssztypes.TypeDescriptor)
+	if !ok {
+		return sszutils.NewSszErrorf(sszutils.ErrTypeMismatch, "parallel walk with %T", walk)
+	}
+	elemType := listType.ElemDesc.Type
+	size := elemType.Size()
+	for i := from; i < to; i++ {
+		elem := reflect.NewAt(elemType, unsafe.Add(data, uintptr(i)*size)).Elem()
+		if err := ctx.buildRootFromType(listType.ElemDesc, elem, hh, false, reflectionDepth{idt: 1}); err != nil {
+			return sszutils.ErrorWithPathf(err, "[%d]", i)
+		}
+		if (i+1)%256 == 0 {
+			hh.Collapse()
+		}
+	}
+
+	return nil
+}
+
+// buildRootFromListRange hashes the elements [from, to) of a list into hh.
+func (ctx *ReflectionCtx) buildRootFromListRange(sourceType *ssztypes.TypeDescriptor, sourceValue reflect.Value, hh sszutils.HashWalker, from, to int, pack bool, depth reflectionDepth) error {
+	for i := from; i < to; i++ {
+		fieldValue := sourceValue.Index(i)
+
+		err := ctx.buildRootFromType(sourceType.ElemDesc, fieldValue, hh, pack, depth)
+		if err != nil {
+			return sszutils.ErrorWithPathf(err, "[%d]", i)
+		}
+		if (i+1)%256 == 0 {
+			hh.Collapse()
+		}
 	}
 
 	return nil
