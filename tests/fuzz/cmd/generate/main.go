@@ -22,6 +22,8 @@ func main() {
 		maxListLimit = flag.Int("max-list-limit", 32, "Maximum list ssz-max")
 		extended     = flag.Bool("extended", false, "Include extended types")
 		seed         = flag.Int64("seed", 0, "Random seed (0 = time-based)")
+		specTypes    = flag.Int("spec-types", 0, "Number of types with spec expressions to generate, from seed+1")
+		large        = flag.Bool("large", false, "Include the types with large limits and lengths")
 		corpusDir    = flag.String("corpus-dir", "", "Corpus output directory (default: ./fuzz/corpus)")
 	)
 	flag.Parse()
@@ -43,6 +45,7 @@ func main() {
 		MaxListLimit: *maxListLimit,
 		Extended:     *extended,
 		Seed:         *seed,
+		Large:        *large,
 	}
 
 	log.Printf("Generating %d types (seed=%d, extended=%v)", cfg.NumTypes, cfg.Seed, cfg.Extended)
@@ -69,12 +72,37 @@ func main() {
 	log.Printf("Wrote type definitions to %s", typesPath)
 
 	// Write registry
-	registrySource := gen.WriteRegistry("corpus")
+	registrySource := gen.WriteRegistry("corpus", "Registry")
 	registryPath := filepath.Join(*corpusDir, "registry_gen.go")
 	if err := os.WriteFile(registryPath, []byte(registrySource), 0o600); err != nil {
 		log.Fatalf("Failed to write registry: %v", err)
 	}
 	log.Printf("Wrote registry to %s", registryPath)
+
+	if *specTypes > 0 {
+		specCfg := cfg
+		specCfg.NumTypes = *specTypes
+		specCfg.Seed = *seed + 1
+		specCfg.NamePrefix = "FuzzSpecType"
+		specCfg.Specs = true
+		specCfg.Large = false
+
+		specGen := typegen.NewGenerator(specCfg)
+		specDefs := specGen.Generate()
+		types = append(types, specDefs...)
+
+		for name, source := range map[string]string{
+			"spec_types_gen.go":    specGen.WriteGoSource("corpus"),
+			"spec_registry_gen.go": specGen.WriteRegistry("corpus", "SpecRegistry"),
+		} {
+			path := filepath.Join(*corpusDir, name)
+			if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
+				log.Fatalf("Failed to write %s: %v", path, err)
+			}
+		}
+
+		log.Printf("Generated %d types with spec expressions (seed=%d)", len(specDefs), specCfg.Seed)
+	}
 
 	// Collect type names for codegen
 	typeNames := make([]string, 0, len(types))

@@ -13,3 +13,7 @@ type TypeEntry struct {
 
 // Registry holds all generated type entries. Populated by registry_gen.go.
 var Registry []TypeEntry
+
+// SpecRegistry holds the generated types whose sizes and limits are
+// expressions over spec values. Populated by spec_registry_gen.go.
+var SpecRegistry []TypeEntry

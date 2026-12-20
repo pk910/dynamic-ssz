@@ -26,9 +26,13 @@ func main() {
 	}
 
 	for target, seeds := range map[string][][]byte{
-		"decode": harness.DecodeSeeds(*perType),
-		"value":  harness.ValueSeeds(*perType),
-		"walker": harness.WalkerSeeds(*walkers),
+		"decode":      harness.DecodeSeeds(*perType),
+		"value":       harness.ValueSeeds(*perType),
+		"walker":      harness.WalkerSeeds(*walkers),
+		"spec_decode": harness.SpecDecodeSeeds(*perType),
+		"spec_value":  harness.SpecValueSeeds(*perType),
+		"proof":       harness.ProofSeeds(*perType),
+		"walker_ops":  harness.WalkerOpsSeeds(*walkers),
 	} {
 		dir := filepath.Join(*outDir, target)
 		if err := os.MkdirAll(dir, 0o755); err != nil {

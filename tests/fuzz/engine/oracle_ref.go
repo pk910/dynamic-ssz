@@ -382,24 +382,34 @@ func oraclePack(data []byte, size, chunk int) [][]byte {
 	return chunks
 }
 
+// oracleMerkleize reduces chunks as the leaves of a tree wide enough for limit
+// of them. A level holds the nodes with a chunk below them only: everything to
+// their right is the root of an all-zero subtree of that level, so the cost
+// follows the chunks and not the limit.
 func oracleMerkleize(chunks [][]byte, limit int, tree oracleTree) []byte {
 	count := max(len(chunks), limit)
-	width := 1
-	for width < count {
-		width <<= 1
+	level := chunks
+	zero := make([]byte, tree.chunk)
+	pair := func(left, right []byte) []byte {
+		return tree.hash(append(append(make([]byte, 0, 2*tree.chunk), left...), right...))
 	}
-	nodes := make([][]byte, width)
-	copy(nodes, chunks)
-	for i := len(chunks); i < width; i++ {
-		nodes[i] = make([]byte, tree.chunk)
-	}
-	for width > 1 {
-		for i := 0; i < width/2; i++ {
-			nodes[i] = tree.hash(append(append(make([]byte, 0, 2*tree.chunk), nodes[2*i]...), nodes[2*i+1]...))
+
+	for width := 1; width < count; width <<= 1 {
+		next := make([][]byte, (len(level)+1)/2)
+		for i := range next {
+			right := zero
+			if 2*i+1 < len(level) {
+				right = level[2*i+1]
+			}
+			next[i] = pair(level[2*i], right)
 		}
-		width /= 2
+		level, zero = next, pair(zero, zero)
 	}
-	return nodes[0]
+
+	if len(level) == 0 {
+		return zero
+	}
+	return level[0]
 }
 
 func oracleMixIn(root []byte, length uint64, tree oracleTree) []byte {

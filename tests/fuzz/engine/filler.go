@@ -36,6 +36,12 @@ func NewFiller(rng *rand.Rand) *Filler {
 	}
 }
 
+// SetMaxListFill sets the most elements a list is filled with before its own
+// limit applies.
+func (f *Filler) SetMaxListFill(n int) {
+	f.maxListFill = n
+}
+
 // Fill populates the value v with random data appropriate to its type.
 // v must be settable (typically obtained via reflect.ValueOf(&x).Elem()).
 func (f *Filler) Fill(v reflect.Value) {

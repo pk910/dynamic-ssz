@@ -13,6 +13,7 @@ CORPUS_MAX_DEPTH=4
 CORPUS_MAX_FIELDS=8
 CORPUS_MAX_ARRAY_LEN=32
 CORPUS_MAX_LIST_LIMIT=64
+CORPUS_SPEC_TYPES=40
 
 MODULE=github.com/pk910/dynamic-ssz
 
@@ -25,7 +26,9 @@ go run ./tests/fuzz/cmd/generate \
   -max-depth "$CORPUS_MAX_DEPTH" \
   -max-fields "$CORPUS_MAX_FIELDS" \
   -max-array-len "$CORPUS_MAX_ARRAY_LEN" \
-  -max-list-limit "$CORPUS_MAX_LIST_LIMIT"
+  -max-list-limit "$CORPUS_MAX_LIST_LIMIT" \
+  -spec-types "$CORPUS_SPEC_TYPES" \
+  -large
 
 go run ./tests/fuzz/cmd/seeds -out "$WORK/seeds"
 
@@ -45,7 +48,8 @@ HASHTREE_LIB="$HASHTREE_DIR/lib/linux_amd64/libhashtree.a"
 
 # Each fuzzer is one harness function behind the libFuzzer entry point, so its
 # input is the argument of that function, byte for byte.
-for target in decode value walker; do
+for function in Decode Value Walker SpecDecode SpecValue Proof WalkerOps; do
+  target=$(sed -E 's/([a-z])([A-Z])/\1_\2/g' <<< "$function" | tr '[:upper:]' '[:lower:]')
   fuzzer="fuzz_${target}"
   entry="tests/fuzz/harness/$fuzzer"
 
@@ -64,7 +68,7 @@ import (
 
 //export LLVMFuzzerTestOneInput
 func LLVMFuzzerTestOneInput(data *C.char, size C.size_t) C.int {
-	harness.${target^}(C.GoBytes(unsafe.Pointer(data), C.int(size)))
+	harness.$function(C.GoBytes(unsafe.Pointer(data), C.int(size)))
 
 	return 0
 }

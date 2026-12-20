@@ -115,6 +115,45 @@ func TestWalkerParityProofs(t *testing.T) {
 	}
 }
 
+// A program read from bytes holds the walkers to the same contract as a
+// generated one, under every chunk size.
+func TestWalkerParityDecoded(t *testing.T) {
+	t.Parallel()
+
+	chunks := []int{36, 40, 48, 64}
+	algs := make([]*hasher.Algorithm, 1, 1+len(chunks))
+
+	for _, chunk := range chunks {
+		alg, err := hasher.AlgorithmFor(dummyhash.Pairs(chunk), chunk)
+		if err != nil {
+			t.Fatalf("AlgorithmFor: %v", err)
+		}
+		algs = append(algs, alg)
+	}
+
+	rng := rand.New(rand.NewSource(1))
+	for i := range 2000 {
+		data := make([]byte, rng.Intn(200))
+		_, _ = rng.Read(data)
+
+		prog, openAfter := Decode(data)
+		if len(prog) != len(openAfter) || len(openAfter[len(openAfter)-1]) != 0 {
+			t.Fatalf("input %d: %d calls, %d scope lists, %d scopes left open",
+				i, len(prog), len(openAfter), len(openAfter[len(openAfter)-1]))
+		}
+
+		for _, alg := range algs {
+			run := prog
+			if alg != nil {
+				run = Sized(prog, openAfter)
+			}
+			if err := CompareWith(alg, run); err != nil {
+				t.Fatalf("input %d: %v\nprogram:\n%s", i, err, String(run))
+			}
+		}
+	}
+}
+
 // leafIndices collects the generalized index of every leaf, bounded so a wide
 // tree does not turn one program into thousands of proofs.
 func leafIndices(n *treeproof.Node, gindex, depth int) []int {

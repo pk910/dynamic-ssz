@@ -11,6 +11,7 @@ package walker
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -283,6 +284,111 @@ func GenerateWithScopes(rng *rand.Rand) ([]Op, [][]sszutils.TreeType) {
 		prog = append(prog, Op{kind: reduceFor(open[i], rng), n: 1})
 		openAfter = append(openAfter, append([]sszutils.TreeType(nil), open[:i]...))
 	}
+	return prog, openAfter
+}
+
+// The bounds of a decoded program. They keep one input from costing more than
+// a fuzzer can afford, and are far past what Generate reaches.
+const (
+	maxDecodedOps    = 256
+	maxDecodedScopes = 32
+	maxDecodedBytes  = 2048
+	maxDecodedUints  = 512
+	maxDecodedBits   = 8192
+)
+
+// Decode reads a program from data, call by call, and reports the scopes open
+// after every prefix as GenerateWithScopes does. A call is a kind byte, a
+// 16-bit count and a number of 0, 1, 2 or 8 bytes as the top two bits of the
+// kind byte say. The count and the number are taken as they are: a length, a
+// limit, a mixin, the value written.
+//
+// The sequence keeps the three rules Generate keeps: the outer scope stays
+// open to the end, a reduction closes the innermost open scope, and it reduces
+// that scope the way its shape asks for.
+func Decode(data []byte) ([]Op, [][]sszutils.TreeType) {
+	prog := []Op{{kind: opStartTree, treeType: sszutils.TreeTypeBinary}}
+	open := []sszutils.TreeType{sszutils.TreeTypeBinary}
+	openAfter := [][]sszutils.TreeType{{sszutils.TreeTypeBinary}}
+	treeTypes := []sszutils.TreeType{
+		sszutils.TreeTypeNone,
+		sszutils.TreeTypeBinary,
+		sszutils.TreeTypeProgressive,
+		sszutils.TreeTypeBinary | sszutils.TreeTypePacked,
+		sszutils.TreeTypeProgressive | sszutils.TreeTypePacked,
+	}
+
+	for len(data) >= 3 && len(prog) < maxDecodedOps {
+		kind := opKind(int(data[0]&0x3f) % int(opKindCount))
+		count := int(binary.LittleEndian.Uint16(data[1:]))
+		numLen := []int{0, 1, 2, 8}[data[0]>>6]
+		data = data[3:]
+
+		if len(data) < numLen {
+			break
+		}
+
+		var num uint64
+		for i := numLen - 1; i >= 0; i-- {
+			num = num<<8 | uint64(data[i])
+		}
+
+		data = data[numLen:]
+		op := Op{kind: kind, n: count, num: num}
+
+		switch kind { //nolint:exhaustive // the other calls take the count as it is
+		case opAppend, opAppendBytes32, opPutBytes, opMerkleizeProgressiveWithActiveFields:
+			op.n = count % (maxDecodedBytes + 1)
+		case opPutUint64Array:
+			op.n = count % (maxDecodedUints + 1)
+		case opPutBitlist, opPutProgressiveBitlist:
+			op.n = count % (maxDecodedBits + 1)
+		case opMerkleizeWithMixin:
+			// The number is the limit here, so a limit spans the whole range.
+			op.n, op.num = int(num>>1), uint64(count)
+		case opStartTree:
+			op.treeType = treeTypes[count%len(treeTypes)]
+		}
+
+		switch kind { //nolint:exhaustive // only the scope ops change the stack
+		case opStartTree, opIndex:
+			if len(open) >= maxDecodedScopes {
+				continue
+			}
+
+			open = append(open, op.treeType)
+		case opMerkleize, opMerkleizeWithMixin, opMerkleizeProgressive,
+			opMerkleizeProgressiveWithMixin, opMerkleizeProgressiveWithActiveFields:
+			if len(open) <= 1 {
+				continue
+			}
+
+			progressive := open[len(open)-1].Shape() == sszutils.TreeTypeProgressive
+			open = open[:len(open)-1]
+
+			switch {
+			case progressive && kind == opMerkleize:
+				op.kind = opMerkleizeProgressive
+			case progressive && kind == opMerkleizeWithMixin:
+				op.kind, op.n, op.num = opMerkleizeProgressiveWithMixin, 0, uint64(count)
+			case !progressive && kind == opMerkleizeProgressive:
+				op.kind = opMerkleize
+			case !progressive && kind == opMerkleizeProgressiveWithMixin:
+				op.kind, op.n, op.num = opMerkleizeWithMixin, int(num>>1), uint64(count)
+			case !progressive && kind == opMerkleizeProgressiveWithActiveFields:
+				op.kind = opMerkleize
+			}
+		}
+
+		prog = append(prog, op)
+		openAfter = append(openAfter, append([]sszutils.TreeType(nil), open...))
+	}
+
+	for i := len(open) - 1; i >= 0; i-- {
+		prog = append(prog, CloseScopes(open[i:i+1])...)
+		openAfter = append(openAfter, append([]sszutils.TreeType(nil), open[:i]...))
+	}
+
 	return prog, openAfter
 }
 

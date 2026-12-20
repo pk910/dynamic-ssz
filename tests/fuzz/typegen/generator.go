@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/format"
 	"math/rand"
+	"reflect"
 	"strings"
 )
 
@@ -17,6 +18,30 @@ type Config struct {
 	MaxListLimit int  // Maximum list ssz-max value
 	Extended     bool // Generate extended types (signed ints, floats, big.Int, optional)
 	Seed         int64
+
+	// NamePrefix names the generated types, "FuzzType" when empty.
+	NamePrefix string
+	// Specs gives size and limit tags a dynamic counterpart: an expression
+	// over the spec values SizeSpecName and MaxSpecName name.
+	Specs bool
+	// Large appends the types of LargeTypes to the generated ones.
+	Large bool
+}
+
+// SpecCount is the number of size spec values and of limit spec values the
+// expressions of a Specs corpus refer to.
+const SpecCount = 4
+
+// SizeSpecName returns the name of the i-th spec value used in size
+// expressions.
+func SizeSpecName(i int) string {
+	return fmt.Sprintf("FUZZ_SIZE_%d", i)
+}
+
+// MaxSpecName returns the name of the i-th spec value used in limit
+// expressions.
+func MaxSpecName(i int) string {
+	return fmt.Sprintf("FUZZ_MAX_%d", i)
 }
 
 // DefaultConfig returns a reasonable default configuration.
@@ -58,6 +83,10 @@ type Generator struct {
 
 // NewGenerator creates a new type generator.
 func NewGenerator(cfg Config) *Generator {
+	if cfg.NamePrefix == "" {
+		cfg.NamePrefix = "FuzzType"
+	}
+
 	return &Generator{
 		rng:    rand.New(rand.NewSource(cfg.Seed)),
 		cfg:    cfg,
@@ -84,14 +113,172 @@ func (g *Generator) Generate() []TypeDef {
 		g.refTypes = append(g.refTypes, td.Name)
 	}
 
+	if g.cfg.Specs {
+		for i := range g.types {
+			for j := range g.types[i].Fields {
+				g.addSpecExpressions(&g.types[i].Fields[j])
+			}
+		}
+	}
+
+	if g.cfg.Large {
+		g.types = append(g.types, LargeTypes(g.cfg.Extended)...)
+	}
+
 	return g.types
+}
+
+// addSpecExpressions gives the size and limit tags of a field their dynamic
+// counterparts. A dimension keeps its placeholder, repeats its static value,
+// or gets an expression over the spec values of its kind. The size of a
+// dimension that is a Go array stays the length of that array.
+func (g *Generator) addSpecExpressions(f *FieldDef) {
+	if f.Tags == "" {
+		return
+	}
+
+	// arrays[i] says whether dimension i of the field is a Go array.
+	var arrays []bool
+	for rest := f.GoType; strings.HasPrefix(rest, "["); {
+		length, elem, _ := strings.Cut(rest[1:], "]")
+		arrays = append(arrays, length != "")
+		rest = elem
+	}
+
+	tag := reflect.StructTag(strings.Trim(f.Tags, "`"))
+	dynamic := ""
+
+	for _, kind := range []struct {
+		static, dynamic string
+		spec            func(int) string
+	}{
+		{"ssz-size", "dynssz-size", SizeSpecName},
+		{"ssz-max", "dynssz-max", MaxSpecName},
+	} {
+		value, ok := tag.Lookup(kind.static)
+		if !ok {
+			continue
+		}
+
+		parts := strings.Split(value, ",")
+		changed := false
+
+		for i, part := range parts {
+			isArray := kind.static == "ssz-size" && i < len(arrays) && arrays[i]
+			if part == "?" || isArray || g.rng.Intn(4) == 0 {
+				continue
+			}
+
+			parts[i] = g.specExpression(kind.spec, part)
+			changed = true
+		}
+
+		if changed {
+			dynamic += fmt.Sprintf(" %s:%q", kind.dynamic, strings.Join(parts, ","))
+		}
+	}
+
+	if dynamic != "" {
+		f.Tags = "`" + string(tag) + dynamic + "`"
+	}
+}
+
+// specExpression returns an expression over the spec values spec names, for a
+// dimension whose static value is fallback.
+func (g *Generator) specExpression(spec func(int) string, fallback string) string {
+	a, b := spec(g.rng.Intn(SpecCount)), spec(g.rng.Intn(SpecCount))
+
+	switch g.rng.Intn(12) {
+	case 0:
+		return a + "*2"
+	case 1:
+		return a + "+" + b
+	case 2:
+		return "(" + a + "+7)/8"
+	case 3:
+		return a + ":" + fallback
+	case 4:
+		return a + "/" + b
+	case 5:
+		return a + "-" + b
+	case 6:
+		return a + "%" + b
+	case 7:
+		return "(" + a + ":" + fallback + ")*" + b + ":1"
+	default:
+		return a
+	}
+}
+
+// LargeTypes returns types whose limits and lengths are far past what the
+// random types use: lists of up to 2^40 elements, long vectors, and elements
+// of every layout below them.
+func LargeTypes(extended bool) []TypeDef {
+	field := func(name, goType, tags string) FieldDef {
+		if tags != "" {
+			tags = "`" + tags + "`"
+		}
+
+		return FieldDef{Name: name, GoType: goType, Tags: tags}
+	}
+
+	types := []TypeDef{
+		{Name: "FuzzLargeFixedItem", Fields: []FieldDef{
+			field("Field0", "uint64", ""),
+			field("Field1", "[48]byte", ""),
+		}},
+		{Name: "FuzzLargeItem", Fields: []FieldDef{
+			field("Field0", "uint64", ""),
+			field("Field1", "[32]byte", ""),
+			field("Field2", "[]byte", `ssz-max:"1024"`),
+		}},
+		{Name: "FuzzLargeBytes", Fields: []FieldDef{
+			field("Field0", "[]byte", `ssz-max:"1073741824"`),
+			field("Field1", "uint64", ""),
+		}},
+		{Name: "FuzzLargeUints", Fields: []FieldDef{
+			field("Field0", "[]uint64", `ssz-max:"1099511627776"`),
+			field("Field1", "[]uint16", `ssz-max:"1048576"`),
+		}},
+		{Name: "FuzzLargeFixedItems", Fields: []FieldDef{
+			field("Field0", "[]*FuzzLargeFixedItem", `ssz-max:"1099511627776"`),
+		}},
+		{Name: "FuzzLargeItems", Fields: []FieldDef{
+			field("Field0", "[]*FuzzLargeItem", `ssz-max:"1048576"`),
+		}},
+		{Name: "FuzzLargeBits", Fields: []FieldDef{
+			field("Field0", "[]byte", `ssz-type:"bitlist" ssz-max:"16777216"`),
+			field("Field1", "[]bool", `ssz-max:"1048576"`),
+		}},
+		{Name: "FuzzLargeProgressive", Fields: []FieldDef{
+			field("Field0", "[]uint64", `ssz-max:"1099511627776" ssz-type:"progressive-list"`),
+			field("Field1", "[]*FuzzLargeItem", `ssz-type:"progressive-list"`),
+			field("Field2", "[]byte", `ssz-type:"progressive-bitlist" ssz-max:"16777216"`),
+		}},
+		{Name: "FuzzLargeVectors", Fields: []FieldDef{
+			field("Field0", "[2048]uint64", ""),
+			field("Field1", "[8192]byte", ""),
+			field("Field2", "[]uint32", `ssz-size:"1024"`),
+			field("Field3", "[1024]bool", ""),
+		}},
+		{Name: "FuzzLargeRows", Fields: []FieldDef{
+			field("Field0", "[][]uint32", `ssz-max:"65536,65536"`),
+			field("Field1", "[][]byte", `ssz-max:"65536,65536"`),
+		}},
+	}
+
+	for i := range types {
+		types[i].Extended = extended
+	}
+
+	return types
 }
 
 // generateOracleType produces only ordinary SSZ containers, basic values,
 // vectors and bounded lists: the subset independently modeled by the fuzzer's
 // reference implementation. It remains randomized and may nest containers.
 func (g *Generator) generateOracleType(depth int) TypeDef {
-	name := fmt.Sprintf("FuzzType%d", g.nextID)
+	name := fmt.Sprintf("%s%d", g.cfg.NamePrefix, g.nextID)
 	g.nextID++
 	numFields := 1 + g.rng.Intn(g.cfg.MaxFields)
 	fields := make([]FieldDef, 0, numFields)
@@ -182,13 +369,14 @@ func formatSource(src string) string {
 	return string(formatted)
 }
 
-// WriteRegistry generates a registry_gen.go that populates corpus.Registry.
-func (g *Generator) WriteRegistry(packageName string) string {
+// WriteRegistry generates the source that populates the registry variable
+// named registry with the generated types.
+func (g *Generator) WriteRegistry(packageName, registry string) string {
 	var sb strings.Builder
 
 	fmt.Fprintf(&sb, "package %s\n\n", packageName)
 	sb.WriteString("func init() {\n")
-	sb.WriteString("\tRegistry = []TypeEntry{\n")
+	fmt.Fprintf(&sb, "\t%s = []TypeEntry{\n", registry)
 
 	for _, td := range g.types {
 		ext := "false"
@@ -208,7 +396,7 @@ func (g *Generator) WriteRegistry(packageName string) string {
 }
 
 func (g *Generator) generateType(depth int) TypeDef {
-	name := fmt.Sprintf("FuzzType%d", g.nextID)
+	name := fmt.Sprintf("%s%d", g.cfg.NamePrefix, g.nextID)
 	g.nextID++
 
 	numFields := 1 + g.rng.Intn(g.cfg.MaxFields)
@@ -246,7 +434,7 @@ func withIndexTag(tags string, idx int) string {
 // generateProgressiveContainer generates a struct type with ssz-index annotations
 // (progressive container). Fields have increasing, possibly sparse indices.
 func (g *Generator) generateProgressiveContainer(_ int) TypeDef {
-	name := fmt.Sprintf("FuzzType%d", g.nextID)
+	name := fmt.Sprintf("%s%d", g.cfg.NamePrefix, g.nextID)
 	g.nextID++
 
 	numFields := 2 + g.rng.Intn(g.cfg.MaxFields-1)
