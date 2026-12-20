@@ -2337,3 +2337,55 @@ func TestLimitlessListRootCommitsToLength(t *testing.T) {
 		t.Fatal("a declared limit must still shape the tree differently from no limit")
 	}
 }
+
+type walkedLeaf struct {
+	A uint64
+	B [48]byte
+}
+
+type walkedLeaves []walkedLeaf
+
+type walkedLists struct {
+	Values   []walkedLeaf    `ssz-max:"1048576"`
+	Pointers []*walkedLeaf   `ssz-max:"1048576"`
+	Named    walkedLeaves    `ssz-max:"1048576"`
+	Behind   *[]*walkedLeaf  `ssz-max:"1048576"`
+	Nested   [][]*walkedLeaf `ssz-max:"8192,64"`
+	Prog     []walkedLeaf    `ssz-type:"progressive-list"`
+}
+
+// Long lists the reflection engine offers for a parallel walk have the root
+// of a walk on one goroutine: lists of values and of pointers, of a named
+// slice type, behind a pointer, of lists, and a progressive one.
+func TestParallelWalkOfLists(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	const n = 6000
+	value := &walkedLists{Nested: make([][]*walkedLeaf, n)}
+	behind := make([]*walkedLeaf, n)
+	for i := range n {
+		leaf := walkedLeaf{A: uint64(i) + 1}
+		leaf.B[i%48] = byte(i)
+		value.Values = append(value.Values, leaf)
+		value.Named = append(value.Named, leaf)
+		value.Prog = append(value.Prog, leaf)
+		if i%7 != 0 {
+			value.Pointers = append(value.Pointers, &leaf)
+			behind[i] = &leaf
+		} else {
+			value.Pointers = append(value.Pointers, nil)
+		}
+		value.Nested[i] = behind[:i%5]
+	}
+	value.Behind = &behind
+
+	want, err := NewDynSsz(nil, WithNoFastSsz(), WithNoDelegation(), WithExtendedTypes()).HashTreeRoot(value)
+	if err != nil {
+		t.Fatalf("root: %v", err)
+	}
+	async := NewDynSsz(nil, WithNoFastSsz(), WithNoDelegation(), WithExtendedTypes(), WithAsyncHashing(8))
+	for range 5 {
+		got, rootErr := async.HashTreeRoot(value)
+		if rootErr != nil || got != want {
+			t.Fatalf("parallel root %x, %v; want %x", got, rootErr, want)
+		}
+	}
+}

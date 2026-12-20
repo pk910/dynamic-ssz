@@ -215,6 +215,9 @@ type asyncJob struct {
 	// drains the job, where it becomes that hasher's hash error as a
 	// synchronous reduction's would have.
 	err error
+	// walk is set on a job that reduces nothing: its runner walks spans of
+	// that parallel walk (see WalkParallel).
+	walk *parallelWalk
 }
 
 // asyncHandoff passes fully-prepared job slots to the persistent runner
@@ -369,6 +372,8 @@ func (h *Hasher) enqueue(st *asyncShared, start, width, outChunks, dstOff int, r
 // for drainJobs to consume. Jobs are self-contained, so which runner picks
 // which slot does not matter.
 func asyncJobRunner() {
+	// span is the hasher this runner walks spans of parallel walks into.
+	var span *Hasher
 	for {
 		asyncIdle.Add(1)
 		slot := <-asyncHandoff
@@ -376,7 +381,12 @@ func asyncJobRunner() {
 
 		st := slot.st
 		st.sem <- struct{}{}
-		reduceAsyncJob(slot)
+		if slot.walk != nil {
+			span = slot.walk.h.spanHasher(span)
+			slot.walk.run(span, 0)
+		} else {
+			reduceAsyncJob(slot)
+		}
 		<-st.sem
 		<-st.admit
 		slot.done <- struct{}{}
