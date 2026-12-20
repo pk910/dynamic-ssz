@@ -5966,12 +5966,13 @@ type MixedDynCustomHolder struct {
 var MixedDynCustomHolder_Payload = MixedDynCustomHolder{C: mixedDynOnlyCustom{V: 0x0a0b0c0d}, N: 3}
 
 // mixedSpecWidthCustom has a spec-aware sizer and static methods for every
-// other operation, which lay out the four bytes its tag declares.
+// other operation, which lay out the four bytes its tag declares. The sizer
+// knows the declared width and the eight bytes a spec may name instead.
 type mixedSpecWidthCustom struct{ V uint32 }
 
 func (c *mixedSpecWidthCustom) SizeSSZDyn(ds sszutils.DynamicSpecs) int {
-	if ok, width, err := ds.ResolveSpecValue("MIXED_CUSTOM_WIDTH"); err == nil && ok {
-		return int(width)
+	if ok, width, err := ds.ResolveSpecValue("MIXED_CUSTOM_WIDTH"); err == nil && ok && width == 8 {
+		return 8
 	}
 	return 4
 }
