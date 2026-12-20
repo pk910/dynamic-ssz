@@ -2389,7 +2389,7 @@ func TestPartialViewCustomMarshal(t *testing.T) {
 
 // A static method bakes its size and limit tags in, so it serves a custom
 // type only where the spec resolves them as declared; where it does not, the
-// operation fails and names the method.
+// operation fails.
 func TestPartialCustomStaticMethodsUnderSpec(t *testing.T) {
 	value := &partialBakedHolder{N: 1, C: partialBakedCustom{V: 2}}
 
@@ -2404,11 +2404,11 @@ func TestPartialCustomStaticMethodsUnderSpec(t *testing.T) {
 		t.Fatalf("spec-aware hasher under a differing spec value: %v", err)
 	}
 	_, err = ds.SizeSSZ(value)
-	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "serves its sizer only through the static SizeSSZ") {
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialBakedCustom has no fastssz or dynssz sizer (a static method is left out") {
 		t.Errorf("static sizer under a differing spec value: err = %v", err)
 	}
 	err = ds.UnmarshalSSZ(&partialBakedHolder{}, partialCodecSSZ)
-	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "serves its unmarshaler only through the static UnmarshalSSZ") {
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialBakedCustom has no fastssz or dynssz unmarshaler (a static method is left out") {
 		t.Errorf("static unmarshaler under a differing spec value: err = %v", err)
 	}
 }
