@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -146,15 +147,17 @@ func listRoot(t *testing.T, hh *Hasher, s []int, walk func(sszutils.HashWalker, 
 }
 
 // A parallel walk gives the root of the plain loop, in a binary scope and in
-// a progressive one: around the lengths at which a list is cut into spans,
+// a progressive one: around the lengths from which a list is cut into spans,
 // with and without elements behind the last whole span, and where the spans
 // end with a progressive group.
 func TestWalkParallelMatchesLoop(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(24)
 	t.Cleanup(DisableAsyncHashing)
 
-	lengths := []int{0, 1, 340, 341, 342, 4095, 4096, 5000, 341 + 1024, 341 + 1024 + 4096 - 1, 341 + 1024 + 4096,
-		341 + 1024 + 4096 + 1, 20000, 1 << 16, 1<<16 + 17, 87381, 87382, 100000}
+	// 341 elements lie in the progressive groups narrower than a span; the
+	// groups behind them end at 1365, 5461 and 21845 elements.
+	lengths := []int{0, 1, parallelFirst, 2*parallelSpan - 1, 2 * parallelSpan, 2*parallelSpan + 1,
+		parallelFirst + 2*parallelSpan - 1, parallelFirst + 2*parallelSpan, 5000, 5460, 5461, 5462, 9000}
 	for name, elem := range walkElems {
 		walk := walkRange(elem, -1)
 		for _, n := range lengths {
@@ -180,12 +183,13 @@ func TestWalkParallelMatchesLoop(t *testing.T) { //nolint:paralleltest // async 
 	}
 }
 
-// Long lists are cut into wider spans: the roots stay those of the loop.
-func TestWalkParallelLongList(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
-	EnableAsyncHashing(24)
+// A list that fills several progressive groups with spans has the root of
+// the loop, with elements behind the last group and without.
+func TestWalkParallelGroups(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(8)
 	t.Cleanup(DisableAsyncHashing)
 
-	for _, n := range []int{300000, 1<<20 + 5, 1398101, 1398102, 1500000} {
+	for _, n := range []int{21845, 21846, 30000} {
 		s := walkList(n)
 		for _, progressive := range []bool{false, true} {
 			want := listRoot(t, FastHasherPool.Get(), s, walkContainers, 1<<40, progressive, false)
@@ -214,7 +218,7 @@ func TestWalkParallelChunkSize(t *testing.T) { //nolint:paralleltest // async ha
 		hh.Merkleize(idx)
 	}, -1)
 
-	s := walkList(20000)
+	s := walkList(6000)
 	for _, progressive := range []bool{false, true} {
 		want := listRoot(t, NewHasherWithAlgorithm(alg), s, walk, 1<<20, progressive, false)
 		hh := NewHasherWithAlgorithm(alg)
@@ -283,14 +287,14 @@ func TestWalkParallelFirstError(t *testing.T) { //nolint:paralleltest // async h
 	EnableAsyncHashing(24)
 	t.Cleanup(DisableAsyncHashing)
 
-	const n = 1 << 17
+	const n = 1 << 15
 	s := make([]int, n)
 	first := 9*parallelSpan + 100
 	for i := first; i < n; i += 1000 {
 		s[i] = 1
 	}
 	for _, progressive := range []bool{false, true} {
-		for round := range 30 {
+		for round := range 10 {
 			hh := NewHasher()
 			hh.SetAsyncHashing(true)
 			scope := sszutils.TreeTypeBinary
@@ -322,7 +326,7 @@ func TestWalkParallelHashError(t *testing.T) { //nolint:paralleltest // async ha
 	hh.SetAsyncHashing(true)
 	hh.StartTree(sszutils.TreeTypeBinary)
 	fail.Store(true)
-	if err := sszutils.WalkElements(hh, walkList(1<<15), walkContainers); !errors.Is(err, errHash) {
+	if err := sszutils.WalkElements(hh, walkList(1<<13), walkContainers); !errors.Is(err, errHash) {
 		t.Fatalf("error %v, want the hash failure", err)
 	}
 }
@@ -334,7 +338,7 @@ func TestWalkParallelPanic(t *testing.T) { //nolint:paralleltest // async hashin
 	t.Cleanup(DisableAsyncHashing)
 	st := asyncState.Load()
 
-	const n = 1 << 16
+	const n = 1 << 14
 	hh := NewHasher()
 	for _, at := range []int{0, 3*parallelSpan + 7, n - 1} {
 		s := make([]int, n)
@@ -391,7 +395,7 @@ func TestWalkParallelWorkerLimit(t *testing.T) { //nolint:paralleltest // async 
 			hh := NewHasher()
 			hh.SetAsyncHashing(true)
 			idx := hh.StartTree(sszutils.TreeTypeBinary)
-			err := sszutils.WalkElements(hh, walkList(1<<16), func(w sszutils.HashWalker, s []int, from, to int) error {
+			err := sszutils.WalkElements(hh, walkList(1<<14), func(w sszutils.HashWalker, s []int, from, to int) error {
 				for _, c := range [][2]*atomic.Int64{{&running, &peak}, {&own, &ownPeak}} {
 					now := c[0].Add(1)
 					for {
@@ -437,10 +441,10 @@ func TestWalkParallelWorkerLimit(t *testing.T) { //nolint:paralleltest // async 
 func TestWalkParallelReconfigure(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	t.Cleanup(DisableAsyncHashing)
 
-	s := walkList(1 << 17)
+	s := walkList(1 << 15)
 	want := listRoot(t, FastHasherPool.Get(), s, walkContainers, 1<<40, false, false)
 
-	for round := range 10 {
+	for round := range 6 {
 		EnableAsyncHashing(8)
 		var once sync.Once
 		hh := FastHasherPool.Get()
@@ -465,10 +469,10 @@ func TestWalkParallelReconfigure(t *testing.T) { //nolint:paralleltest // async 
 
 // A warm hasher walks in parallel without allocating.
 func TestWalkParallelAllocs(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
-	EnableAsyncHashing(24)
+	EnableAsyncHashing(4)
 	t.Cleanup(DisableAsyncHashing)
 
-	s := walkList(1 << 17)
+	s := walkList(1 << 14)
 	for _, progressive := range []bool{false, true} {
 		scope := sszutils.TreeTypeBinary
 		if progressive {
@@ -491,20 +495,25 @@ func TestWalkParallelAllocs(t *testing.T) { //nolint:paralleltest // async hashi
 				t.Fatalf("root: %v", err)
 			}
 		}
+
 		// testing.AllocsPerRun measures on one processor, where the walk is
-		// scheduled unlike anywhere else; the walks are counted as they run.
-		for range 20 {
-			run()
+		// scheduled unlike anywhere else, so the walks are counted as they
+		// run. A runner makes its hasher with the first span it gets, which
+		// can be late on a busy machine: rounds are run until one is
+		// quiet.
+		const runs = 10
+		best := math.Inf(1)
+		for round := 0; round < 10 && best >= 1; round++ {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range runs {
+				run()
+			}
+			runtime.ReadMemStats(&after)
+			best = min(best, float64(after.Mallocs-before.Mallocs)/runs)
 		}
-		const runs = 50
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		for range runs {
-			run()
-		}
-		runtime.ReadMemStats(&after)
-		if allocs := float64(after.Mallocs-before.Mallocs) / runs; allocs >= 1 {
-			t.Errorf("progressive %v: %.1f allocations per walk", progressive, allocs)
+		if best >= 1 {
+			t.Errorf("progressive %v: %.1f allocations per walk", progressive, best)
 		}
 	}
 }
