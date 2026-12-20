@@ -508,7 +508,7 @@ func (ctx *hashTreeRootContext) hashInline(desc *ssztypes.TypeDescriptor, varNam
 		return ctx.hashUnion(desc, varName, typePath, indent)
 
 	case ssztypes.SszCustomType:
-		ctx.appendCode(indent, "// Custom type - hash unknown\n")
+		return errCustomMethod(ctx.typePrinter, desc, "hash tree root", "hasher")
 
 	// extended types
 	case ssztypes.SszInt8Type:

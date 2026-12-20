@@ -367,7 +367,7 @@ func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		// spec set, in a static build too, so the type is reached through a
 		// spec-aware method whenever it has one and through its static ones
 		// only when it has none.
-		useFastSsz = desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0
+		useFastSsz = isFastsszMarshaler && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0
 	}
 
 	if useFastSsz && !isRoot && !isView {
@@ -467,8 +467,7 @@ func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		return ctx.marshalUnion(desc, varName, typePath, indent)
 
 	case ssztypes.SszCustomType:
-		errCode := errCodeCustomTypeNotSupported
-		ctx.appendCode(indent, "return %s\n", typePath.getErrorWith(errCode))
+		return errCustomMethod(ctx.typePrinter, desc, "encoder", "marshaler")
 
 	// extended types
 	case ssztypes.SszInt8Type:

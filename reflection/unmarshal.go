@@ -80,9 +80,11 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 	if isView {
 		// Under no-delegation the view schema is decoded by reflection instead of
 		// the type's own generated view methods; skip the delegation but stay in
-		// the isView branch so the reflection walk takes over.
-		useViewDecoder := !ctx.noDelegation && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewDecoder != 0
-		useViewUnmarshaler := !ctx.noDelegation && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewUnmarshaler != 0
+		// the isView branch so the reflection walk takes over. A custom type
+		// has no structure to walk and always delegates.
+		delegate := !ctx.noDelegation || targetType.SszType == ssztypes.SszCustomType
+		useViewDecoder := delegate && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewDecoder != 0
+		useViewUnmarshaler := delegate && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewUnmarshaler != 0
 
 		// Prefer decoder for stream-based decoders, unmarshaler for buffer-based
 		if useViewDecoder {
@@ -113,8 +115,11 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 		useDynamicUnmarshal := targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicUnmarshaler != 0
 		useDynamicDecoder := targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0
 		useFastSsz := !ctx.noFastSsz && isFastsszUnmarshaler && !hasDynamicSpec
-		if !useFastSsz && targetType.SszType == ssztypes.SszCustomType {
-			useFastSsz = true
+		if targetType.SszType == ssztypes.SszCustomType {
+			// A custom type always delegates, to a static unmarshaler its
+			// flags still carry: one that baked a value the spec resolves
+			// differently is left out of them.
+			useFastSsz = isFastsszUnmarshaler
 		}
 		// Custom types prefer their spec-aware dynssz methods over fastssz whenever
 		// a dynssz implementation exists, since fastssz bakes in preset values.
@@ -309,6 +314,8 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 		if err != nil {
 			return err
 		}
+	case ssztypes.SszCustomType:
+		return customMethodError(targetType, "unmarshaler", "UnmarshalSSZ")
 	default:
 		return sszutils.ErrUnknownTypeFn(targetType)
 	}

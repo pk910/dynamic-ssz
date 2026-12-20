@@ -469,7 +469,7 @@ func TestTypeCache_ErrorCases(t *testing.T) {
 			t.Error("Expected error for custom type without interfaces")
 			return
 		}
-		if !strings.Contains(err.Error(), "is missing a fastssz or dynssz") {
+		if !strings.Contains(err.Error(), "has no fastssz or dynssz marshaler, unmarshaler, sizer or hasher") {
 			t.Errorf("Unexpected error: %s", err.Error())
 		}
 	})
@@ -5906,6 +5906,106 @@ func (staticOversizedCustom) HashTreeRootWithDyn(sszutils.DynamicSpecs, sszutils
 }
 
 var _ = sszutils.Annotate[staticOversizedCustom](`ssz-type:"custom" ssz-static:"true"`)
+
+// hashOnlyCustom is a custom type that serves hashing only.
+type hashOnlyCustom struct{ V uint64 }
+
+func (*hashOnlyCustom) HashTreeRootWithDyn(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+// A custom type is described with the operations it serves; one it has no
+// method for is left out of its flags.
+func TestCustomServingSomeOperations(t *testing.T) {
+	type holder struct {
+		C hashOnlyCustom `ssz-type:"custom"`
+	}
+
+	for _, forGeneration := range []bool{false, true} {
+		tc := NewTypeCache(nil)
+		if forGeneration {
+			tc.DisableSpecResolution()
+		}
+		desc, err := tc.GetTypeDescriptor(reflect.TypeOf(holder{}), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("generation %v: %v", forGeneration, err)
+		}
+		field := desc.ContainerDesc.Fields[0].Type
+		if field.SszType != SszCustomType || field.SszCompatFlags&SszCompatFlagDelegateMethods != SszCompatFlagDynamicHashRoot {
+			t.Fatalf("generation %v: field = %+v, want a custom type serving its hasher only", forGeneration, field)
+		}
+	}
+}
+
+// hashOnlyViewCustom serves hashing under a view; hashOnlyCustom has no view
+// method at all.
+type hashOnlyViewCustom struct{ V uint64 }
+
+func (*hashOnlyViewCustom) HashTreeRootWithDynView(any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+type customViewSchema struct{ V uint64 }
+
+// A custom type described under a view is reached through its view methods
+// only: it carries at least one of them, whatever it serves without a view.
+func TestCustomUnderViewServingSomeOperations(t *testing.T) {
+	type served struct {
+		C hashOnlyViewCustom
+	}
+	type unserved struct {
+		C hashOnlyCustom
+	}
+	type schema struct {
+		C customViewSchema `ssz-type:"custom" ssz-size:"8"`
+	}
+
+	for _, forGeneration := range []bool{false, true} {
+		tc := NewTypeCache(nil)
+		if forGeneration {
+			tc.DisableSpecResolution()
+		}
+		desc, err := tc.GetTypeDescriptorWithSchema(reflect.TypeOf(served{}), reflect.TypeOf(schema{}), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("generation %v: %v", forGeneration, err)
+		}
+		field := desc.ContainerDesc.Fields[0].Type
+		if field.SszType != SszCustomType || field.SszCompatFlags&SszCompatFlagDynamicViewMethods != SszCompatFlagDynamicViewHashRoot {
+			t.Fatalf("generation %v: field = %+v, want a custom type serving its view hasher only", forGeneration, field)
+		}
+
+		_, err = tc.GetTypeDescriptorWithSchema(reflect.TypeOf(unserved{}), reflect.TypeOf(schema{}), nil, nil, nil)
+		if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "has no view marshaler, unmarshaler, sizer or hasher to serve view") {
+			t.Errorf("generation %v: error = %v, want the missing view methods named", forGeneration, err)
+		}
+	}
+}
+
+// hashOnlyStaticCustom is static by annotation, declares no width and has no
+// sizer to read one from.
+type hashOnlyStaticCustom struct{ V uint64 }
+
+func (*hashOnlyStaticCustom) HashTreeRootWithDyn(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+var _ = sszutils.Annotate[hashOnlyStaticCustom](`ssz-type:"custom" ssz-static:"true"`)
+
+// A static custom type without a declared width is as wide as its sizer says,
+// for this process and for generated code alike, so one without a sizer is
+// refused by both.
+func TestCustomStaticWithoutSizerForGenerationErrors(t *testing.T) {
+	for _, forGeneration := range []bool{false, true} {
+		tc := NewTypeCache(nil)
+		if forGeneration {
+			tc.DisableSpecResolution()
+		}
+		_, err := tc.GetTypeDescriptor(reflect.TypeOf(hashOnlyStaticCustom{}), nil, nil, nil)
+		if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "sizer") {
+			t.Errorf("generation %v: error = %v, want a missing sizer error", forGeneration, err)
+		}
+	}
+}
 
 func TestCustomStaticOversizedSizerErrors(t *testing.T) {
 	if sszutils.MaxSszSize == math.MaxInt {

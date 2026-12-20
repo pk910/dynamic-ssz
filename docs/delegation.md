@@ -144,6 +144,25 @@ they take no spec set, so they reach a custom type through its static surface,
 also when it carries both, and fail when it has none. Its streaming methods
 carry the spec set and follow the rule above.
 
+A custom type need not serve every operation. An operation it has no method
+for fails with `ErrMissingInterface` where it reaches the value, and the
+generator refuses to generate a method that would reach it there. A type that
+is only ever hashed carries a hasher alone, and the types that hold it are
+generated with `skip-marshal`, `skip-unmarshal` and `skip-size`, and with
+`skip-encoder` and `skip-decoder` where streaming is on. The reflection
+engine sizes a variable-size value before it marshals it, so marshaling takes
+the sizer as well as the marshaler. A custom type with no method for any
+operation is refused when it is described.
+
+Under a view whose schema declares another type for it, a custom type is
+reached through its view methods only, whatever it serves without a view, and
+the same rules hold for those: it carries at least one, and an operation it
+has no view method for fails or is refused.
+
+A static method baked its size and limit tags in. Where the spec resolves one
+of them differently, the reflection engine does not call it, and the operation
+it would have served fails like one the type has no method for.
+
 A custom type is static with a literal `ssz-size`, with a spec expression, or
 when its annotation declares `ssz-static:"true"`. A width that is not a
 literal is read from the type's sizer on a zero value: by the reflection

@@ -398,8 +398,14 @@ func TestMarshalCustomType(t *testing.T) {
 	options := &CodeGeneratorOptions{}
 
 	err := generateMarshal(containerDesc, codeBuilder, typePrinter, "", options, testSpecSet())
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "has no fastssz or dynssz marshaler") {
+		t.Errorf("custom type without a marshaler: err = %v, want the missing marshaler named", err)
+	}
+
+	customDesc.SszCompatFlags = ssztypes.SszCompatFlagFastsszBufferMarshaler
+	codeBuilder.Reset()
+	if err := generateMarshal(containerDesc, codeBuilder, typePrinter, "", options, testSpecSet()); err != nil {
+		t.Errorf("custom type with a marshaler: %v", err)
 	}
 }
 

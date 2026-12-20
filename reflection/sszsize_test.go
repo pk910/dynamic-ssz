@@ -5,11 +5,14 @@
 package reflection_test
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	. "github.com/pk910/dynamic-ssz"
 	"github.com/pk910/dynamic-ssz/ssztypes"
+	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
 var ssizeTestMatrix = append(commonTestMatrix, []struct {
@@ -296,47 +299,47 @@ func TestSizeSSZErrors(t *testing.T) {
 			input: struct {
 				Data [3]InvalidDynamicType
 			}{[3]InvalidDynamicType{{}, {}, {}}},
-			expectedErr: "unknown type",
+			expectedErr: "has no fastssz or dynssz sizer",
 		},
 		{
 			name: "invalid_dynamic_type_in_empty_vector",
 			input: struct {
 				Data []InvalidDynamicType `ssz-size:"3"`
 			}{[]InvalidDynamicType{}},
-			expectedErr: "unknown type",
+			expectedErr: "has no fastssz or dynssz sizer",
 		},
 		{
 			name:        "invalid_static_type_in_vector",
 			input:       [3]InvalidStaticType{{}, {}, {}},
-			expectedErr: "unknown type",
+			expectedErr: "has no fastssz or dynssz sizer",
 		},
 		{
 			name: "invalid_dynamic_type_in_list",
 			input: struct {
 				Data []InvalidDynamicType `ssz-max:"64"`
 			}{[]InvalidDynamicType{{}, {}, {}}},
-			expectedErr: "unknown type",
+			expectedErr: "has no fastssz or dynssz sizer",
 		},
 		{
 			name: "invalid_dynamic_type_in_union",
 			input: CompatibleUnion[struct {
 				V1 InvalidDynamicType
 			}]{Variant: 1, Data: InvalidDynamicType{}},
-			expectedErr: "unknown type",
+			expectedErr: "has no fastssz or dynssz sizer",
 		},
 		{
 			name: "invalid_dynamic_type_in_type_wrapper",
 			input: TypeWrapper[struct {
 				Data []InvalidDynamicType `ssz-max:"64"`
 			}, []InvalidDynamicType]{Data: []InvalidDynamicType{{}, {}, {}}},
-			expectedErr: "unknown type",
+			expectedErr: "has no fastssz or dynssz sizer",
 		},
 		{
 			name: "invalid_static_type_in_empty_vector",
 			input: TypeWrapper[struct {
 				Data []InvalidStaticType `ssz-size:"3"`
 			}, []InvalidStaticType]{Data: []InvalidStaticType{}},
-			expectedErr: "unknown type",
+			expectedErr: "has no fastssz or dynssz sizer",
 		},
 	}
 
@@ -466,7 +469,7 @@ func TestSizeSSZOptionalError(t *testing.T) {
 	if err == nil {
 		t.Error("expected error for optional with invalid inner type")
 	}
-	if !contains(err.Error(), "unknown type") {
+	if !contains(err.Error(), "has no fastssz or dynssz sizer") {
 		t.Errorf("expected optional size error, got: %v", err)
 	}
 }
@@ -562,5 +565,23 @@ func TestCustomFallbackSizeSSZ(t *testing.T) {
 	_, err = dynssz.SizeSSZ(&TestContainer{})
 	if err == nil {
 		t.Fatalf("Expected error, got nil")
+	}
+}
+
+// A custom type is sized through its sizer, and one without a sizer fails the
+// sizing that reaches it, which marshaling starts with.
+func TestPartialCustomSize(t *testing.T) {
+	ds := NewDynSsz(nil)
+
+	if size, err := ds.SizeSSZ(&partialCodecHolder{}); err != nil || size != len(partialCodecSSZ) {
+		t.Fatalf("custom type with a sizer: %d, %v", size, err)
+	}
+
+	_, err := ds.SizeSSZ(&partialHashHolder{})
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "C: ") || !strings.Contains(err.Error(), "partialHashCustom has no fastssz or dynssz sizer") {
+		t.Errorf("custom type without a sizer: err = %v", err)
+	}
+	if _, err := ds.MarshalSSZ(&partialHashHolder{}); !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "has no fastssz or dynssz sizer") {
+		t.Errorf("marshaling a custom type without a sizer: err = %v", err)
 	}
 }

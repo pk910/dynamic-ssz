@@ -301,8 +301,8 @@ func (ctx *unmarshalContext) unmarshalCompatType(desc *ssztypes.TypeDescriptor, 
 		// A custom type has no structure to inline: it is reached through its
 		// spec-aware methods when it has them and dynamic calls are allowed,
 		// otherwise through its static ones.
-		useFastSsz = desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0 ||
-			(ctx.options.WithoutDynamicExpressions && isFastsszUnmarshaler)
+		useFastSsz = isFastsszUnmarshaler && (ctx.options.WithoutDynamicExpressions ||
+			desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0)
 	}
 
 	if useFastSsz {
@@ -490,7 +490,7 @@ func (ctx *unmarshalContext) unmarshalType(desc *ssztypes.TypeDescriptor, varNam
 		return ctx.unmarshalUnion(desc, varName, typePath, indent)
 
 	case ssztypes.SszCustomType:
-		ctx.appendCode(indent, "return %s\n", typePath.getErrorWith(errCodeCustomTypeNotSupported))
+		return errCustomMethod(ctx.typePrinter, desc, "unmarshaler", "unmarshaler")
 
 	// extended types
 	case ssztypes.SszInt8Type:

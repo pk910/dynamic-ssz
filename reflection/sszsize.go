@@ -115,8 +115,9 @@ func (ctx *ReflectionCtx) getSszValueSize(targetType *ssztypes.TypeDescriptor, t
 	if isView {
 		// Under no-delegation the view schema is sized by reflection instead of
 		// the type's own generated view method; skip the delegation but stay in
-		// the isView branch so the reflection walk takes over.
-		if !ctx.noDelegation && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0 {
+		// the isView branch so the reflection walk takes over. A custom type
+		// has no structure to walk and always delegates.
+		if (!ctx.noDelegation || targetType.SszType == ssztypes.SszCustomType) && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0 {
 			if sizer, ok := getPtr(targetValue).Interface().(sszutils.DynamicViewSizer); ok {
 				if sizeFn := sizer.SizeSSZDynView(*targetType.CodegenInfo); sizeFn != nil {
 					return delegatedSize(targetType, sizeFn(ctx.ds))
@@ -126,8 +127,11 @@ func (ctx *ReflectionCtx) getSszValueSize(targetType *ssztypes.TypeDescriptor, t
 	} else if targetType.SszCompatFlags != 0 || targetType.SszType == ssztypes.SszCustomType {
 		// Fast path: skip compat interface checks for types that don't implement any
 		useFastSsz := !ctx.noFastSsz && targetType.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer != 0
-		if !useFastSsz && targetType.SszType == ssztypes.SszCustomType {
-			useFastSsz = true
+		if targetType.SszType == ssztypes.SszCustomType {
+			// A custom type always delegates, to a static sizer its flags
+			// still carry: one that baked a value the spec resolves
+			// differently is left out of them.
+			useFastSsz = targetType.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer != 0
 		}
 		// Custom types prefer their spec-aware dynssz sizer over fastssz.
 		if targetType.SszType == ssztypes.SszCustomType && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer != 0 {
@@ -407,6 +411,9 @@ func (ctx *ReflectionCtx) getSszValueSize(targetType *ssztypes.TypeDescriptor, t
 			return 0, err
 		}
 		staticSize = uint64(1 + len(mag))
+
+	case ssztypes.SszCustomType:
+		return 0, customMethodError(targetType, "sizer", "SizeSSZ")
 
 	default:
 		return 0, sszutils.ErrUnknownTypeFn(targetType.Kind)

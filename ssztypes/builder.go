@@ -1226,19 +1226,30 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	}
 
 	if desc.SszType == SszCustomType {
-		// A custom type delegates every SSZ operation to its own methods. Each
-		// operation may be served by either the fastssz-style method or the dynssz
-		// (Dynamic*) equivalent, but at least one implementation per operation is
-		// required. Marshalling accepts either fastssz-style marshal method.
-		if missing := missingDelegatedOperations(desc.SszCompatFlags); len(missing) > 0 {
+		// A custom type delegates every SSZ operation to its own methods: under
+		// a view to its view methods, otherwise to the fastssz-style method or
+		// the dynssz (Dynamic*) equivalent. A type need not serve every
+		// operation: one it has no method for fails where it is asked for. A
+		// type that serves none is refused here.
+		sizer := SszCompatFlagFastsszSizer | SszCompatFlagDynamicSizer
+		if desc.GoTypeFlags&GoTypeFlagIsView != 0 {
+			sizer = SszCompatFlagDynamicViewSizer
+			if desc.SszCompatFlags&SszCompatFlagDynamicViewMethods == 0 {
+				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v has no view marshaler, unmarshaler, sizer or hasher to serve view %v", runtimeType, schemaType)
+			}
+		} else if desc.SszCompatFlags&SszCompatFlagDelegateMethods == 0 {
 			// A static method the type does carry is left out of the flags when a
 			// resolved spec value differs from what it baked in; the type then
 			// has no method that can answer for that value.
 			if desc.SszTypeFlags&(SszTypeFlagHasDynamicSize|SszTypeFlagHasDynamicMax) != 0 &&
 				(getFastsszCompatFlags(runtimeType) != 0 || getFastsszHashCompatibility(runtimeType) || getHashTreeRootWithCompatibility(runtimeType) != nil) {
-				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v serves %s only through static methods, which bake in a size or limit the spec resolves differently", schemaType, strings.Join(missing, ", "))
+				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v serves its operations only through static methods, which bake in a size or limit the spec resolves differently", schemaType)
 			}
-			return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v is missing a fastssz or dynssz %s implementation", schemaType, strings.Join(missing, ", "))
+			return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v has no fastssz or dynssz marshaler, unmarshaler, sizer or hasher", schemaType)
+		}
+		// Generated code reads a width that is not declared from the sizer.
+		if tc.noSpecResolution && desc.SszTypeFlags&SszTypeFlagSizerWidth != 0 && desc.SszCompatFlags&sizer == 0 {
+			return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v is static without a literal ssz-size and has no sizer to read its width from", schemaType)
 		}
 		desc.SszTypeFlags |= b.customSpecFlags(desc)
 	}
@@ -1263,29 +1274,6 @@ func (b *builder) customSpecFlags(desc *TypeDescriptor) SszTypeFlag {
 		return SszTypeFlagHasMaxExpr
 	}
 	return SszTypeFlagHasDynamicMax
-}
-
-// missingDelegatedOperations names the SSZ operations a set of compatibility
-// flags cannot serve. Each may be served by either the fastssz-style method or
-// the dynssz equivalent, and marshalling accepts either fastssz-style marshal
-// method, so a type serves an operation when it has any one of them. A custom
-// type has no layout to fall back on, so it must serve every one.
-func missingDelegatedOperations(f SszCompatFlag) []string {
-	var missing []string
-	if f&(SszCompatFlagFastsszBufferMarshaler|SszCompatFlagFastsszValueMarshaler|SszCompatFlagDynamicMarshaler|SszCompatFlagDynamicEncoder) == 0 {
-		missing = append(missing, "marshaler")
-	}
-	if f&(SszCompatFlagFastsszUnmarshaler|SszCompatFlagDynamicUnmarshaler|SszCompatFlagDynamicDecoder) == 0 {
-		missing = append(missing, "unmarshaler")
-	}
-	if f&(SszCompatFlagFastsszSizer|SszCompatFlagDynamicSizer) == 0 {
-		missing = append(missing, "sizer")
-	}
-	if f&(SszCompatFlagFastsszHashRoot|SszCompatFlagFastsszHashRootWith|SszCompatFlagDynamicHashRoot) == 0 {
-		missing = append(missing, "hasher")
-	}
-
-	return missing
 }
 
 // unresolvedReason says why an expression produced no usable value, so the

@@ -2151,13 +2151,51 @@ func TestCustomTypesAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("CustomTypeMissingHasher", func(t *testing.T) {
+	t.Run("CustomTypeServingSomeOperations", func(t *testing.T) {
 		uint16Type := types.Typ[types.Uint16]
-		parser.CompatFlags[uint16Type.String()] = ssztypes.SszCompatFlagFastsszSurface
 		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
-		_, err := parser.buildTypeDescriptor(uint16Type, uint16Type, typeHint, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "missing a fastssz or dynssz hasher") {
-			t.Fatalf("custom type without a hasher: err = %v, want the missing hasher named", err)
+		for _, flags := range []ssztypes.SszCompatFlag{ssztypes.SszCompatFlagFastsszSurface, ssztypes.SszCompatFlagDynamicHashRoot} {
+			p := NewParser()
+			p.CompatFlags[uint16Type.String()] = flags
+			desc, err := p.buildTypeDescriptor(uint16Type, uint16Type, typeHint, []ssztypes.SszSizeHint{{Size: 2}}, nil)
+			if err != nil {
+				t.Fatalf("custom type with flags %b: %v", flags, err)
+			}
+			if desc.SszCompatFlags&ssztypes.SszCompatFlagDelegateMethods != flags {
+				t.Fatalf("custom type with flags %b: descriptor flags = %b", flags, desc.SszCompatFlags)
+			}
+		}
+	})
+
+	t.Run("CustomTypeUnderView", func(t *testing.T) {
+		dataType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewData", nil), types.Typ[types.Uint16], nil)
+		schemaType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewSchema", nil), types.Typ[types.Uint16], nil)
+		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
+		sizeHint := []ssztypes.SszSizeHint{{Size: 2}}
+
+		p := NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDelegateMethods
+		_, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil)
+		if err == nil || !strings.Contains(err.Error(), "has no view marshaler, unmarshaler, sizer or hasher to serve view") {
+			t.Fatalf("custom type without view methods under a view: err = %v, want the missing view methods named", err)
+		}
+
+		p = NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDynamicViewHashRoot
+		if _, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil); err != nil {
+			t.Fatalf("custom type with a view hasher under a view: %v", err)
+		}
+	})
+
+	t.Run("CustomTypeStaticWithoutSizer", func(t *testing.T) {
+		uint16Type := types.Typ[types.Uint16]
+		p := NewParser()
+		p.CompatFlags[uint16Type.String()] = ssztypes.SszCompatFlagDynamicHashRoot
+		p.AnnotationResolver = func(types.Type) string { return `ssz-type:"custom" ssz-static:"true"` }
+		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
+		_, err := p.buildTypeDescriptor(uint16Type, uint16Type, typeHint, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "has no sizer to read its width from") {
+			t.Fatalf("static custom type without a sizer: err = %v, want the missing sizer named", err)
 		}
 	})
 

@@ -347,7 +347,7 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 			// otherwise through its static one. A static build's streaming
 			// encoder writes it through its spec-aware encoder and sizes it
 			// to match.
-			useFastSsz = desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer == 0 || (staticBuild && isFastsszSizer && !streamCustomSizer)
+			useFastSsz = isFastsszSizer && (desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer == 0 || (staticBuild && !streamCustomSizer))
 		}
 
 		if staticBuild && !streamCustomSizer {
@@ -440,7 +440,7 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 		return ctx.sizeUnion(desc, varName, sizeVar, indent)
 
 	case ssztypes.SszCustomType:
-		ctx.appendCode(indent, "// Custom type - size unknown\n")
+		return errCustomMethod(ctx.typePrinter, desc, "sizer", "sizer")
 
 	// extended types
 	case ssztypes.SszInt8Type:

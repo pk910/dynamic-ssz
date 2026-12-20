@@ -345,7 +345,7 @@ func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName 
 		// spec set, in a static build too, so the type is reached through a
 		// spec-aware method whenever it has one and through its static ones
 		// only when it has none.
-		useFastSsz = desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0
+		useFastSsz = isFastsszUnmarshaler && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0
 	}
 
 	if useFastSsz && !isRoot && !isView {
@@ -474,7 +474,7 @@ func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName 
 		return ctx.unmarshalUnion(desc, varName, typePath, indent)
 
 	case ssztypes.SszCustomType:
-		ctx.appendCode(indent, "return %s\n", typePath.getErrorWith(errCodeCustomTypeNotSupported))
+		return errCustomMethod(ctx.typePrinter, desc, "decoder", "unmarshaler")
 
 	// extended types
 	case ssztypes.SszFloat32Type:

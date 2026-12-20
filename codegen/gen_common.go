@@ -37,12 +37,11 @@ const convSuppressComment = " // #nosec G115 lgtm[go/incorrect-integer-conversio
 
 // Generated error expression constants shared across codegen files.
 const (
-	errCodeBitvectorPadding       = "sszutils.ErrBitvectorPaddingFn()"
-	errCodeUnionTypeMismatch      = "sszutils.ErrUnionTypeMismatchFn()"
-	errCodeInvalidUnionVariant    = "sszutils.ErrInvalidUnionVariantFn()"
-	errCodeBitlistNotTerminated   = "sszutils.ErrBitlistNotTerminatedFn()"
-	errCodeCustomTypeNotSupported = "sszutils.ErrCustomTypeNotSupportedFn()"
-	errCodeTrailingData           = "sszutils.ErrTrailingDataFn(diff)"
+	errCodeBitvectorPadding     = "sszutils.ErrBitvectorPaddingFn()"
+	errCodeUnionTypeMismatch    = "sszutils.ErrUnionTypeMismatchFn()"
+	errCodeInvalidUnionVariant  = "sszutils.ErrInvalidUnionVariantFn()"
+	errCodeBitlistNotTerminated = "sszutils.ErrBitlistNotTerminatedFn()"
+	errCodeTrailingData         = "sszutils.ErrTrailingDataFn(diff)"
 )
 
 // specSetGenerator collects the spec expressions that the methods of one
@@ -1102,4 +1101,15 @@ func appendElemPaddingCheck(appendCode func(int, string, ...any), indent int, el
 	if len(conds) > 0 {
 		appendCode(indent, "}\n")
 	}
+}
+
+// errCustomMethod is the refusal for a custom type that no method serves in
+// the operation being generated. A custom type has no structure to inline, so
+// generated code reaches it through its own methods only: its view methods
+// under a view, its static or spec-aware ones otherwise.
+func errCustomMethod(typePrinter *TypePrinter, desc *ssztypes.TypeDescriptor, operation, method string) error {
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+		return fmt.Errorf("cannot generate %s: custom type %s has no view %s", operation, typePrinter.TypeString(desc), method)
+	}
+	return fmt.Errorf("cannot generate %s: custom type %s has no fastssz or dynssz %s", operation, typePrinter.TypeString(desc), method)
 }

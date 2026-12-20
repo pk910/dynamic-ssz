@@ -82,6 +82,18 @@ const SszCompatFlagFastsszSurface = SszCompatFlagFastsszValueMarshaler | SszComp
 const SszCompatFlagDynamicMethods = SszCompatFlagDynamicMarshaler | SszCompatFlagDynamicUnmarshaler |
 	SszCompatFlagDynamicSizer | SszCompatFlagDynamicHashRoot | SszCompatFlagDynamicEncoder | SszCompatFlagDynamicDecoder
 
+// SszCompatFlagDelegateMethods is every method, static or spec-aware, that
+// serves an SSZ operation for a type's own value. A custom type carries at
+// least one of them.
+const SszCompatFlagDelegateMethods = SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot |
+	SszCompatFlagFastsszHashRootWith | SszCompatFlagDynamicMethods
+
+// SszCompatFlagDynamicViewMethods is every method that serves an SSZ operation
+// for a type's value under a view. A custom type described under a view
+// carries at least one of them.
+const SszCompatFlagDynamicViewMethods = SszCompatFlagDynamicViewMarshaler | SszCompatFlagDynamicViewUnmarshaler |
+	SszCompatFlagDynamicViewSizer | SszCompatFlagDynamicViewHashRoot | SszCompatFlagDynamicViewEncoder | SszCompatFlagDynamicViewDecoder
+
 // GoTypeFlag is a bitmask indicating Go-specific type properties that affect
 // SSZ encoding behavior.
 type GoTypeFlag uint8

@@ -4780,3 +4780,126 @@ func TestGenerateHashCodeForAnyChunkSize(t *testing.T) {
 		t.Errorf("%d root methods run on the default hash, want 2", got)
 	}
 }
+
+// partialHashCustom is a custom type that serves hashing only.
+type partialHashCustom struct{ V uint64 }
+
+func (c *partialHashCustom) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	hh.PutUint64(c.V)
+	return nil
+}
+
+type partialHashHolder struct {
+	C partialHashCustom `ssz-type:"custom"`
+	N uint64
+}
+
+// partialCodecCustom is a custom type that serves everything but hashing.
+type partialCodecCustom struct{ V uint64 }
+
+func (c *partialCodecCustom) SizeSSZDyn(sszutils.DynamicSpecs) int { return 8 }
+
+func (c *partialCodecCustom) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(buf, c.V), nil
+}
+
+func (c *partialCodecCustom) UnmarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) error {
+	if len(buf) != 8 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.V = binary.LittleEndian.Uint64(buf)
+	return nil
+}
+
+type partialCodecHolder struct {
+	C partialCodecCustom `ssz-type:"custom"`
+	N uint64
+}
+
+// partialViewCustom is a custom type that serves hashing only, and only under
+// the view partialViewSchema.
+type partialViewCustom struct{ V uint64 }
+
+func (c *partialViewCustom) HashTreeRootWithDynView(view any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	if _, ok := view.(*partialViewSchema); !ok {
+		return nil
+	}
+	return func(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+		hh.PutUint64(c.V)
+		return nil
+	}
+}
+
+type partialViewSchema struct{ V uint64 }
+
+type partialViewHolder struct {
+	C partialViewCustom
+	N uint64
+}
+
+type partialViewHolderSchema struct {
+	C partialViewSchema `ssz-type:"custom" ssz-size:"8"`
+	N uint64
+}
+
+// A custom type need not serve every operation: the methods that reach it
+// through one it serves are generated, and a method that would reach it
+// through one it has no method for is refused.
+func TestGeneratePartialCustomTypes(t *testing.T) {
+	noCodec := []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ(), WithNoSizeSSZ()}
+	with := func(base []CodeGeneratorOption, more ...CodeGeneratorOption) []CodeGeneratorOption {
+		return append(append([]CodeGeneratorOption{}, base...), more...)
+	}
+	viewOnly := func(opts *CodeGeneratorOptions) {
+		WithReflectViewTypes(reflect.TypeFor[partialViewHolderSchema]())(opts)
+		WithViewOnly()(opts)
+	}
+
+	for _, tc := range []struct {
+		name string
+		typ  reflect.Type
+		opts []CodeGeneratorOption
+		want string
+	}{
+		{"marshaler", reflect.TypeFor[partialHashHolder](), nil, "cannot generate marshaler: custom type"},
+		{"unmarshaler", reflect.TypeFor[partialHashHolder](), []CodeGeneratorOption{WithNoMarshalSSZ()}, "cannot generate unmarshaler: custom type"},
+		{"sizer", reflect.TypeFor[partialHashHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ()}, "cannot generate sizer: custom type"},
+		{"encoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
+		{"decoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
+		{"hasher", reflect.TypeFor[partialCodecHolder](), nil, "cannot generate hash tree root: custom type"},
+		{"view marshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly}, "cannot generate marshaler: custom type"},
+		{"view unmarshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly, WithNoMarshalSSZ()}, "cannot generate unmarshaler: custom type"},
+		{"view encoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
+		{"view decoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
+	} {
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen.go", WithReflectType(tc.typ, tc.opts...))
+		if _, err := cg.GenerateToMap(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_hash.go", WithReflectType(reflect.TypeFor[partialHashHolder](), noCodec...))
+	cg.BuildFile("gen_codec.go", WithReflectType(reflect.TypeFor[partialCodecHolder](), WithNoHashTreeRoot(), WithCreateEncoderFn(), WithCreateDecoderFn()))
+	cg.BuildFile("gen_view.go", WithReflectType(reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly)...))
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate the served methods: %v", err)
+	}
+	if code := files["gen_hash.go"]; !strings.Contains(code, ".HashTreeRootWithDyn(ds, hh)") || strings.Contains(code, "MarshalSSZ") || strings.Contains(code, "SizeSSZ") {
+		t.Errorf("generated code of a holder of a hash-only custom type is not its hasher alone:\n%s", code)
+	}
+	if code := files["gen_view.go"]; !strings.Contains(code, ".HashTreeRootWithDynView((*partialViewSchema)(nil))") || strings.Contains(code, "MarshalSSZ") || strings.Contains(code, "SizeSSZ") {
+		t.Errorf("generated code of a holder of a view custom type is not its view hasher alone:\n%s", code)
+	}
+	code := files["gen_codec.go"]
+	for _, want := range []string{".MarshalSSZDyn(ds, ", ".UnmarshalSSZDyn(ds, ", ".SizeSSZDyn(ds)"} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code does not reach the custom type through %s:\n%s", want, code)
+		}
+	}
+	if strings.Contains(code, "HashTreeRoot") {
+		t.Errorf("generated code of a holder of a custom type without a hasher has hash methods:\n%s", code)
+	}
+}

@@ -236,3 +236,26 @@ func (ctx *ReflectionCtx) bulkElements(elem *ssztypes.TypeDescriptor, value refl
 	}
 	return nil
 }
+
+// customMethodError says why no method of a custom type serves an operation.
+// A custom type has no structure to walk, so it is reached through its own
+// methods only: its view methods under a view, its static or spec-aware ones
+// otherwise. A static method bakes its size and limit tags in, and is not
+// called where the spec resolves one of them differently.
+func customMethodError(desc *ssztypes.TypeDescriptor, method string, staticMethods ...string) error {
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+		return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no view %s to serve view %v", desc.Type, method, desc.SchemaType)
+	}
+	if desc.SszTypeFlags&(ssztypes.SszTypeFlagHasDynamicSize|ssztypes.SszTypeFlagHasDynamicMax) != 0 {
+		ptrType := desc.Type
+		if ptrType.Kind() != reflect.Pointer {
+			ptrType = reflect.PointerTo(ptrType)
+		}
+		for _, name := range staticMethods {
+			if _, ok := ptrType.MethodByName(name); ok {
+				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v serves its %s only through the static %s, which bakes in a size or limit the spec resolves differently", desc.Type, method, name)
+			}
+		}
+	}
+	return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no fastssz or dynssz %s", desc.Type, method)
+}
