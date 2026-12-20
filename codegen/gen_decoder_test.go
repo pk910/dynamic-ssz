@@ -727,14 +727,15 @@ func TestGenerateDecoderReadsStaticContainers(t *testing.T) {
 		`sszutils.ErrInvalidBoolValueFn(), "L[%d].C"`:        1,
 	})
 
-	// With the inner type generated too, S, M and V reach it through its decoder
-	// and are no longer read whole; the inner type reads itself in one piece.
+	// With the inner type generated too, S, M and V hand it to its static
+	// unmarshaler and are no longer read whole; the inner type reads itself in
+	// one piece.
 	code = generate(reflect.TypeFor[genBufHolder](), reflect.TypeFor[genBufInner]())
 	expect("holder with inner", decoderFunc(t, code, "genBufHolder"), map[string]int{
-		"dec.DecodeBytesBuf(41)":          0,
-		"dec.DecodeBytesBuf(34)":          0,
-		"dec.DecodeBytesBuf(2048)":        1,
-		".X.UnmarshalSSZDecoder(ds, dec)": 2,
+		"dec.DecodeBytesBuf(41)":   0,
+		"dec.DecodeBytesBuf(34)":   0,
+		"dec.DecodeBytesBuf(2048)": 1,
+		".X.UnmarshalSSZ(buf)":     2,
 	})
 	expect("inner", decoderFunc(t, code, "genBufInner"), map[string]int{
 		"dec.DecodeBytesBuf(13)":                1,
