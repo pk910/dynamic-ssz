@@ -128,16 +128,57 @@ func (e *Engine) FuzzEntry(entry corpus.TypeEntry) {
 	}
 }
 
-// FuzzEntryWithData runs a fuzz iteration with specific data.
+// SetRandSource replaces the source of every random choice the engine makes.
+func (e *Engine) SetRandSource(src rand.Source) {
+	e.rng = rand.New(src)
+	e.filler = NewFiller(e.rng)
+}
+
+// FuzzEntryWithData runs a fuzz iteration with specific data: every decoder
+// must reach the same verdict on it, and a value it decodes to must pass the
+// checks a generated value passes.
 func (e *Engine) FuzzEntryWithData(entry corpus.TypeEntry, data []byte) {
 	e.stats.Iterations.Add(1)
+
+	ds := e.ds
+	unknownDs := e.dsUnknown
+	if entry.Extended {
+		ds = e.dsExtended
+		unknownDs = e.dsUnknownExtended
+	}
+
+	e.fuzzUnmarshalCompare(entry, ds, data)
+
+	if unknownDs != nil {
+		e.compareUnknownSizeVerdict(entry, unknownDs, data, data)
+	}
+
+	if !e.oracles {
+		return
+	}
+
+	instance := entry.New()
+	if err := e.catchPanic(fmt.Sprintf("oracle-unmarshal[%s]", entry.Name), entry, data, func() error {
+		return ds.UnmarshalSSZ(instance, data)
+	}); err != nil {
+		return
+	}
+
+	e.oracleChecks(entry, ds, instance)
+}
+
+// FuzzEntryWithValue runs a fuzz iteration on a value filled from the engine's
+// random source.
+func (e *Engine) FuzzEntryWithValue(entry corpus.TypeEntry) {
+	e.stats.Iterations.Add(1)
+	e.stats.ValidFills.Add(1)
 
 	ds := e.ds
 	if entry.Extended {
 		ds = e.dsExtended
 	}
 
-	e.fuzzUnmarshalCompare(entry, ds, data)
+	e.fuzzValidInstance(entry, ds)
 }
 
 // fuzzValidInstance creates a struct with random valid values and compares

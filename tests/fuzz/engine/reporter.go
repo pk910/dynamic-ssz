@@ -41,6 +41,7 @@ type Reporter struct {
 	logFile   *os.File
 	dedup     map[string]bool
 	maxIssues int
+	fail      func(*Issue)
 }
 
 // NewReporter creates a new issue reporter that writes to the given directory.
@@ -63,13 +64,32 @@ func NewReporter(dir string, maxIssues int) (*Reporter, error) {
 	}, nil
 }
 
+// NewFailingReporter creates a reporter that hands every issue to fail instead
+// of persisting it. Nothing is deduplicated, so the same input reports the same
+// issue every time it runs. A fail that panics does so on the stack of the
+// check that found the issue, and for a recovered panic on the stack that
+// panicked.
+func NewFailingReporter(fail func(*Issue)) *Reporter {
+	return &Reporter{fail: fail}
+}
+
 // Close closes the reporter's log file.
 func (r *Reporter) Close() error {
+	if r.logFile == nil {
+		return nil
+	}
+
 	return r.logFile.Close()
 }
 
 // Report persists an issue to disk.
 func (r *Reporter) Report(issue *Issue) {
+	if r.fail != nil {
+		r.fail(issue)
+
+		return
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
