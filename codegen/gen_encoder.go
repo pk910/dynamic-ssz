@@ -233,7 +233,7 @@ func (ctx *encoderContext) generateSizeFnCode(indent int) (string, error) {
 
 	for _, desc := range fnTypeList {
 		fnName := fmt.Sprintf("sizeFn%d", ctx.sizeFnNameMap[desc])
-		sizeCtx := newSizeContext(ctx.typePrinter, ctx.options, ctx.exprVars.set)
+		sizeCtx := newSizeContext(ctx.typePrinter, ctx.options, ctx.exprVars.set, "encoder")
 		sizeCtx.exprVars = ctx.exprVars
 		sizeCtx.staticSizeVars = newStaticSizeVarGenerator(ctx.typePrinter, ctx.options, ctx.exprVars)
 		// The static-size prelude lands inside the closure, which returns an int.
@@ -371,6 +371,9 @@ func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 	}
 
 	if useFastSsz && !isRoot && !isView {
+		appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "marshaler", func(errExpr string) string {
+			return "return " + typePath.getErrorWith(errExpr)
+		})
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
 			// A type that only marshals into a buffer of its own is appended to
 			// the encoder's, which costs an allocation and a copy.

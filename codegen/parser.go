@@ -1499,6 +1499,13 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 				staticByAnnotation = true
 			}
 		}
+		// The sizer a width that is not a literal is read from: under a view
+		// the view sizer.
+		sizer, hasSizer := "spec-aware sizer", beingGenerated || p.getDynamicSizerCompatibility(originalType) || p.getDynamicSizerCompatibility(types.NewPointer(originalType))
+		if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+			sizer, hasSizer = "view sizer", p.getCompatFlag(innerDataType, innerSchemaType)&ssztypes.SszCompatFlagDynamicViewSizer != 0 ||
+				p.getDynamicViewSizerCompatibility(originalType) || p.getDynamicViewSizerCompatibility(types.NewPointer(originalType))
+		}
 		switch {
 		case beingGenerated && len(callerTypeHints) > 0 && !hasExpr && !hasLiteral:
 			own, err := p.buildTypeDescriptor(innerDataType, innerSchemaType, nil, nil, nil)
@@ -1511,7 +1518,7 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 				desc.Size = own.Size
 				desc.SszTypeFlags |= ssztypes.SszTypeFlagHasSizeExpr | ssztypes.SszTypeFlagSizerWidth
 			}
-		case hasExpr && (beingGenerated || p.getDynamicSizerCompatibility(originalType) || p.getDynamicSizerCompatibility(types.NewPointer(originalType))):
+		case hasExpr && hasSizer:
 			// The width is read at run time from the type's sizer; the size
 			// expression flag the hint set makes the emitters ask for it, and a
 			// literal beside the expression is the static fallback.
@@ -1520,7 +1527,7 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 			}
 			desc.Size = sizeHints[0].Size
 		case hasExpr:
-			return nil, fmt.Errorf("%v declares ssz-type:\"custom\" with its width from %q but has no spec-aware sizer: the generator cannot know that width, so declare it with a literal ssz-size", originalType, sizeHints[0].Expr)
+			return nil, fmt.Errorf("%v declares ssz-type:\"custom\" with its width from %q but has no %s: the generator cannot know that width, so declare it with a literal ssz-size", originalType, sizeHints[0].Expr, sizer)
 		case hasLiteral:
 			desc.Size = sizeHints[0].Size
 			if sizeHints[0].Bits {

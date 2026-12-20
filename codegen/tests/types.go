@@ -5965,6 +5965,76 @@ type MixedDynCustomHolder struct {
 
 var MixedDynCustomHolder_Payload = MixedDynCustomHolder{C: mixedDynOnlyCustom{V: 0x0a0b0c0d}, N: 3}
 
+// mixedSpecWidthCustom has a spec-aware sizer and static methods for every
+// other operation, which lay out the four bytes its tag declares.
+type mixedSpecWidthCustom struct{ V uint32 }
+
+func (c *mixedSpecWidthCustom) SizeSSZDyn(ds sszutils.DynamicSpecs) int {
+	if ok, width, err := ds.ResolveSpecValue("MIXED_CUSTOM_WIDTH"); err == nil && ok {
+		return int(width)
+	}
+	return 4
+}
+
+func (c *mixedSpecWidthCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint32(buf, c.V), nil
+}
+
+func (c *mixedSpecWidthCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != 4 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.V = binary.LittleEndian.Uint32(buf)
+	return nil
+}
+
+func (c *mixedSpecWidthCustom) HashTreeRoot() (root [32]byte, err error) {
+	binary.LittleEndian.PutUint32(root[:], c.V)
+	return root, nil
+}
+
+// mixedSpecLimitCustom is variable-size and has static methods only, which
+// enforce the limit its tag declares.
+type mixedSpecLimitCustom struct{ V []byte }
+
+func (c *mixedSpecLimitCustom) SizeSSZ() int { return len(c.V) }
+
+func (c *mixedSpecLimitCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	if len(c.V) > 8 {
+		return nil, sszutils.ErrListTooBig
+	}
+	return append(buf, c.V...), nil
+}
+
+func (c *mixedSpecLimitCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) > 8 {
+		return sszutils.ErrListTooBig
+	}
+	c.V = append([]byte{}, buf...)
+	return nil
+}
+
+func (c *mixedSpecLimitCustom) HashTreeRoot() (root [32]byte, err error) {
+	copy(root[:], c.V)
+	return root, nil
+}
+
+// MixedStaticCustomHolder holds custom types that are served by static
+// methods and declare a width or a limit the spec may resolve differently.
+type MixedStaticCustomHolder struct {
+	W  mixedSpecWidthCustom   `ssz-type:"custom" ssz-size:"4" dynssz-size:"MIXED_CUSTOM_WIDTH"`
+	L  mixedSpecLimitCustom   `ssz-type:"custom" ssz-max:"8" dynssz-max:"MIXED_CUSTOM_LIMIT"`
+	Ws []mixedSpecWidthCustom `ssz-type:"list,custom" ssz-size:"?,4" dynssz-size:"?,MIXED_CUSTOM_WIDTH" ssz-max:"4"`
+	N  uint64
+}
+
+var MixedStaticCustomHolder_Payload = MixedStaticCustomHolder{
+	W:  mixedSpecWidthCustom{V: 0x01020304},
+	L:  mixedSpecLimitCustom{V: []byte{1, 2, 3}},
+	Ws: []mixedSpecWidthCustom{{V: 5}, {V: 6}},
+	N:  7,
+}
+
 // mixedNegSizeCustom reports a negative size.
 type mixedNegSizeCustom struct{}
 

@@ -306,6 +306,11 @@ func (ctx *unmarshalContext) unmarshalCompatType(desc *ssztypes.TypeDescriptor, 
 	}
 
 	if useFastSsz {
+		if !ctx.options.WithoutDynamicExpressions {
+			appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "unmarshaler", func(errExpr string) string {
+				return "return " + typePath.getErrorWith(errExpr)
+			})
+		}
 		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZ")
 		ctx.appendCode(indent, "if err = %s.%s(buf%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
 		return true, nil

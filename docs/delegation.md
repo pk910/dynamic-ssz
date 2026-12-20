@@ -160,15 +160,23 @@ the same rules hold for those: it carries at least one, and an operation it
 has no view method for fails or is refused.
 
 A static method baked its size and limit tags in. Where the spec resolves one
-of them differently, the reflection engine does not call it, and the operation
-it would have served fails like one the type has no method for.
+of them differently, neither engine calls it, and the operation it would have
+served fails with `ErrMissingInterface` like one the type has no method for:
+the reflection engine leaves the method out when it describes the type, and
+generated code compares the resolved value with the declared one ahead of the
+call. A generated sizer has no error to return and reports no size instead.
+Code generated without dynamic expressions takes no spec set outside its
+streaming methods, bakes the declared values in as the static method did, and
+calls it.
 
 A custom type is static with a literal `ssz-size`, with a spec expression, or
 when its annotation declares `ssz-static:"true"`. A width that is not a
 literal is read from the type's sizer on a zero value: by the reflection
 engine when it describes the type, by generated code where it needs the
-width. A static type's size does not depend on its value, so its sizer must
-not either. Such a width never packs.
+width. Under a view that sizer is the view sizer. A static sizer is not asked
+where the spec resolves a size or limit it declares differently. A static
+type's size does not depend on its value, so its sizer must not either. Such
+a width never packs.
 
 The sizer may call back into the instance it is given for other types, the
 way a wrapper sizes its payload with `ds.SizeSSZ(&inner)`: the reflection

@@ -91,12 +91,16 @@ func dimensionKind(t reflect.Type, dim int) reflect.Kind {
 	return reflect.Invalid
 }
 
-// customSizerAt reports whether the type at a tag dimension has a spec-aware
-// sizer to supply a custom width from.
-func customSizerAt(t reflect.Type, dim int) bool {
-	dt := dimensionType(t, dim)
+// customSizerAt reports whether the type at a tag dimension has a sizer to
+// supply a custom width from: its view sizer where the schema declares
+// another type for it, its spec-aware sizer otherwise.
+func customSizerAt(runtimeType, schemaType reflect.Type, dim int) bool {
+	rt := dimensionType(runtimeType, dim)
+	if rt != dimensionType(schemaType, dim) {
+		return rt != nil && getDynamicViewSizerCompatibility(rt)
+	}
 
-	return dt != nil && getDynamicSizerCompatibility(dt)
+	return rt != nil && getDynamicSizerCompatibility(rt)
 }
 
 // dimensionType returns the type at a tag dimension, pointers stripped, or
@@ -601,7 +605,7 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 				// it: the custom builder sizes it from that sizer, as it does
 				// for a field tag naming the same width. A value that resolved
 				// to zero is a dead end on both paths.
-				sizerWidth := !ok && i < len(typeHints) && typeHints[i].Type == SszCustomType && customSizerAt(t, i)
+				sizerWidth := !ok && i < len(typeHints) && typeHints[i].Type == SszCustomType && customSizerAt(runtimeType, t, i)
 				// A bit size on a Go array falls back to the array's own
 				// length in bits; the vector builder applies that, as it
 				// does for field tags. A slice has no length to fall back
@@ -956,9 +960,16 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 		// ssz-static:"false" keeps it dynamic. A width that is not a literal is
 		// read from the type's sizer: here on a zero value, by generated code at
 		// run time, so a descriptor built for generation refuses a width the
-		// generated code cannot ask for.
-		if tc.noSpecResolution && len(sizeHints) > 0 && sizeHints[0].Expr != "" && !getDynamicSizerCompatibility(runtimeType) && b.getCompatFlag(runtimeType, schemaType)&SszCompatFlagDynamicSizer == 0 {
-			return sszutils.NewSszErrorf(sszutils.ErrInvalidTag, "custom type %v declares its width from %q but has no spec-aware sizer: the generator cannot know that width, so declare it with a literal ssz-size", t, sizeHints[0].Expr)
+		// generated code cannot ask for. Under a view the sizer is the view
+		// sizer.
+		if tc.noSpecResolution && len(sizeHints) > 0 && sizeHints[0].Expr != "" {
+			sizer, hasSizer := "spec-aware sizer", getDynamicSizerCompatibility(runtimeType) || b.getCompatFlag(runtimeType, schemaType)&SszCompatFlagDynamicSizer != 0
+			if desc.GoTypeFlags&GoTypeFlagIsView != 0 {
+				sizer, hasSizer = "view sizer", getDynamicViewSizerCompatibility(runtimeType) || b.getCompatFlag(runtimeType, schemaType)&SszCompatFlagDynamicViewSizer != 0
+			}
+			if !hasSizer {
+				return sszutils.NewSszErrorf(sszutils.ErrInvalidTag, "custom type %v declares its width from %q but has no %s: the generator cannot know that width, so declare it with a literal ssz-size", t, sizeHints[0].Expr, sizer)
+			}
 		}
 		switch {
 		case sameRun && (len(sizeHints) == 0 || (sizeHints[0].Size == 0 && sizeHints[0].Expr == "")):
@@ -1438,12 +1449,17 @@ func (b *builder) delegatedStaticSize(desc *TypeDescriptor, runtimeType reflect.
 	// Non-view static types may size themselves through either the dynssz sizer
 	// (spec-aware) or the fastssz sizer. Fully-delegated callers always provide
 	// the DynamicSizer; a static custom type may instead provide only fastssz.
+	// A fastssz sizer baked its size and limit tags in, and is not asked where
+	// the spec resolves one of them differently.
 	if sizer, ok := zero.(sszutils.DynamicSizer); ok {
 		var n int
 		b.withoutBuildLock(func() { n = sizer.SizeSSZDyn(specs) })
 		return validate(n)
 	}
 	if sizer, ok := zero.(sszutils.FastsszSizer); ok {
+		if desc.SszTypeFlags&(SszTypeFlagHasDynamicSize|SszTypeFlagHasDynamicMax) != 0 {
+			return 0, false, sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "static type %v is sized only by a static sizer, which bakes in a size or limit the spec resolves differently", runtimeType)
+		}
 		var n int
 		b.withoutBuildLock(func() { n = sizer.SizeSSZ() })
 		return validate(n)

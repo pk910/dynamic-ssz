@@ -388,14 +388,15 @@ func (g *staticSizeVarGenerator) getStaticSizeVar(desc *ssztypes.TypeDescriptor)
 	// type cache sizes it.
 	// A custom type whose width is not a literal is the same case: its width
 	// is fixed for one spec but unknown here, so it is read from the sizer too,
-	// whatever static fallback it declares. The zero value never leaves the
-	// stack: a static type's sizer does not keep its receiver.
+	// whatever static fallback it declares: under a view from its view sizer,
+	// otherwise from its spec-aware or static one. The zero value never leaves
+	// the stack: a static type's sizer does not keep its receiver.
 	dynamicSizer := desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer != 0
 	staticSizer := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer != 0
 	viewSizer := isView && desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0
 	widthFromSizer := ((dynamicSizer || viewSizer) && desc.SszType == ssztypes.SszUnspecifiedType) ||
 		(desc.SszType == ssztypes.SszCustomType && desc.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0 &&
-			desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 && (dynamicSizer || staticSizer))
+			desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 && (viewSizer || (!isView && (dynamicSizer || staticSizer))))
 	if widthFromSizer {
 		// The sizer speaks int; a negative result is an error, as it is at
 		// the entry points and in the reflection engine. The size path has no
@@ -419,6 +420,14 @@ func (g *staticSizeVarGenerator) getStaticSizeVar(desc *ssztypes.TypeDescriptor)
 		case dynamicSizer:
 			appendCode(g.codeBuf, 0, "%sSigned := new(%s).SizeSSZDyn(ds)\n", sizeVar, typeName)
 		default:
+			appendCustomStaticGuard(func(indent int, code string, args ...any) {
+				appendCode(g.codeBuf, indent, code, args...)
+			}, 0, desc, g.exprVarGenerator, "sizer", func(errExpr string) string {
+				if strings.Contains(retVars, "err") {
+					return fmt.Sprintf("err := %s\n\treturn %s", errExpr, retVars)
+				}
+				return "return " + retVars
+			})
 			appendCode(g.codeBuf, 0, "%sSigned := new(%s).SizeSSZ()\n", sizeVar, typeName)
 		}
 		appendCode(g.codeBuf, 0, "if %sSigned < 0 || %sSigned > sszutils.MaxSszSize {\n", sizeVar, sizeVar)
@@ -1112,4 +1121,29 @@ func errCustomMethod(typePrinter *TypePrinter, desc *ssztypes.TypeDescriptor, op
 		return fmt.Errorf("cannot generate %s: custom type %s has no view %s", operation, typePrinter.TypeString(desc), method)
 	}
 	return fmt.Errorf("cannot generate %s: custom type %s has no fastssz or dynssz %s", operation, typePrinter.TypeString(desc), method)
+}
+
+// appendCustomStaticGuard emits, ahead of the call to a custom type's static
+// method, the refusal of that call where the spec resolves a size or limit
+// the type declares differently: the method baked the declared value in, as
+// the reflection engine leaves it out of the type's methods there. A width no
+// spec value supplies stays the declared one, which may be none. Nothing is
+// emitted for a type that declares neither from the spec. refuse returns the
+// statement that returns the error expression it is given.
+func appendCustomStaticGuard(appendCode func(int, string, ...any), indent int, desc *ssztypes.TypeDescriptor, exprVars *exprVarGenerator, method string, refuse func(errExpr string) string) {
+	if desc.SszType != ssztypes.SszCustomType {
+		return
+	}
+	differs := make([]string, 0, 2)
+	if desc.SizeExpression != nil {
+		differs = append(differs, fmt.Sprintf("%s != %d", exprVars.getFloorExprVar(*desc.SizeExpression, uint64(desc.Size)), desc.Size))
+	}
+	if desc.MaxExpression != nil {
+		differs = append(differs, fmt.Sprintf("%s != %d", exprVars.getExprVar(*desc.MaxExpression, desc.Limit), desc.Limit))
+	}
+	if len(differs) == 0 {
+		return
+	}
+	errExpr := fmt.Sprintf("sszutils.NewSszError(sszutils.ErrMissingInterface, %q)", fmt.Sprintf("custom type %s has only a static %s, which bakes in a size or limit the spec resolves differently", describeDescriptor(desc), method))
+	appendCode(indent, "if %s {\n\t%s\n}\n", strings.Join(differs, " || "), refuse(errExpr))
 }

@@ -278,6 +278,11 @@ func (ctx *marshalContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 	}
 
 	if useFastSsz && !isRoot && !isView {
+		if !ctx.options.WithoutDynamicExpressions {
+			appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "marshaler", func(errExpr string) string {
+				return "return nil, " + typePath.getErrorWith(errExpr)
+			})
+		}
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
 			// A type that only marshals into a buffer of its own is appended to
 			// the destination, which costs an allocation and a copy.

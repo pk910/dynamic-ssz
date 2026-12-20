@@ -53,9 +53,12 @@ type sizeContext struct {
 	// where the body runs inside a depth-carrying method and can pass the depth
 	// on to a cyclic child.
 	depthAware bool
+	// operation names the method this size code is generated for, which a
+	// refusal reports: the sizer, or the encoder whose size closures it fills.
+	operation string
 }
 
-func newSizeContext(typePrinter *TypePrinter, options *CodeGeneratorOptions, set *specSetGenerator) *sizeContext {
+func newSizeContext(typePrinter *TypePrinter, options *CodeGeneratorOptions, set *specSetGenerator, operation string) *sizeContext {
 	codeBuf := strings.Builder{}
 	var ctx *sizeContext
 	ctx = &sizeContext{
@@ -67,6 +70,7 @@ func newSizeContext(typePrinter *TypePrinter, options *CodeGeneratorOptions, set
 		options:      options,
 		exprVars:     newExprVarGenerator("expr", set),
 		useTypeFnMap: make(map[*ssztypes.TypeDescriptor]*sizeFnPtr),
+		operation:    operation,
 	}
 	ctx.exprVars.retVars = "-1"
 	ctx.staticSizeVars = newStaticSizeVarGenerator(typePrinter, options, ctx.exprVars)
@@ -109,7 +113,7 @@ func (s *sizeFnPtr) getFnCall(varName string) string {
 // Returns:
 //   - error: An error if code generation fails
 func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Builder, typePrinter *TypePrinter, viewName string, options *CodeGeneratorOptions, set *specSetGenerator) error {
-	ctx := newSizeContext(typePrinter, options, set)
+	ctx := newSizeContext(typePrinter, options, set, "sizer")
 	ctx.recursion = newRecursionBound(rootTypeDesc, options)
 	ctx.depthAware = ctx.recursion.threads(rootTypeDesc)
 
@@ -352,6 +356,9 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 
 		if staticBuild && !streamCustomSizer {
 			if useFastSsz {
+				if !ctx.options.WithoutDynamicExpressions {
+					appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "sizer", func(string) string { return "return -1" })
+				}
 				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
 				ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(%s)", varName, fn, strings.TrimPrefix(arg, ", ")))
 				return nil
@@ -371,6 +378,9 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 			// spec set, and a parent of such children keeps a static sizer of
 			// its own; any other child is sized with the spec set.
 			if useFastSsz {
+				if !ctx.options.WithoutDynamicExpressions {
+					appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "sizer", func(string) string { return "return -1" })
+				}
 				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
 				ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(%s)", varName, fn, strings.TrimPrefix(arg, ", ")))
 				return nil
@@ -440,7 +450,7 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 		return ctx.sizeUnion(desc, varName, sizeVar, indent)
 
 	case ssztypes.SszCustomType:
-		return errCustomMethod(ctx.typePrinter, desc, "sizer", "sizer")
+		return errCustomMethod(ctx.typePrinter, desc, ctx.operation, "sizer")
 
 	// extended types
 	case ssztypes.SszInt8Type:

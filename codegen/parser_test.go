@@ -2187,6 +2187,31 @@ func TestCustomTypesAndErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("CustomTypeExpressionWidthUnderView", func(t *testing.T) {
+		dataType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewData", nil), types.Typ[types.Uint16], nil)
+		schemaType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewSchema", nil), types.Typ[types.Uint16], nil)
+		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
+		sizeHint := []ssztypes.SszSizeHint{{Size: 2, Expr: "CUSTOM_WIDTH"}}
+
+		// The spec-aware sizer does not stand in for the view sizer.
+		p := NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDynamicViewHashRoot | ssztypes.SszCompatFlagDynamicSizer
+		_, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil)
+		if err == nil || !strings.Contains(err.Error(), "but has no view sizer") {
+			t.Fatalf("expression width without a view sizer under a view: err = %v, want the missing view sizer named", err)
+		}
+
+		p = NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDynamicViewSizer
+		desc, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil)
+		if err != nil {
+			t.Fatalf("expression width with a view sizer under a view: %v", err)
+		}
+		if desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagIsDynamic) != ssztypes.SszTypeFlagHasSizeExpr {
+			t.Fatalf("expression width with a view sizer under a view: flags = %b, want a static type with a size expression", desc.SszTypeFlags)
+		}
+	})
+
 	t.Run("CustomTypeStaticWithoutSizer", func(t *testing.T) {
 		uint16Type := types.Typ[types.Uint16]
 		p := NewParser()

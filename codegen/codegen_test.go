@@ -4816,6 +4816,19 @@ type partialCodecHolder struct {
 	N uint64
 }
 
+// partialMarshalCustom is a variable-size custom type that serves marshaling
+// only: it has no sizer.
+type partialMarshalCustom struct{ V uint64 }
+
+func (c *partialMarshalCustom) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(buf, c.V), nil
+}
+
+type partialMarshalHolder struct {
+	C partialMarshalCustom `ssz-type:"custom"`
+	N uint64
+}
+
 // partialViewCustom is a custom type that serves hashing only, and only under
 // the view partialViewSchema.
 type partialViewCustom struct{ V uint64 }
@@ -4866,6 +4879,7 @@ func TestGeneratePartialCustomTypes(t *testing.T) {
 		{"sizer", reflect.TypeFor[partialHashHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ()}, "cannot generate sizer: custom type"},
 		{"encoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
 		{"decoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
+		{"encoder sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot(), WithCreateEncoderFn()}, "cannot generate encoder: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
 		{"hasher", reflect.TypeFor[partialCodecHolder](), nil, "cannot generate hash tree root: custom type"},
 		{"view marshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly}, "cannot generate marshaler: custom type"},
 		{"view unmarshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly, WithNoMarshalSSZ()}, "cannot generate unmarshaler: custom type"},
@@ -4901,5 +4915,258 @@ func TestGeneratePartialCustomTypes(t *testing.T) {
 	}
 	if strings.Contains(code, "HashTreeRoot") {
 		t.Errorf("generated code of a holder of a custom type without a hasher has hash methods:\n%s", code)
+	}
+}
+
+// viewWidthCustom is a custom type that serves every operation under a view,
+// and none without one.
+type viewWidthCustom uint64
+
+func (c *viewWidthCustom) SizeSSZDynView(any) func(sszutils.DynamicSpecs) int {
+	return func(sszutils.DynamicSpecs) int { return 8 }
+}
+
+func (c *viewWidthCustom) MarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) ([]byte, error) {
+	return func(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+		return binary.LittleEndian.AppendUint64(buf, uint64(*c)), nil
+	}
+}
+
+func (c *viewWidthCustom) UnmarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) error {
+	return func(_ sszutils.DynamicSpecs, buf []byte) error {
+		if len(buf) != 8 {
+			return sszutils.ErrUnexpectedEOF
+		}
+		*c = viewWidthCustom(binary.LittleEndian.Uint64(buf))
+		return nil
+	}
+}
+
+func (c *viewWidthCustom) HashTreeRootWithDynView(any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return func(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+		hh.PutUint64(uint64(*c))
+		return nil
+	}
+}
+
+// viewWidthDynCustom serves hashing under a view and has a spec-aware sizer,
+// but no view sizer.
+type viewWidthDynCustom uint64
+
+func (c *viewWidthDynCustom) SizeSSZDyn(sszutils.DynamicSpecs) int { return 8 }
+
+func (c *viewWidthDynCustom) HashTreeRootWithDynView(any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return func(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+		hh.PutUint64(uint64(*c))
+		return nil
+	}
+}
+
+// viewWidthStaticSchema is static without a declared width.
+type viewWidthStaticSchema uint64
+
+var _ = sszutils.Annotate[viewWidthStaticSchema](`ssz-type:"custom" ssz-static:"true"`)
+
+type viewWidthExprSchema uint64
+
+type viewWidthHolder struct {
+	C viewWidthCustom
+	N uint64
+}
+
+type viewWidthDynHolder struct {
+	C viewWidthDynCustom
+	N uint64
+}
+
+type viewWidthStaticHolderSchema struct {
+	C viewWidthStaticSchema
+	N uint64
+}
+
+type viewWidthExprHolderSchema struct {
+	C viewWidthExprSchema `ssz-type:"custom" ssz-size:"8" dynssz-size:"CUSTOM_WIDTH"`
+	N uint64
+}
+
+// Under a view the width of a static custom type that is not a literal is read
+// from its view sizer, and a type without one is refused.
+func TestGenerateCustomWidthUnderView(t *testing.T) {
+	generate := func(typ, schema reflect.Type) (string, error) {
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen.go", WithReflectType(typ, WithReflectViewTypes(schema), WithViewOnly(), WithCreateEncoderFn(), WithCreateDecoderFn()))
+		files, err := cg.GenerateToMap()
+		return files["gen.go"], err
+	}
+
+	for _, tc := range []struct {
+		schema reflect.Type
+		sizer  string
+	}{
+		{reflect.TypeFor[viewWidthStaticHolderSchema](), "new(viewWidthCustom).SizeSSZDynView((*viewWidthStaticSchema)(nil))"},
+		{reflect.TypeFor[viewWidthExprHolderSchema](), "new(viewWidthCustom).SizeSSZDynView((*viewWidthExprSchema)(nil))"},
+	} {
+		code, err := generate(reflect.TypeFor[viewWidthHolder](), tc.schema)
+		if err != nil {
+			t.Fatalf("%v: %v", tc.schema, err)
+		}
+		if !strings.Contains(code, tc.sizer) || strings.Contains(code, ".SizeSSZDyn(ds)") || strings.Contains(code, ".SizeSSZ()") {
+			t.Errorf("%v: generated code does not read the width from the view sizer alone:\n%s", tc.schema, code)
+		}
+	}
+
+	if _, err := generate(reflect.TypeFor[viewWidthDynHolder](), reflect.TypeFor[viewWidthExprHolderSchema]()); err == nil || !strings.Contains(err.Error(), "has no view sizer") {
+		t.Errorf("expression width without a view sizer: err = %v, want the missing view sizer named", err)
+	}
+	if _, err := generate(reflect.TypeFor[viewWidthDynHolder](), reflect.TypeFor[viewWidthStaticHolderSchema]()); err == nil || !strings.Contains(err.Error(), "has no sizer to read its width from") {
+		t.Errorf("static width without a view sizer: err = %v, want the missing sizer named", err)
+	}
+}
+
+// guardWidthCustom has a spec-aware sizer and static methods for every other
+// operation.
+type guardWidthCustom struct{ V uint32 }
+
+func (c *guardWidthCustom) SizeSSZDyn(sszutils.DynamicSpecs) int { return 4 }
+
+func (c *guardWidthCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint32(buf, c.V), nil
+}
+
+func (c *guardWidthCustom) UnmarshalSSZ(buf []byte) error {
+	c.V = binary.LittleEndian.Uint32(buf)
+	return nil
+}
+
+func (c *guardWidthCustom) HashTreeRoot() (root [32]byte, err error) {
+	binary.LittleEndian.PutUint32(root[:], c.V)
+	return root, nil
+}
+
+// guardLimitCustom is variable-size and has static methods only.
+type guardLimitCustom struct{ V []byte }
+
+func (c *guardLimitCustom) SizeSSZ() int { return len(c.V) }
+
+func (c *guardLimitCustom) MarshalSSZTo(buf []byte) ([]byte, error) { return append(buf, c.V...), nil }
+
+func (c *guardLimitCustom) UnmarshalSSZ(buf []byte) error {
+	c.V = append([]byte{}, buf...)
+	return nil
+}
+
+func (c *guardLimitCustom) HashTreeRoot() (root [32]byte, err error) {
+	copy(root[:], c.V)
+	return root, nil
+}
+
+// guardSizedCustom is static by annotation, sized by its static sizer, and
+// declares a limit from the spec.
+type guardSizedCustom uint64
+
+var _ = sszutils.Annotate[guardSizedCustom](`ssz-type:"custom" ssz-static:"true" ssz-max:"4" dynssz-max:"GUARD_SIZED_LIMIT"`)
+
+func (c *guardSizedCustom) SizeSSZ() int { return 8 }
+
+func (c *guardSizedCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(buf, uint64(*c)), nil
+}
+
+func (c *guardSizedCustom) UnmarshalSSZ(buf []byte) error {
+	*c = guardSizedCustom(binary.LittleEndian.Uint64(buf))
+	return nil
+}
+
+func (c *guardSizedCustom) HashTreeRoot() (root [32]byte, err error) {
+	binary.LittleEndian.PutUint64(root[:], uint64(*c))
+	return root, nil
+}
+
+type guardHolder struct {
+	W  guardWidthCustom `ssz-type:"custom" ssz-size:"4" dynssz-size:"GUARD_WIDTH"`
+	L  guardLimitCustom `ssz-type:"custom" ssz-max:"8" dynssz-max:"GUARD_LIMIT"`
+	S  guardSizedCustom
+	Sv [2]guardSizedCustom
+}
+
+// guardBakedHolder holds the custom types whose declared values a static
+// build can bake in.
+type guardBakedHolder struct {
+	W guardWidthCustom `ssz-type:"custom" ssz-size:"4" dynssz-size:"GUARD_WIDTH"`
+	L guardLimitCustom `ssz-type:"custom" ssz-max:"8" dynssz-max:"GUARD_LIMIT"`
+}
+
+// guardPlainHolder holds a custom type that declares nothing from the spec.
+type guardPlainHolder struct {
+	L guardLimitCustom `ssz-type:"custom"`
+	N uint64
+}
+
+// A static method of a custom type is called behind the refusal of a size or
+// limit the spec resolves differently, in every method that takes the spec
+// set; a type that declares neither from the spec is called unguarded.
+func TestGenerateCustomStaticMethodGuard(t *testing.T) {
+	generate := func(typ reflect.Type, opts ...CodeGeneratorOption) string {
+		t.Helper()
+		cg := NewCodeGenerator(nil)
+		cg.BuildFile("gen.go", WithReflectType(typ, opts...))
+		files, err := cg.GenerateToMap()
+		if err != nil {
+			t.Fatalf("generate %v: %v", typ, err)
+		}
+		return files["gen.go"]
+	}
+	const refusal = ", which bakes in a size or limit the spec resolves differently"
+	method := regexp.MustCompile(`(?m)^func \(t \*guardHolder\) (\w+)\(`)
+	guarded := func(code string) map[string][]string {
+		found := map[string][]string{}
+		starts := method.FindAllStringSubmatchIndex(code, -1)
+		for i, loc := range starts {
+			end := len(code)
+			if i+1 < len(starts) {
+				end = starts[i+1][0]
+			}
+			body := code[loc[0]:end]
+			for _, static := range []string{"marshaler", "unmarshaler", "sizer", "hasher"} {
+				if strings.Contains(body, "has only a static "+static+refusal) {
+					found[code[loc[2]:loc[3]]] = append(found[code[loc[2]:loc[3]]], static)
+				}
+			}
+		}
+		return found
+	}
+
+	code := generate(reflect.TypeFor[guardHolder](), WithCreateEncoderFn(), WithCreateDecoderFn())
+	want := map[string][]string{
+		"MarshalSSZDyn":       {"marshaler"},
+		"MarshalSSZEncoder":   {"marshaler", "sizer"},
+		"UnmarshalSSZDyn":     {"unmarshaler", "sizer"},
+		"UnmarshalSSZDecoder": {"unmarshaler", "sizer"},
+		"HashTreeRootWithDyn": {"hasher"},
+	}
+	if got := guarded(code); !reflect.DeepEqual(got, want) {
+		t.Errorf("guarded static methods = %v, want %v\n%s", got, want, code)
+	}
+	for _, differs := range []string{"expr0 != 4", "expr1 != 4", "expr2 != 8"} {
+		if !strings.Contains(code, differs) {
+			t.Errorf("generated code does not compare %q:\n%s", differs, code)
+		}
+	}
+	// A size has no error to return: the sizer reports no size instead.
+	_, sizer, _ := strings.Cut(code, "func (t *guardHolder) SizeSSZDyn(")
+	sizer, _, _ = strings.Cut(sizer, "\n}\n")
+	if len(regexp.MustCompile(`expr\d != \d \{\s+return -1`).FindAllString(sizer, -1)) != 3 {
+		t.Errorf("generated sizer does not refuse the static sizers:\n%s", sizer)
+	}
+	if strings.Contains(code, "func (t *guardHolder) MarshalSSZTo(") {
+		t.Errorf("a holder whose code resolves the spec has a static marshaler:\n%s", code)
+	}
+
+	// A static build bakes the declared values in, as the static methods did.
+	if code := generate(reflect.TypeFor[guardBakedHolder](), WithoutDynamicExpressions()); strings.Contains(code, refusal) {
+		t.Errorf("static build guards the static methods:\n%s", code)
+	}
+	if code := generate(reflect.TypeFor[guardPlainHolder](), WithCreateEncoderFn(), WithCreateDecoderFn()); strings.Contains(code, refusal) {
+		t.Errorf("a custom type that declares nothing from the spec is guarded:\n%s", code)
 	}
 }

@@ -13,6 +13,7 @@ types:
   - name: MixedExt
     with-extended-types: true
   - name: MixedDynCustomHolder
+  - name: MixedStaticCustomHolder
   - name: MixedNegSizeHolder
   - name: BigVecFixed
   - name: DynVecElem

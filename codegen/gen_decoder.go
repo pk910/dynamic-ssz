@@ -349,6 +349,9 @@ func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName 
 	}
 
 	if useFastSsz && !isRoot && !isView {
+		appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "unmarshaler", func(errExpr string) string {
+			return "return " + typePath.getErrorWith(errExpr)
+		})
 		sizeStr := "-1"
 		switch {
 		case desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 &&
