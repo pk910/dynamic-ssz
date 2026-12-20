@@ -152,7 +152,12 @@ func (cg *CodeGenerator) analyzeTypes() error {
 			typeKey, _, _ := getTypeName(t)
 			compatFlags := getCompatFlags(t)
 
-			cg.compatFlags[typeKey] = compatFlags
+			t.compatKeys = t.compatKeys[:0]
+			register := func(key string) {
+				cg.compatFlags[key] = compatFlags
+				t.compatKeys = append(t.compatKeys, key)
+			}
+			register(typeKey)
 
 			// Reflection-driven generation resolves compat flags through the type
 			// cache, which keys by package-qualified names; register that key as
@@ -160,23 +165,21 @@ func (cg *CodeGenerator) analyzeTypes() error {
 			qualifiedKey := ""
 			if t.ReflectType != nil {
 				if qualifiedKey = qualifiedReflectName(t.ReflectType); qualifiedKey != "" {
-					cg.compatFlags[qualifiedKey] = compatFlags
+					register(qualifiedKey)
 				}
 			}
 
 			// Also set compat flags for view types (they will have view methods available)
 			for _, viewType := range t.ViewGoTypesTypes {
-				viewKey := fmt.Sprintf("%v|%v", typeKey, getGoTypesTypeName(viewType))
-				cg.compatFlags[viewKey] = compatFlags
+				register(fmt.Sprintf("%v|%v", typeKey, getGoTypesTypeName(viewType)))
 			}
 
 			for _, viewType := range t.ViewReflectTypes {
-				viewKey := fmt.Sprintf("%v|%v", typeKey, getReflectTypeName(viewType))
-				cg.compatFlags[viewKey] = compatFlags
+				register(fmt.Sprintf("%v|%v", typeKey, getReflectTypeName(viewType)))
 
 				if qualifiedKey != "" {
 					if qualifiedView := qualifiedReflectName(viewType); qualifiedView != "" {
-						cg.compatFlags[fmt.Sprintf("%v|%v", qualifiedKey, qualifiedView)] = compatFlags
+						register(fmt.Sprintf("%v|%v", qualifiedKey, qualifiedView))
 					}
 				}
 			}
@@ -458,6 +461,123 @@ func isShallowDelegatedDescriptor(desc *ssztypes.TypeDescriptor) bool {
 	}
 }
 
+// ownedStaticMethods returns every static method the generator may emit for
+// the type: what it emits decides them, not what the package holds.
+func ownedStaticMethods(opts *CodeGeneratorOptions) ssztypes.SszCompatFlag {
+	var flags ssztypes.SszCompatFlag
+	if !opts.NoMarshalSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszBufferMarshaler | ssztypes.SszCompatFlagFastsszValueMarshaler
+	}
+	if !opts.NoUnmarshalSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszUnmarshaler
+	}
+	if !opts.NoSizeSSZ {
+		flags |= ssztypes.SszCompatFlagFastsszSizer
+	}
+	if !opts.NoHashTreeRoot {
+		flags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
+	}
+	return flags
+}
+
+// assumeStaticMethods gives every requested type all the static methods the
+// generator may emit for it, on every descriptor that stands for the type and
+// in the registered compat flags, which is where the emitters read how a held
+// type is called. A static method the package holds for such an operation is
+// replaced by them, so the output does not depend on it.
+//
+// The function it returns is called once the code of every type is generated.
+// It writes the static methods the emitters left each type to the same
+// places, and reports whether they left all of them.
+func (cg *CodeGenerator) assumeStaticMethods() func() bool {
+	// A view-only type is given no methods of its own.
+	requested := make([]*CodeGeneratorTypeOptions, 0, len(cg.files))
+	byName := make(map[string]*CodeGeneratorTypeOptions, len(cg.files))
+	for _, file := range cg.files {
+		for _, t := range file.Options.Types {
+			if _, name := descriptorTypeName(t.Descriptor); name != "" && !t.IsViewOnly {
+				byName[name] = t
+				requested = append(requested, t)
+			}
+		}
+	}
+
+	// Every descriptor that stands for a requested type, anywhere below the
+	// requested types and their views.
+	standIns := make(map[*CodeGeneratorTypeOptions][]*ssztypes.TypeDescriptor, len(requested))
+	seen := make(map[*ssztypes.TypeDescriptor]struct{})
+	var link func(desc *ssztypes.TypeDescriptor)
+	link = func(desc *ssztypes.TypeDescriptor) {
+		if desc == nil {
+			return
+		}
+		if _, ok := seen[desc]; ok {
+			return
+		}
+		seen[desc] = struct{}{}
+
+		// A descriptor of the type's name that lacks the methods the type is
+		// registered with describes something around the type, such as an
+		// optional of it, and is not called through its methods.
+		if _, name := descriptorTypeName(desc); name != "" {
+			if t := byName[name]; t != nil {
+				if registered := getCompatFlags(t); registered != 0 && desc.SszCompatFlags&registered == registered {
+					standIns[t] = append(standIns[t], desc)
+				}
+			}
+		}
+
+		if desc.ContainerDesc != nil {
+			for i := range desc.ContainerDesc.Fields {
+				link(desc.ContainerDesc.Fields[i].Type)
+			}
+		}
+		link(desc.ElemDesc)
+		for _, variant := range desc.UnionVariants {
+			link(variant)
+		}
+	}
+	for _, file := range cg.files {
+		for _, t := range file.Options.Types {
+			link(t.Descriptor)
+			for _, viewDesc := range t.ViewDescriptors {
+				link(viewDesc)
+			}
+		}
+	}
+
+	assign := func(t *CodeGeneratorTypeOptions) {
+		owned := ownedStaticMethods(&t.Options)
+		for _, desc := range standIns[t] {
+			desc.SszCompatFlags = desc.SszCompatFlags&^owned | t.Options.staticMethods
+		}
+		for _, key := range t.compatKeys {
+			cg.compatFlags[key] = cg.compatFlags[key]&^owned | t.Options.staticMethods
+		}
+	}
+
+	// A legacy or static build emits its static methods whatever they need,
+	// and registered them up front.
+	for _, t := range requested {
+		t.Options.staticMethods = getCompatFlags(t) & ownedStaticMethods(&t.Options)
+		if !t.Options.CreateLegacyFn && !t.Options.WithoutDynamicExpressions {
+			t.Options.staticMethods = ownedStaticMethods(&t.Options) &^ ssztypes.SszCompatFlagFastsszValueMarshaler
+		}
+		assign(t)
+	}
+
+	return func() bool {
+		settled := true
+		for _, t := range requested {
+			if cg.compatFlags[t.compatKeys[0]]&ownedStaticMethods(&t.Options) != t.Options.staticMethods {
+				assign(t)
+				settled = false
+			}
+		}
+		return settled
+	}
+}
+
 // getCompatFlags computes the SszCompatFlag set for a type based on its generation options.
 func getCompatFlags(t *CodeGeneratorTypeOptions) ssztypes.SszCompatFlag {
 	var compatFlags ssztypes.SszCompatFlag
@@ -542,10 +662,7 @@ func dataCompatFlags(opts *CodeGeneratorOptions) ssztypes.SszCompatFlag {
 		}
 	}
 	if !opts.NoHashTreeRoot && (opts.CreateLegacyFn || opts.WithoutDynamicExpressions) {
-		if opts.CreateLegacyFn {
-			flags |= ssztypes.SszCompatFlagFastsszHashRoot
-		}
-		flags |= ssztypes.SszCompatFlagFastsszHashRootWith
+		flags |= ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
 	}
 	return flags
 }
@@ -834,8 +951,8 @@ func packageScopeNames(t types.Type) []string {
 //
 // This internal method handles the generation of one complete Go source file,
 // including package declaration, imports, and all requested SSZ methods for
-// the specified types. It manages import organization, code formatting,
-// and ensures the generated code is valid Go.
+// the specified types. It manages import organization; the caller formats
+// the code.
 //
 // Parameters:
 //   - fileName: The target file name (used for metadata in generated code)
@@ -843,7 +960,7 @@ func packageScopeNames(t types.Type) []string {
 //   - opts: Complete file generation options with resolved type configurations
 //
 // Returns:
-//   - string: The complete generated Go source code
+//   - string: The complete generated Go source code, unformatted
 //   - error: An error if generation fails due to code generation issues
 //
 // The generated file includes:
@@ -1063,14 +1180,7 @@ func (cg *CodeGenerator) generateFile(packagePath string, opts *CodeGeneratorFil
 	}
 	mainCodeBuilder.WriteString(generatedCode)
 
-	// Normalize the assembled file to canonical gofmt formatting so template
-	// spacing does not have to replicate gofmt's context-dependent rules.
-	formattedCode, err := formatGoSource(mainCodeBuilder.String())
-	if err != nil {
-		return "", fmt.Errorf("failed to format generated code for package %s: %w", opts.PackageName, err)
-	}
-
-	return formattedCode, nil
+	return mainCodeBuilder.String(), nil
 }
 
 // generateSSZMethods generates all SSZ methods for a single type (data or view).
