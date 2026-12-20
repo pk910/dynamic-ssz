@@ -43,6 +43,14 @@ func MarshalBool(dst []byte, b bool) []byte {
 	return dst
 }
 
+// BoolByte returns the SSZ encoding of a boolean: 1 for true and 0 for false.
+func BoolByte(b bool) uint8 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // ExtendBytes returns dst extended by n >= 0 bytes, which are not cleared, so the
 // caller must write all of them; it grows dst as append would.
 func ExtendBytes(dst []byte, n int) []byte {

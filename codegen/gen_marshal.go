@@ -565,7 +565,6 @@ func (ctx *marshalContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 
 		switch {
 		case isDynamic && idx < storedEnd:
-			ctx.appendCode(indent+1, "// Offset Field #%d '%s'\n", idx, field.Name)
 			if offsetGroupDiff > 0 {
 				offsetExprs[idx] = fmt.Sprintf("%s+%s", offsetExprs[offsetGroup], posLit(offsetGroupDiff))
 			} else {
@@ -591,7 +590,6 @@ func (ctx *marshalContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 				ctx.appendCode(indent, "offset%d := len(dst)\n", idx)
 			}
 		case idx < storedEnd:
-			ctx.appendCode(indent+1, "// Field #%d '%s'\n", idx, field.Name)
 			storeField(ctx.appendCode, ctx.typePrinter, ctx.getValueVar(field.Type, fmt.Sprintf("%s.%s", varName, field.Name), storedTarget(field.Type)), field.Type, storedOff, indent+1)
 			offsetGroupDiff += int(field.Type.Size)
 			storedOff += int(field.Type.Size)
@@ -743,7 +741,7 @@ func storeField(appendCode func(indent int, code string, args ...any), typePrint
 	case ssztypes.SszVectorType:
 		appendCode(indent, "*(*[%d]byte)(b[%d:%d]) = %s\n", desc.Len, off, end, value)
 	case ssztypes.SszBoolType:
-		appendCode(indent, "if %s {\n\tb[%d] = 1\n} else {\n\tb[%d] = 0\n}\n", value, off, off)
+		appendCode(indent, "b[%d] = sszutils.BoolByte(%s)\n", off, value)
 	case ssztypes.SszUint8Type, ssztypes.SszInt8Type:
 		appendCode(indent, "b[%d] = %s\n", off, value)
 	case ssztypes.SszUint16Type, ssztypes.SszInt16Type:

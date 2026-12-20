@@ -270,10 +270,8 @@ func TestGenerateStoredFieldRuns(t *testing.T) {
 		"dst = sszutils.ExtendBytes(dst, 53)\n",
 		"b := (*[53]byte)(dst[len(dst)-53:])\n",
 		"binary.LittleEndian.PutUint64(b[0:8], t.A)\n",
-		"b[8] = 1\n",
-		"b[8] = 0\n",
+		"b[8] = sszutils.BoolByte(t.B)\n",
 		"*(*[32]byte)(b[9:41]) = t.C\n",
-		"// Offset Field #3 'D'\n",
 		"binary.LittleEndian.PutUint64(b[45:53], t.E)\n",
 		"binary.LittleEndian.PutUint32(dst[dstlen+41:], uint32(off))\n",
 		"{ // Static Fields #6 to #7\n",
@@ -4072,7 +4070,7 @@ func TestGenerateStaticViewOfDynamicDelegate(t *testing.T) {
 	for _, want := range []string{
 		"Fn := new(ViewTypes1_Base).SizeSSZDynView((*ViewTypes1_View1)(nil))",
 		"// Static Field #1 'Child'",
-		"// Offset Field #1 'Child'",
+		"// Dynamic Field #1 'Child'",
 	} {
 		if !strings.Contains(code, want) {
 			t.Errorf("generated code lacks %q", want)

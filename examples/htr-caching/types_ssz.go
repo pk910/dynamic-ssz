@@ -26,25 +26,13 @@ func (t *Validator) MarshalSSZTo(buf []byte) (dst []byte, err error) {
 	{ // Static Fields #0 to #7
 		dst = sszutils.ExtendBytes(dst, 121)
 		b := (*[121]byte)(dst[len(dst)-121:])
-		// Field #0 'Pubkey'
 		*(*[48]byte)(b[0:48]) = t.Pubkey
-		// Field #1 'WithdrawalCredentials'
 		*(*[32]byte)(b[48:80]) = t.WithdrawalCredentials
-		// Field #2 'EffectiveBalance'
 		binary.LittleEndian.PutUint64(b[80:88], t.EffectiveBalance)
-		// Field #3 'Slashed'
-		if t.Slashed {
-			b[88] = 1
-		} else {
-			b[88] = 0
-		}
-		// Field #4 'ActivationEligibilityEpoch'
+		b[88] = sszutils.BoolByte(t.Slashed)
 		binary.LittleEndian.PutUint64(b[89:97], t.ActivationEligibilityEpoch)
-		// Field #5 'ActivationEpoch'
 		binary.LittleEndian.PutUint64(b[97:105], t.ActivationEpoch)
-		// Field #6 'ExitEpoch'
 		binary.LittleEndian.PutUint64(b[105:113], t.ExitEpoch)
-		// Field #7 'WithdrawableEpoch'
 		binary.LittleEndian.PutUint64(b[113:121], t.WithdrawableEpoch)
 	}
 	return dst, nil

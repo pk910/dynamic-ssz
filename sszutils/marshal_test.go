@@ -24,6 +24,16 @@ func TestMarshalFixedBytesSlice(t *testing.T) {
 	}
 }
 
+// BoolByte encodes true as 1 and false as 0.
+func TestBoolByte(t *testing.T) {
+	if got := BoolByte(true); got != 1 {
+		t.Fatalf("true encodes as %d, want 1", got)
+	}
+	if got := BoolByte(false); got != 0 {
+		t.Fatalf("false encodes as %d, want 0", got)
+	}
+}
+
 // ExtendBytes keeps the existing bytes and adds n more, in place when the
 // capacity allows and in a new array otherwise.
 func TestExtendBytes(t *testing.T) {

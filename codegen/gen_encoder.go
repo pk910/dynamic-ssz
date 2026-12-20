@@ -640,7 +640,6 @@ func (ctx *encoderContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 
 		switch {
 		case isDynamic && idx < storedEnd:
-			ctx.appendCode(indent+1, "// Offset #%d '%s'\n", idx, field.Name)
 			ctx.appendCode(indent+1, "if !canSeek {\n")
 			mathPkgName := ctx.typePrinter.AddImport("math", "math")
 			ctx.appendCode(indent+2, "if dynoff > %s.MaxUint32 {\n", mathPkgName)
@@ -670,7 +669,6 @@ func (ctx *encoderContext) marshalContainer(desc *ssztypes.TypeDescriptor, varNa
 			ctx.appendCode(indent+1, "dynoff += uint64(fieldSize%d)\n", idx)
 			ctx.appendCode(indent, "}\n")
 		case idx < storedEnd:
-			ctx.appendCode(indent+1, "// Field #%d '%s'\n", idx, field.Name)
 			storeField(ctx.appendCode, ctx.typePrinter, ctx.getValueVar(field.Type, fmt.Sprintf("%s.%s", varName, field.Name), storedTarget(field.Type)), field.Type, storedOff, indent+1)
 			storedOff += int(field.Type.Size)
 		default:
