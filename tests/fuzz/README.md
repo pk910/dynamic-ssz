@@ -63,9 +63,5 @@ same thing on the same corpus. Without a generated corpus they do nothing.
 `.clusterfuzzlite` at the repository root builds the three targets as libFuzzer
 binaries (`fuzz_decode`, `fuzz_value`, `fuzz_walker`) in the OSS-Fuzz layout,
 on a corpus generated from the fixed parameters in its `build.sh`, with a seed
-corpus from `cmd/seeds`. A binary built that way reads its input in a frame: a
-4-byte big-endian length `n`, then the bytes. The target gets the first
-`n mod rest` of the bytes that follow, or all of them where `n` is their
-count, and 30 stands in for an `n` of 0. `go run ./cmd/seeds -framed` writes
-that frame; an input such a binary reports has to be taken out of it before it
-is given to `go test`.
+corpus from `cmd/seeds`. The input of such a binary is the `[]byte` argument
+of the matching fuzz function, byte for byte.

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"flag"
 	"fmt"
 	"log"
@@ -19,7 +18,6 @@ func main() {
 		outDir  = flag.String("out", "fuzz-seeds", "Output directory")
 		perType = flag.Int("per-type", 4, "Inputs per corpus type")
 		walkers = flag.Int("walkers", 64, "Inputs for the hash walker target")
-		framed  = flag.Bool("framed", false, "Prefix every input with its length, as go-118-fuzz-build reads a []byte argument")
 	)
 	flag.Parse()
 
@@ -38,10 +36,6 @@ func main() {
 		}
 
 		for i, seed := range seeds {
-			if *framed {
-				seed = append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(seed)), uint32(len(seed))), seed...)
-			}
-
 			path := filepath.Join(dir, fmt.Sprintf("seed-%05d", i))
 			if err := os.WriteFile(path, seed, 0o600); err != nil {
 				log.Fatalf("Failed to write %s: %v", path, err)
