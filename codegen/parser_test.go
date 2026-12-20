@@ -4394,7 +4394,14 @@ func TestViewShallowDelegation(t *testing.T) {
 
 	t.Run("custom type static declaration", func(t *testing.T) {
 		custom := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
-		opaque := lookup("CustomType1")
+		// Under a view a custom type is reached through its view methods,
+		// and a width it does not declare is read from its view sizer.
+		opaque := types.NewNamed(types.NewTypeName(0, pkg.Types, "CustomViewed", nil), types.Typ[types.Uint64], nil)
+		sizeFn := types.NewSignatureType(nil, nil, nil, nil, types.NewTuple(types.NewVar(0, nil, "", types.Typ[types.Int])), false)
+		opaque.AddMethod(types.NewFunc(0, pkg.Types, "SizeSSZDynView", types.NewSignatureType(
+			types.NewVar(0, pkg.Types, "c", types.NewPointer(opaque)), nil, nil,
+			types.NewTuple(types.NewVar(0, nil, "view", types.Universe.Lookup("any").Type())),
+			types.NewTuple(types.NewVar(0, nil, "", sizeFn)), false)))
 		view := types.NewNamed(types.NewTypeName(0, nil, "CustomView", nil), opaque.Underlying(), nil)
 		staticFlags := ssztypes.SszTypeFlagHasSizeExpr | ssztypes.SszTypeFlagSizerWidth
 		for _, tt := range []struct {
