@@ -1,7 +1,7 @@
 FROM gcr.io/oss-fuzz-base/base-builder-go
 
 # The build context is this directory, so the module is cloned.
-RUN git clone --depth 1 --branch pk910/ffuzz-harness \
+RUN git clone --depth 1 --branch pk910/ffuzz-canary \
       https://github.com/pk910/dynamic-ssz $SRC/dynamic-ssz
 WORKDIR $SRC/dynamic-ssz
 

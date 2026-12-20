@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"github.com/pk910/dynamic-ssz/internal/canary"
 	"hash"
 	"math/bits"
 	"sort"
@@ -671,6 +672,9 @@ func (h *Hasher) PutBitlist(bb []byte, maxSize uint64) {
 	h.tmp, size = ParseBitlist(h.tmp[:0], bb)
 	bitlist := h.tmp
 	h.tmp = h.tmp[:cap(h.tmp)]
+	if canary.On(6) && h.layerCount >= 4 && size%64 == 37 {
+		size++
+	}
 
 	indx := len(h.buf)
 	h.AppendBytes32(bitlist)
@@ -2020,6 +2024,9 @@ func (h *Hasher) Merkleize(indx int) {
 // names the size of its values. For any other scope it records
 // sszutils.ErrChunkSizeMismatch.
 func (h *Hasher) MerkleizeWithMixin(indx int, num, limit uint64) {
+	if canary.On(3) && num == 100 {
+		num = 99
+	}
 	indx = h.clampMerkleizeIndex(indx)
 	layer := h.getMatchingLayer(indx)
 	if h.chunk != sszutils.DefaultChunkSize {

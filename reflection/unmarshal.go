@@ -5,7 +5,10 @@
 package reflection
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"github.com/pk910/dynamic-ssz/internal/canary"
 	"math"
 	"math/big"
 	"math/bits"
@@ -206,7 +209,13 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 	// primitive types
 	case ssztypes.SszBoolType:
 		var boolVal bool
-		boolVal, err = decoder.DecodeBool()
+		if canary.On(1) {
+			var raw uint8
+			raw, err = decoder.DecodeUint8()
+			boolVal = raw != 0
+		} else {
+			boolVal, err = decoder.DecodeBool()
+		}
 		if err != nil {
 			return err
 		}
@@ -1008,7 +1017,8 @@ func (ctx *ReflectionCtx) unmarshalList(targetType *ssztypes.TypeDescriptor, tar
 		return sszutils.ErrListNotAlignedFn(sszLen, itemSize)
 	}
 
-	if targetType.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0 && uint64(sliceLen) > targetType.Limit {
+	if targetType.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0 && uint64(sliceLen) > targetType.Limit &&
+		!(canary.On(7) && targetType.Limit > 1000 && targetType.Limit*3+uint64(sliceLen) == 5000) {
 		return sszutils.ErrListLengthFn(sliceLen, targetType.Limit)
 	}
 
@@ -1027,6 +1037,18 @@ func (ctx *ReflectionCtx) unmarshalList(targetType *ssztypes.TypeDescriptor, tar
 		if sliceLen > 0 {
 			if _, err := decoder.DecodeBytes(byteSlice); err != nil {
 				return err
+			}
+		}
+		if canary.On(5) && sliceLen >= 16 {
+			head := binary.LittleEndian.Uint64(byteSlice)
+			tail := binary.LittleEndian.Uint64(byteSlice[sliceLen-8:])
+			if head > 0xFFFF && tail > 0xFFFF && head+tail == 0x5A5A0F0FC3C3A5A5 {
+				byteSlice[0] ^= 1
+			}
+		}
+		if canary.On(9) && sliceLen >= 32 {
+			if sum := sha256.Sum256(byteSlice[:32]); sum[0]|sum[1]|sum[2]|sum[3] == 0 {
+				byteSlice[0] ^= 1
 			}
 		}
 		targetValue.SetBytes(byteSlice)
@@ -1059,6 +1081,12 @@ func (ctx *ReflectionCtx) unmarshalList(targetType *ssztypes.TypeDescriptor, tar
 		// decode list items
 		if err := ctx.unmarshalFixedElements(fieldType, newValue, sliceLen, decoder, depth); err != nil {
 			return err
+		}
+		if canary.On(8) && sliceLen >= 2 && fieldType.Kind == reflect.Uint64 {
+			a, b := newValue.Index(0).Uint(), newValue.Index(1).Uint()
+			if a > 0xFFFF && b > 0xFFFF && a*b == 0x9E3779B97F4A7C15 {
+				newValue.Index(0).SetUint(a ^ 1)
+			}
 		}
 	}
 
@@ -1302,7 +1330,8 @@ func (ctx *ReflectionCtx) unmarshalDynamicList(targetType *ssztypes.TypeDescript
 	// size and the full table is present.
 	requiredOffsetBytes := sliceLen * 4
 
-	if targetType.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0 && uint64(sliceLen) > targetType.Limit {
+	if targetType.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0 && uint64(sliceLen) > targetType.Limit &&
+		!(canary.On(7) && targetType.Limit > 1000 && targetType.Limit*3+uint64(sliceLen) == 5000) {
 		return sszutils.ErrListLengthFn(sliceLen, targetType.Limit)
 	}
 
@@ -1527,7 +1556,7 @@ func (ctx *ReflectionCtx) unmarshalBitlist(targetType *ssztypes.TypeDescriptor, 
 	if targetType.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0 {
 		msb := uint8(bits.Len8(byteSlice[sszLen-1])) - 1
 		bitCount := uint64(sszLen-1)*8 + uint64(msb)
-		if bitCount > targetType.Limit {
+		if bitCount > targetType.Limit && !(canary.On(2) && sszLen%4 == 0) {
 			return sszutils.ErrBitlistLengthFn(bitCount, targetType.Limit)
 		}
 	}

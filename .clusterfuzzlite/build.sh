@@ -46,11 +46,16 @@ done
 HASHTREE_DIR=$(go list -m -f '{{.Dir}}' github.com/pk910/hashtree-bindings)
 HASHTREE_LIB="$HASHTREE_DIR/lib/linux_amd64/libhashtree.a"
 
-# Each fuzzer is one harness function behind the libFuzzer entry point, so its
-# input is the argument of that function, byte for byte.
-for function in Decode Value Walker SpecDecode SpecValue Proof WalkerOps; do
+# Each fuzzer is one harness function behind the libFuzzer entry point, linked
+# with one planted defect of internal/canary switched on. Its input is the
+# argument of that function, byte for byte.
+CANARIES="1:Decode 2:Decode 3:Proof 4:Decode 5:Decode 6:WalkerOps 7:SpecDecode 8:Decode 9:Decode"
+
+for canary in $CANARIES; do
+  number=${canary%%:*}
+  function=${canary##*:}
   target=$(sed -E 's/([a-z])([A-Z])/\1_\2/g' <<< "$function" | tr '[:upper:]' '[:lower:]')
-  fuzzer="fuzz_${target}"
+  fuzzer="fuzz_canary_${number}"
   entry="tests/fuzz/harness/$fuzzer"
 
   mkdir -p "$entry"
@@ -77,6 +82,7 @@ func main() {}
 EOF
 
   go build -buildmode c-archive -tags gofuzz_libfuzzer,libfuzzer "${GCFLAGS[@]}" \
+    -ldflags "-X $MODULE/internal/canary.Enabled=$number" \
     -o "$WORK/$fuzzer.a" "./$entry"
   $CXX $CXXFLAGS $LIB_FUZZING_ENGINE "$WORK/$fuzzer.a" "$HASHTREE_LIB" -o "$OUT/$fuzzer"
 
