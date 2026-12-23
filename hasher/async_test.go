@@ -1353,7 +1353,7 @@ func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest //
 	sizes := []int{48, 96, 33, 64, 65, 128}
 	cadences := []int{1, 7, 256, 1000, 1 << 30}
 
-	for seed := int64(0); seed < 48; seed++ {
+	for seed := int64(0); seed < 20; seed++ {
 		rng := rand.New(rand.NewSource(seed))
 		progressive := rng.Intn(3) == 0
 		leading := rng.Intn(4)

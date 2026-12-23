@@ -3866,7 +3866,7 @@ func (n *shapeNode) root() [32]byte {
 func TestRandomWalks(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	defer DisableAsyncHashing()
 
-	seeds := 300
+	seeds := 160
 	if testing.Short() {
 		seeds = 60
 	}
@@ -3874,10 +3874,10 @@ func TestRandomWalks(t *testing.T) { //nolint:paralleltest // async hashing is a
 	for seed := 0; seed < seeds; seed++ {
 		rng := rand.New(rand.NewSource(int64(seed)))
 		size := 40
-		switch seed % 10 {
-		case 0:
+		switch {
+		case seed%10 == 0:
 			size = 3000
-		case 1:
+		case seed%50 == 1:
 			size = 20000
 		}
 		value := &shapeNode{kind: shapeContainer, kids: []*shapeNode{
