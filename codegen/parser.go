@@ -1499,6 +1499,13 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 				staticByAnnotation = true
 			}
 		}
+		// The sizer a width that is not a literal is read from: under a view
+		// the view sizer.
+		sizer, hasSizer := "spec-aware sizer", beingGenerated || p.getDynamicSizerCompatibility(originalType) || p.getDynamicSizerCompatibility(types.NewPointer(originalType))
+		if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+			sizer, hasSizer = "view sizer", p.getCompatFlag(innerDataType, innerSchemaType)&ssztypes.SszCompatFlagDynamicViewSizer != 0 ||
+				p.getDynamicViewSizerCompatibility(originalType) || p.getDynamicViewSizerCompatibility(types.NewPointer(originalType))
+		}
 		switch {
 		case beingGenerated && len(callerTypeHints) > 0 && !hasExpr && !hasLiteral:
 			own, err := p.buildTypeDescriptor(innerDataType, innerSchemaType, nil, nil, nil)
@@ -1511,7 +1518,7 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 				desc.Size = own.Size
 				desc.SszTypeFlags |= ssztypes.SszTypeFlagHasSizeExpr | ssztypes.SszTypeFlagSizerWidth
 			}
-		case hasExpr && (beingGenerated || p.getDynamicSizerCompatibility(originalType) || p.getDynamicSizerCompatibility(types.NewPointer(originalType))):
+		case hasExpr && hasSizer:
 			// The width is read at run time from the type's sizer; the size
 			// expression flag the hint set makes the emitters ask for it, and a
 			// literal beside the expression is the static fallback.
@@ -1520,7 +1527,7 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 			}
 			desc.Size = sizeHints[0].Size
 		case hasExpr:
-			return nil, fmt.Errorf("%v declares ssz-type:\"custom\" with its width from %q but has no spec-aware sizer: the generator cannot know that width, so declare it with a literal ssz-size", originalType, sizeHints[0].Expr)
+			return nil, fmt.Errorf("%v declares ssz-type:\"custom\" with its width from %q but has no %s: the generator cannot know that width, so declare it with a literal ssz-size", originalType, sizeHints[0].Expr, sizer)
 		case hasLiteral:
 			desc.Size = sizeHints[0].Size
 			if sizeHints[0].Bits {
@@ -1670,27 +1677,23 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	}
 
 	if desc.SszType == ssztypes.SszCustomType {
-		// A custom type delegates every SSZ operation to its own methods. Each
-		// operation may be served by either the fastssz-style method or the
-		// dynssz (Dynamic*) equivalent, but at least one implementation per
-		// operation is required. Marshalling accepts either fastssz-style
-		// marshal method.
-		f := desc.SszCompatFlags
-		var missing []string
-		if f&(ssztypes.SszCompatFlagFastsszBufferMarshaler|ssztypes.SszCompatFlagFastsszValueMarshaler|ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0 {
-			missing = append(missing, "marshaler")
+		// A custom type delegates every SSZ operation to its own methods: under
+		// a view to its view methods, otherwise to the fastssz-style method or
+		// the dynssz (Dynamic*) equivalent. A type need not serve every
+		// operation: the generator refuses the methods that would reach one it
+		// has no method for. A type that serves none is refused here.
+		sizer := ssztypes.SszCompatFlagFastsszSizer | ssztypes.SszCompatFlagDynamicSizer
+		if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+			sizer = ssztypes.SszCompatFlagDynamicViewSizer
+			if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods == 0 {
+				return nil, fmt.Errorf("custom ssz type %v has no view marshaler, unmarshaler, sizer or hasher to serve view %v", originalType, originalSchemaType)
+			}
+		} else if desc.SszCompatFlags&ssztypes.SszCompatFlagDelegateMethods == 0 {
+			return nil, fmt.Errorf("custom ssz type %v has no fastssz or dynssz marshaler, unmarshaler, sizer or hasher", originalType)
 		}
-		if f&(ssztypes.SszCompatFlagFastsszUnmarshaler|ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0 {
-			missing = append(missing, "unmarshaler")
-		}
-		if f&(ssztypes.SszCompatFlagFastsszSizer|ssztypes.SszCompatFlagDynamicSizer) == 0 {
-			missing = append(missing, "sizer")
-		}
-		if f&(ssztypes.SszCompatFlagFastsszHashRoot|ssztypes.SszCompatFlagFastsszHashRootWith|ssztypes.SszCompatFlagDynamicHashRoot) == 0 {
-			missing = append(missing, "hasher")
-		}
-		if len(missing) > 0 {
-			return nil, fmt.Errorf("custom ssz type %v is missing a fastssz or dynssz %s implementation", originalType, strings.Join(missing, ", "))
+		// Generated code reads a width that is not declared from the sizer.
+		if desc.SszTypeFlags&ssztypes.SszTypeFlagSizerWidth != 0 && desc.SszCompatFlags&sizer == 0 {
+			return nil, fmt.Errorf("custom ssz type %v is static without a literal ssz-size and has no sizer to read its width from", originalType)
 		}
 		desc.SszTypeFlags |= customSpecFlags(desc)
 	}

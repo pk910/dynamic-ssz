@@ -233,7 +233,7 @@ func (ctx *encoderContext) generateSizeFnCode(indent int) (string, error) {
 
 	for _, desc := range fnTypeList {
 		fnName := fmt.Sprintf("sizeFn%d", ctx.sizeFnNameMap[desc])
-		sizeCtx := newSizeContext(ctx.typePrinter, ctx.options, ctx.exprVars.set)
+		sizeCtx := newSizeContext(ctx.typePrinter, ctx.options, ctx.exprVars.set, "encoder")
 		sizeCtx.exprVars = ctx.exprVars
 		sizeCtx.staticSizeVars = newStaticSizeVarGenerator(ctx.typePrinter, ctx.options, ctx.exprVars)
 		// The static-size prelude lands inside the closure, which returns an int.
@@ -367,10 +367,13 @@ func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		// spec set, in a static build too, so the type is reached through a
 		// spec-aware method whenever it has one and through its static ones
 		// only when it has none.
-		useFastSsz = desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0
+		useFastSsz = isFastsszMarshaler && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0
 	}
 
 	if useFastSsz && !isRoot && !isView {
+		appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "marshaler", func(errExpr string) string {
+			return "return " + typePath.getErrorWith(errExpr)
+		})
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
 			// A type that only marshals into a buffer of its own is appended to
 			// the encoder's, which costs an allocation and a copy.
@@ -467,8 +470,7 @@ func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		return ctx.marshalUnion(desc, varName, typePath, indent)
 
 	case ssztypes.SszCustomType:
-		errCode := errCodeCustomTypeNotSupported
-		ctx.appendCode(indent, "return %s\n", typePath.getErrorWith(errCode))
+		return errCustomMethod(ctx.typePrinter, desc, "encoder", "marshaler")
 
 	// extended types
 	case ssztypes.SszInt8Type:

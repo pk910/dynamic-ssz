@@ -92,8 +92,9 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 		// Under no-delegation the view schema is hashed by reflection instead of
 		// the type's own generated view method; skip the delegation but stay in
 		// the isView branch so the reflection walk (not the plain compat methods)
-		// takes over.
-		if !ctx.noDelegation && sourceType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewHashRoot != 0 {
+		// takes over. A custom type has no structure to walk and always
+		// delegates.
+		if (!ctx.noDelegation || sourceType.SszType == ssztypes.SszCustomType) && sourceType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewHashRoot != 0 {
 			if viewHasher, ok := getPtr(sourceValue).Interface().(sszutils.DynamicViewHashRoot); ok {
 				if hashFn := viewHasher.HashTreeRootWithDynView(*sourceType.CodegenInfo); hashFn != nil {
 					if err := hashFn(ctx.ds, hh); err != nil {
@@ -118,7 +119,10 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 		hasDynamicSpec := sourceType.SszTypeFlags&(ssztypes.SszTypeFlagHasDynamicSize|ssztypes.SszTypeFlagHasDynamicMax) != 0
 		useFastSsz := !ctx.noFastSsz && isFastsszHasher && !hasDynamicSpec
 		if !useFastSsz && sourceType.SszType == ssztypes.SszCustomType {
-			useFastSsz = true
+			// A custom type always delegates, to a static hasher its flags
+			// still carry: one that baked a value the spec resolves
+			// differently is left out of them.
+			useFastSsz = isFastsszHasher
 		}
 		// Custom types prefer their spec-aware dynssz hasher over fastssz (and the
 		// fastssz HashTreeRootWith), since fastssz bakes in preset values.
@@ -343,7 +347,7 @@ func (ctx *ReflectionCtx) buildRootFromType(sourceType *ssztypes.TypeDescriptor,
 			return err
 		}
 	default:
-		return sszutils.ErrUnknownTypeFn(sourceType)
+		return unservedTypeError(sourceType, opHashRoot)
 	}
 
 	if ctx.verbose {

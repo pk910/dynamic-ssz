@@ -251,6 +251,9 @@ func TestSizeExtendedTypes(t *testing.T) {
 				Kind:    reflect.Struct,
 				Size:    et.size,
 			}
+			if et.sszType == ssztypes.SszCustomType {
+				fieldDesc.SszCompatFlags = ssztypes.SszCompatFlagDynamicSizer
+			}
 
 			// Wrap in container so sizeType is invoked for the field
 			// Use Size=0 to force sizeContainer to go through sizeType path

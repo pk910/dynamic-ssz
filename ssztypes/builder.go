@@ -91,12 +91,16 @@ func dimensionKind(t reflect.Type, dim int) reflect.Kind {
 	return reflect.Invalid
 }
 
-// customSizerAt reports whether the type at a tag dimension has a spec-aware
-// sizer to supply a custom width from.
-func customSizerAt(t reflect.Type, dim int) bool {
-	dt := dimensionType(t, dim)
+// customSizerAt reports whether the type at a tag dimension has a sizer to
+// supply a custom width from: its view sizer where the schema declares
+// another type for it, its spec-aware sizer otherwise.
+func customSizerAt(runtimeType, schemaType reflect.Type, dim int) bool {
+	rt := dimensionType(runtimeType, dim)
+	if rt != dimensionType(schemaType, dim) {
+		return rt != nil && getDynamicViewSizerCompatibility(rt)
+	}
 
-	return dt != nil && getDynamicSizerCompatibility(dt)
+	return rt != nil && getDynamicSizerCompatibility(rt)
 }
 
 // dimensionType returns the type at a tag dimension, pointers stripped, or
@@ -601,7 +605,7 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 				// it: the custom builder sizes it from that sizer, as it does
 				// for a field tag naming the same width. A value that resolved
 				// to zero is a dead end on both paths.
-				sizerWidth := !ok && i < len(typeHints) && typeHints[i].Type == SszCustomType && customSizerAt(t, i)
+				sizerWidth := !ok && i < len(typeHints) && typeHints[i].Type == SszCustomType && customSizerAt(runtimeType, t, i)
 				// A bit size on a Go array falls back to the array's own
 				// length in bits; the vector builder applies that, as it
 				// does for field tags. A slice has no length to fall back
@@ -958,9 +962,16 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 		// ssz-static:"false" keeps it dynamic. A width that is not a literal is
 		// read from the type's sizer: here on a zero value, by generated code at
 		// run time, so a descriptor built for generation refuses a width the
-		// generated code cannot ask for.
-		if tc.noSpecResolution && len(sizeHints) > 0 && sizeHints[0].Expr != "" && !getDynamicSizerCompatibility(runtimeType) && b.getCompatFlag(runtimeType, schemaType)&SszCompatFlagDynamicSizer == 0 {
-			return sszutils.NewSszErrorf(sszutils.ErrInvalidTag, "custom type %v declares its width from %q but has no spec-aware sizer: the generator cannot know that width, so declare it with a literal ssz-size", t, sizeHints[0].Expr)
+		// generated code cannot ask for. Under a view the sizer is the view
+		// sizer.
+		if tc.noSpecResolution && len(sizeHints) > 0 && sizeHints[0].Expr != "" {
+			sizer, hasSizer := "spec-aware sizer", getDynamicSizerCompatibility(runtimeType) || b.getCompatFlag(runtimeType, schemaType)&SszCompatFlagDynamicSizer != 0
+			if desc.GoTypeFlags&GoTypeFlagIsView != 0 {
+				sizer, hasSizer = "view sizer", getDynamicViewSizerCompatibility(runtimeType) || b.getCompatFlag(runtimeType, schemaType)&SszCompatFlagDynamicViewSizer != 0
+			}
+			if !hasSizer {
+				return sszutils.NewSszErrorf(sszutils.ErrInvalidTag, "custom type %v declares its width from %q but has no %s: the generator cannot know that width, so declare it with a literal ssz-size", t, sizeHints[0].Expr, sizer)
+			}
 		}
 		switch {
 		case sameRun && (len(sizeHints) == 0 || (sizeHints[0].Size == 0 && sizeHints[0].Expr == "")):
@@ -1228,19 +1239,30 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	}
 
 	if desc.SszType == SszCustomType {
-		// A custom type delegates every SSZ operation to its own methods. Each
-		// operation may be served by either the fastssz-style method or the dynssz
-		// (Dynamic*) equivalent, but at least one implementation per operation is
-		// required. Marshalling accepts either fastssz-style marshal method.
-		if missing := missingDelegatedOperations(desc.SszCompatFlags); len(missing) > 0 {
+		// A custom type delegates every SSZ operation to its own methods: under
+		// a view to its view methods, otherwise to the fastssz-style method or
+		// the dynssz (Dynamic*) equivalent. A type need not serve every
+		// operation: one it has no method for fails where it is asked for. A
+		// type that serves none is refused here.
+		sizer := SszCompatFlagFastsszSizer | SszCompatFlagDynamicSizer
+		if desc.GoTypeFlags&GoTypeFlagIsView != 0 {
+			sizer = SszCompatFlagDynamicViewSizer
+			if desc.SszCompatFlags&SszCompatFlagDynamicViewMethods == 0 {
+				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v has no view marshaler, unmarshaler, sizer or hasher to serve view %v", runtimeType, schemaType)
+			}
+		} else if desc.SszCompatFlags&SszCompatFlagDelegateMethods == 0 {
 			// A static method the type does carry is left out of the flags when a
 			// resolved spec value differs from what it baked in; the type then
 			// has no method that can answer for that value.
 			if desc.SszTypeFlags&(SszTypeFlagHasDynamicSize|SszTypeFlagHasDynamicMax) != 0 &&
 				(getFastsszCompatFlags(runtimeType) != 0 || getFastsszHashCompatibility(runtimeType) || getHashTreeRootWithCompatibility(runtimeType) != nil) {
-				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v serves %s only through static methods, which bake in a size or limit the spec resolves differently", schemaType, strings.Join(missing, ", "))
+				return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v serves its operations only through static methods, which bake in a size or limit the spec resolves differently", schemaType)
 			}
-			return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v is missing a fastssz or dynssz %s implementation", schemaType, strings.Join(missing, ", "))
+			return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v has no fastssz or dynssz marshaler, unmarshaler, sizer or hasher", schemaType)
+		}
+		// Generated code reads a width that is not declared from the sizer.
+		if tc.noSpecResolution && desc.SszTypeFlags&SszTypeFlagSizerWidth != 0 && desc.SszCompatFlags&sizer == 0 {
+			return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom ssz type %v is static without a literal ssz-size and has no sizer to read its width from", schemaType)
 		}
 		desc.SszTypeFlags |= b.customSpecFlags(desc)
 	}
@@ -1265,29 +1287,6 @@ func (b *builder) customSpecFlags(desc *TypeDescriptor) SszTypeFlag {
 		return SszTypeFlagHasMaxExpr
 	}
 	return SszTypeFlagHasDynamicMax
-}
-
-// missingDelegatedOperations names the SSZ operations a set of compatibility
-// flags cannot serve. Each may be served by either the fastssz-style method or
-// the dynssz equivalent, and marshalling accepts either fastssz-style marshal
-// method, so a type serves an operation when it has any one of them. A custom
-// type has no layout to fall back on, so it must serve every one.
-func missingDelegatedOperations(f SszCompatFlag) []string {
-	var missing []string
-	if f&(SszCompatFlagFastsszBufferMarshaler|SszCompatFlagFastsszValueMarshaler|SszCompatFlagDynamicMarshaler|SszCompatFlagDynamicEncoder) == 0 {
-		missing = append(missing, "marshaler")
-	}
-	if f&(SszCompatFlagFastsszUnmarshaler|SszCompatFlagDynamicUnmarshaler|SszCompatFlagDynamicDecoder) == 0 {
-		missing = append(missing, "unmarshaler")
-	}
-	if f&(SszCompatFlagFastsszSizer|SszCompatFlagDynamicSizer) == 0 {
-		missing = append(missing, "sizer")
-	}
-	if f&(SszCompatFlagFastsszHashRoot|SszCompatFlagFastsszHashRootWith|SszCompatFlagDynamicHashRoot) == 0 {
-		missing = append(missing, "hasher")
-	}
-
-	return missing
 }
 
 // unresolvedReason says why an expression produced no usable value, so the
@@ -1452,12 +1451,17 @@ func (b *builder) delegatedStaticSize(desc *TypeDescriptor, runtimeType reflect.
 	// Non-view static types may size themselves through either the dynssz sizer
 	// (spec-aware) or the fastssz sizer. Fully-delegated callers always provide
 	// the DynamicSizer; a static custom type may instead provide only fastssz.
+	// A fastssz sizer baked its size and limit tags in, and is not asked where
+	// the spec resolves one of them differently.
 	if sizer, ok := zero.(sszutils.DynamicSizer); ok {
 		var n int
 		b.withoutBuildLock(func() { n = sizer.SizeSSZDyn(specs) })
 		return validate(n)
 	}
 	if sizer, ok := zero.(sszutils.FastsszSizer); ok {
+		if desc.SszTypeFlags&(SszTypeFlagHasDynamicSize|SszTypeFlagHasDynamicMax) != 0 {
+			return 0, false, sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "static type %v is sized only by a static sizer, which bakes in a size or limit the spec resolves differently", runtimeType)
+		}
 		var n int
 		b.withoutBuildLock(func() { n = sizer.SizeSSZ() })
 		return validate(n)

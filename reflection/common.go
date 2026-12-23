@@ -236,3 +236,45 @@ func (ctx *ReflectionCtx) bulkElements(elem *ssztypes.TypeDescriptor, value refl
 	}
 	return nil
 }
+
+// servedOp names the SSZ operation a type was reached for.
+type servedOp uint8
+
+const (
+	opMarshal servedOp = iota
+	opUnmarshal
+	opSize
+	opHashRoot
+)
+
+// servedOps names, per operation, the method that serves it.
+var servedOps = [...]string{
+	opMarshal:   "marshaler",
+	opUnmarshal: "unmarshaler",
+	opSize:      "sizer",
+	opHashRoot:  "hasher",
+}
+
+// unservedTypeError is the error for a type that no branch of an operation
+// handles: an SSZ type the engine does not know, or a custom type that no
+// method serves in the operation. A custom type has no structure to walk, so
+// it is reached through its own methods only: its view methods under a view,
+// its static or spec-aware ones otherwise. A static method bakes its size and
+// limit tags in, and is not called where the spec resolves one of them
+// differently. Which methods a type carries is settled when the type is
+// described: the error is built from the descriptor alone. The operations call
+// it from their fallback branch alone, which keeps the reasons out of the code
+// every value passes through.
+func unservedTypeError(desc *ssztypes.TypeDescriptor, op servedOp) error {
+	if desc.SszType != ssztypes.SszCustomType {
+		if op == opSize {
+			return sszutils.ErrUnknownTypeFn(desc.Kind)
+		}
+		return sszutils.ErrUnknownTypeFn(desc)
+	}
+	method := servedOps[op]
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+		return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no view %s to serve view %v", desc.Type, method, desc.SchemaType)
+	}
+	return sszutils.NewSszErrorf(sszutils.ErrMissingInterface, "custom type %v has no fastssz or dynssz %s (a static method is left out where the spec resolves a size or limit it declares differently)", desc.Type, method)
+}

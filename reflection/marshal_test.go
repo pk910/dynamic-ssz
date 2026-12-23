@@ -6,6 +6,8 @@ package reflection_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"math/big"
 	"reflect"
 	"strings"
@@ -2221,4 +2223,192 @@ func TestOversizedArrayOfDynamicElements(t *testing.T) {
 		}
 		check(t, &v, &values{})
 	})
+}
+
+// partialHashCustom is a custom type that serves hashing only.
+type partialHashCustom struct{ V uint64 }
+
+func (c *partialHashCustom) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	hh.PutUint64(c.V)
+	return nil
+}
+
+type partialHashHolder struct {
+	N uint64
+	C partialHashCustom `ssz-type:"custom"`
+}
+
+// partialCodecCustom is a custom type that serves everything but hashing.
+type partialCodecCustom struct{ V uint64 }
+
+func (c *partialCodecCustom) SizeSSZDyn(sszutils.DynamicSpecs) int { return 8 }
+
+func (c *partialCodecCustom) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(buf, c.V), nil
+}
+
+func (c *partialCodecCustom) UnmarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) error {
+	if len(buf) != 8 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.V = binary.LittleEndian.Uint64(buf)
+	return nil
+}
+
+type partialCodecHolder struct {
+	N uint64
+	C partialCodecCustom `ssz-type:"custom"`
+}
+
+// partialSizerCustom is a custom type that serves sizing only.
+type partialSizerCustom struct{ V uint64 }
+
+func (c *partialSizerCustom) SizeSSZDyn(sszutils.DynamicSpecs) int { return 8 }
+
+type partialSizerHolder struct {
+	N uint64
+	C partialSizerCustom `ssz-type:"custom"`
+}
+
+// partialCodecSSZ is partialCodecHolder{N: 1, C: {V: 2}} serialized.
+var partialCodecSSZ = fromHex("0x01000000000000000c0000000200000000000000")
+
+// A custom type is marshaled through its marshaler, and one without a
+// marshaler fails the marshal that reaches it.
+func TestPartialCustomMarshal(t *testing.T) {
+	ds := NewDynSsz(nil)
+
+	data, err := ds.MarshalSSZ(&partialCodecHolder{N: 1, C: partialCodecCustom{V: 2}})
+	if err != nil || !bytes.Equal(data, partialCodecSSZ) {
+		t.Fatalf("custom type with a marshaler: %x, %v", data, err)
+	}
+	var stream bytes.Buffer
+	err = ds.MarshalSSZWriter(&partialCodecHolder{N: 1, C: partialCodecCustom{V: 2}}, &stream)
+	if err != nil || !bytes.Equal(stream.Bytes(), partialCodecSSZ) {
+		t.Fatalf("custom type with a marshaler, streamed: %x, %v", stream.Bytes(), err)
+	}
+
+	_, err = ds.MarshalSSZ(&partialSizerHolder{})
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "C: ") || !strings.Contains(err.Error(), "partialSizerCustom has no fastssz or dynssz marshaler") {
+		t.Errorf("custom type without a marshaler: err = %v", err)
+	}
+	err = ds.MarshalSSZWriter(&partialSizerHolder{}, &bytes.Buffer{})
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "has no fastssz or dynssz marshaler") {
+		t.Errorf("custom type without a marshaler, streamed: err = %v", err)
+	}
+}
+
+// A descriptor of no known SSZ type is refused where it is marshaled.
+func TestUnknownTypeMarshal(t *testing.T) {
+	type TestStruct struct {
+		ID uint32
+	}
+
+	type TestContainer struct {
+		Data TestStruct
+	}
+
+	ds := NewDynSsz(nil)
+
+	typeDesc, err := ds.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(TestContainer{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Failed to get type descriptor: %v", err)
+	}
+	typeDesc.ContainerDesc.Fields[0].Type.SszType = ssztypes.SszType(255)
+
+	_, err = ds.MarshalSSZ(&TestContainer{})
+	if !errors.Is(err, sszutils.ErrNotImplemented) || !strings.Contains(err.Error(), "unknown type") {
+		t.Fatalf("err = %v, want the unknown type refusal", err)
+	}
+}
+
+// partialViewCustom is a custom type that serves hashing only, and only under
+// the view partialViewSchema.
+type partialViewCustom struct{ V uint64 }
+
+func (c *partialViewCustom) HashTreeRootWithDynView(view any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	if _, ok := view.(*partialViewSchema); !ok {
+		return nil
+	}
+	return func(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+		hh.PutUint64(c.V)
+		return nil
+	}
+}
+
+type partialViewSchema struct{ V uint64 }
+
+type partialViewHolder struct {
+	N uint64
+	C partialViewCustom
+}
+
+type partialViewHolderSchema struct {
+	N uint64
+	C partialViewSchema `ssz-type:"custom" ssz-size:"8"`
+}
+
+// partialBakedCustom is a custom type with a spec-aware hasher and static
+// methods for everything else.
+type partialBakedCustom struct{ V uint64 }
+
+func (c *partialBakedCustom) SizeSSZ() int { return 8 }
+
+func (c *partialBakedCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(buf, c.V), nil
+}
+
+func (c *partialBakedCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != 8 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.V = binary.LittleEndian.Uint64(buf)
+	return nil
+}
+
+func (c *partialBakedCustom) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, hh sszutils.HashWalker) error {
+	hh.PutUint64(c.V)
+	return nil
+}
+
+type partialBakedHolder struct {
+	N uint64
+	C partialBakedCustom `ssz-type:"custom" ssz-max:"4" dynssz-max:"PARTIAL_BAKED_MAX"`
+}
+
+// A custom type under a view is reached through its view methods only, and
+// one without a view marshaler fails the marshal that reaches it.
+func TestPartialViewCustomMarshal(t *testing.T) {
+	for _, ds := range []*DynSsz{NewDynSsz(nil), NewDynSsz(nil, WithNoDelegation())} {
+		_, err := ds.MarshalSSZ(&partialViewHolder{}, WithViewDescriptor((*partialViewHolderSchema)(nil)))
+		if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialViewCustom has no view marshaler to serve view reflection_test.partialViewSchema") {
+			t.Errorf("view custom type without a view marshaler: err = %v", err)
+		}
+	}
+}
+
+// A static method bakes its size and limit tags in, so it serves a custom
+// type only where the spec resolves them as declared; where it does not, the
+// operation fails.
+func TestPartialCustomStaticMethodsUnderSpec(t *testing.T) {
+	value := &partialBakedHolder{N: 1, C: partialBakedCustom{V: 2}}
+
+	ds := NewDynSsz(map[string]any{"PARTIAL_BAKED_MAX": uint64(4)})
+	data, err := ds.MarshalSSZ(value)
+	if err != nil || !bytes.Equal(data, partialCodecSSZ) {
+		t.Fatalf("spec value as declared: %x, %v", data, err)
+	}
+
+	ds = NewDynSsz(map[string]any{"PARTIAL_BAKED_MAX": uint64(8)})
+	if _, err = ds.HashTreeRoot(value); err != nil {
+		t.Fatalf("spec-aware hasher under a differing spec value: %v", err)
+	}
+	_, err = ds.SizeSSZ(value)
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialBakedCustom has no fastssz or dynssz sizer (a static method is left out") {
+		t.Errorf("static sizer under a differing spec value: err = %v", err)
+	}
+	err = ds.UnmarshalSSZ(&partialBakedHolder{}, partialCodecSSZ)
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialBakedCustom has no fastssz or dynssz unmarshaler (a static method is left out") {
+		t.Errorf("static unmarshaler under a differing spec value: err = %v", err)
+	}
 }

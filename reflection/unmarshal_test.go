@@ -2952,3 +2952,38 @@ func TestUnmarshalByteSliceAllocs(t *testing.T) {
 		t.Errorf("two more byte slices cost %v allocations, want 2", diff)
 	}
 }
+
+// A custom type is unmarshaled through its unmarshaler, and one without an
+// unmarshaler fails the unmarshal that reaches it.
+func TestPartialCustomUnmarshal(t *testing.T) {
+	ds := NewDynSsz(nil)
+
+	var codec partialCodecHolder
+	if err := ds.UnmarshalSSZ(&codec, partialCodecSSZ); err != nil || codec.N != 1 || codec.C.V != 2 {
+		t.Fatalf("custom type with an unmarshaler: %+v, %v", codec, err)
+	}
+	codec = partialCodecHolder{}
+	if err := ds.UnmarshalSSZReader(&codec, bytes.NewReader(partialCodecSSZ), len(partialCodecSSZ)); err != nil || codec.N != 1 || codec.C.V != 2 {
+		t.Fatalf("custom type with an unmarshaler, streamed: %+v, %v", codec, err)
+	}
+
+	err := ds.UnmarshalSSZ(&partialHashHolder{}, partialCodecSSZ)
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "C: ") || !strings.Contains(err.Error(), "partialHashCustom has no fastssz or dynssz unmarshaler") {
+		t.Errorf("custom type without an unmarshaler: err = %v", err)
+	}
+	err = ds.UnmarshalSSZReader(&partialHashHolder{}, bytes.NewReader(partialCodecSSZ), len(partialCodecSSZ))
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "has no fastssz or dynssz unmarshaler") {
+		t.Errorf("custom type without an unmarshaler, streamed: err = %v", err)
+	}
+}
+
+// A custom type under a view without a view unmarshaler fails the unmarshal
+// that reaches it.
+func TestPartialViewCustomUnmarshal(t *testing.T) {
+	for _, ds := range []*DynSsz{NewDynSsz(nil), NewDynSsz(nil, WithNoDelegation())} {
+		err := ds.UnmarshalSSZ(&partialViewHolder{}, make([]byte, 16), WithViewDescriptor((*partialViewHolderSchema)(nil)))
+		if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialViewCustom has no view unmarshaler to serve view") {
+			t.Errorf("view custom type without a view unmarshaler: err = %v", err)
+		}
+	}
+}

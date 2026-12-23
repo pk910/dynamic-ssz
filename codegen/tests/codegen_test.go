@@ -1931,6 +1931,73 @@ func TestCodegenZeroSizeOptionalListElementRejected(t *testing.T) {
 	}
 }
 
+// A static method of a custom type baked the size and limit its tag declares
+// in. Both engines call it while the spec leaves those values alone and
+// refuse it where the spec resolves one of them differently.
+func TestCodegenCustomStaticMethodsUnderDifferingSpec(t *testing.T) {
+	payload := MixedStaticCustomHolder_Payload
+	if _, generated := any(&payload).(sszutils.DynamicMarshaler); !generated {
+		t.Skip("generated code not present")
+	}
+
+	testCodegenPayloadByReflection(t, payload, nil)
+	testCodegenPayloadByReflection(t, payload, map[string]any{"MIXED_CUSTOM_WIDTH": uint64(4), "MIXED_CUSTOM_LIMIT": uint64(8)})
+
+	encoded, err := dynssz.NewDynSsz(nil).MarshalSSZ(&payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	for _, specs := range []map[string]any{{"MIXED_CUSTOM_WIDTH": uint64(8)}, {"MIXED_CUSTOM_LIMIT": uint64(16)}} {
+		genDs := dynssz.NewDynSsz(specs)
+		refDs := dynssz.NewDynSsz(specs, dynssz.WithNoDelegation())
+
+		// The generated methods are called directly: an entry point sizes the
+		// value first, and a size has no error to carry the reason.
+		marshaler, _ := any(&payload).(sszutils.DynamicMarshaler)
+		if _, err := marshaler.MarshalSSZDyn(genDs, nil); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated marshal: err = %v, want the static marshaler refused", specs, err)
+		}
+		encoder, _ := any(&payload).(sszutils.DynamicEncoder)
+		if err := encoder.MarshalSSZEncoder(genDs, sszutils.NewBufferEncoder(nil)); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated encoder: err = %v, want the static marshaler refused", specs, err)
+		}
+		var decoded MixedStaticCustomHolder
+		unmarshaler, _ := any(&decoded).(sszutils.DynamicUnmarshaler)
+		if err := unmarshaler.UnmarshalSSZDyn(genDs, encoded); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated unmarshal: err = %v, want the static unmarshaler refused", specs, err)
+		}
+		decoder, _ := any(&decoded).(sszutils.DynamicDecoder)
+		if err := decoder.UnmarshalSSZDecoder(genDs, sszutils.NewBufferDecoder(encoded)); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated decoder: err = %v, want the static unmarshaler refused", specs, err)
+		}
+		if _, err := genDs.HashTreeRoot(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated hash tree root: err = %v, want the static hasher refused", specs, err)
+		}
+
+		if _, err := refDs.MarshalSSZ(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: reflection marshal: err = %v, want the static marshaler refused", specs, err)
+		}
+		if err := refDs.UnmarshalSSZ(&decoded, encoded); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: reflection unmarshal: err = %v, want the static unmarshaler refused", specs, err)
+		}
+		if _, err := refDs.HashTreeRoot(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: reflection hash tree root: err = %v, want the static hasher refused", specs, err)
+		}
+	}
+
+	// The static sizer is refused with the other static methods; a size has
+	// no error to carry, so the generated sizer reports no size.
+	specs := map[string]any{"MIXED_CUSTOM_LIMIT": uint64(16)}
+	sizer, _ := any(&payload).(sszutils.DynamicSizer)
+	if size := sizer.SizeSSZDyn(dynssz.NewDynSsz(specs)); size >= 0 {
+		t.Errorf("generated size under a differing limit = %d, want none", size)
+	}
+	if _, err := dynssz.NewDynSsz(specs, dynssz.WithNoDelegation()).SizeSSZ(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+		t.Errorf("reflection size under a differing limit: err = %v, want the static sizer refused", err)
+	}
+}
+
 // A custom type whose hash method appends only its packed bytes is padded to
 // a leaf as a field and packed inside lists and vectors, so the holder hashes
 // like its uint16 twin in both engines; a root-level value is padded too.

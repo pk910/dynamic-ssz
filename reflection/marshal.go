@@ -204,7 +204,7 @@ func (ctx *ReflectionCtx) marshalType(sourceType *ssztypes.TypeDescriptor, sourc
 			return err
 		}
 	default:
-		return sszutils.ErrUnknownTypeFn(sourceType)
+		return unservedTypeError(sourceType, opMarshal)
 	}
 
 	return nil
@@ -222,7 +222,10 @@ func (ctx *ReflectionCtx) tryMarshalCompat(sourceType *ssztypes.TypeDescriptor, 
 	useDynamicEncoder := sourceType.SszCompatFlags&ssztypes.SszCompatFlagDynamicEncoder != 0
 	useFastSsz := !ctx.noFastSsz && isFastsszMarshaler && !hasDynamicSpec
 	if !useFastSsz && sourceType.SszType == ssztypes.SszCustomType {
-		useFastSsz = true
+		// A custom type always delegates, to a static marshaler its flags
+		// still carry: one that baked a value the spec resolves differently
+		// is left out of them.
+		useFastSsz = isFastsszMarshaler
 	}
 	// Custom types prefer their spec-aware dynssz methods over fastssz whenever
 	// a dynssz implementation exists, since fastssz bakes in preset values.
@@ -288,8 +291,9 @@ func (ctx *ReflectionCtx) tryMarshalCompat(sourceType *ssztypes.TypeDescriptor, 
 func (ctx *ReflectionCtx) tryMarshalView(sourceType *ssztypes.TypeDescriptor, sourceValue reflect.Value, encoder sszutils.Encoder) (bool, error) {
 	// Under no-delegation the view schema is walked by reflection instead of the
 	// type's own generated view methods, so the differential harness validates
-	// generated view code against the reflection engine.
-	if ctx.noDelegation {
+	// generated view code against the reflection engine. A custom type has no
+	// structure to walk and always delegates.
+	if ctx.noDelegation && sourceType.SszType != ssztypes.SszCustomType {
 		return false, nil
 	}
 	useViewEncoder := sourceType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewEncoder != 0

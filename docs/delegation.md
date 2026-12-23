@@ -144,12 +144,39 @@ they take no spec set, so they reach a custom type through its static surface,
 also when it carries both, and fail when it has none. Its streaming methods
 carry the spec set and follow the rule above.
 
+A custom type need not serve every operation. An operation it has no method
+for fails with `ErrMissingInterface` where it reaches the value, and the
+generator refuses to generate a method that would reach it there. A type that
+is only ever hashed carries a hasher alone, and the types that hold it are
+generated with `skip-marshal`, `skip-unmarshal` and `skip-size`, and with
+`skip-encoder` and `skip-decoder` where streaming is on. The reflection
+engine sizes a variable-size value before it marshals it, so marshaling takes
+the sizer as well as the marshaler. A custom type with no method for any
+operation is refused when it is described.
+
+Under a view whose schema declares another type for it, a custom type is
+reached through its view methods only, whatever it serves without a view, and
+the same rules hold for those: it carries at least one, and an operation it
+has no view method for fails or is refused.
+
+A static method baked its size and limit tags in. Where the spec resolves one
+of them differently, neither engine calls it, and the operation it would have
+served fails with `ErrMissingInterface` like one the type has no method for:
+the reflection engine leaves the method out when it describes the type, and
+generated code compares the resolved value with the declared one ahead of the
+call. A generated sizer has no error to return and reports no size instead.
+Code generated without dynamic expressions takes no spec set outside its
+streaming methods, bakes the declared values in as the static method did, and
+calls it.
+
 A custom type is static with a literal `ssz-size`, with a spec expression, or
 when its annotation declares `ssz-static:"true"`. A width that is not a
 literal is read from the type's sizer on a zero value: by the reflection
 engine when it describes the type, by generated code where it needs the
-width. A static type's size does not depend on its value, so its sizer must
-not either. Such a width never packs.
+width. Under a view that sizer is the view sizer. A static sizer is not asked
+where the spec resolves a size or limit it declares differently. A static
+type's size does not depend on its value, so its sizer must not either. Such
+a width never packs.
 
 The sizer may call back into the instance it is given for other types, the
 way a wrapper sizes its payload with `ds.SizeSSZ(&inner)`: the reflection

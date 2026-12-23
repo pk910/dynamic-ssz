@@ -628,8 +628,10 @@ func ErrUnknownTypeFn(typeName any) error {
 	}
 }
 
-// ErrCustomTypeNotSupportedFn is returned when codegen encounters a
-// custom type that cannot be handled by the code generator.
+// ErrCustomTypeNotSupportedFn is the error of generated code that reaches a
+// custom type with no method for the operation. The generator refuses to
+// generate such code; the function serves generated code that carries the
+// call.
 func ErrCustomTypeNotSupportedFn() error {
 	return &sszError{err: ErrNotImplemented, message: "custom type not supported"}
 }
