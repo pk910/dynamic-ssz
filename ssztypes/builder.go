@@ -671,7 +671,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	}
 
 	if len(maxSizeHints) > 0 {
-		// A numeric zero still means no limit; only "empty" opts into a zero bound.
+		// A numeric zero states no limit: it is the placeholder for a limit
+		// that dynssz-max supplies. Only "empty" declares a limit of zero.
 		if !maxSizeHints[0].NoValue && (maxSizeHints[0].Size > 0 || maxSizeHints[0].Empty) {
 			desc.SszTypeFlags |= SszTypeFlagHasLimit
 			desc.Limit = maxSizeHints[0].Size

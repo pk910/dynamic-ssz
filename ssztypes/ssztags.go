@@ -493,6 +493,8 @@ type SszMaxSizeHint struct {
 	Empty   bool // An explicit zero limit from ssz-max:"empty".
 }
 
+// parseStaticMaxHint reads one dimension of an ssz-max tag: a number, "?" for
+// a dimension that states no limit, or "empty" for a limit of zero.
 func parseStaticMaxHint(value string) (SszMaxSizeHint, error) {
 	value = strings.TrimSpace(value)
 	switch value {
@@ -506,7 +508,14 @@ func parseStaticMaxHint(value string) (SszMaxSizeHint, error) {
 	}
 }
 
-// ValidateEmptyMax checks that an explicit zero limit applies to a list dimension.
+// ValidateEmptyMax checks that every ssz-max:"empty" reaches a list or bitlist
+// dimension. A limit of zero on any other type has nothing to bound, and
+// accepting it would drop the constraint. It is shared by the reflection type
+// cache and the code generator's parser so both read the same tags the same
+// way.
+//
+// Only the dimension being built is settled here: a type that has an element
+// leaves the following dimensions to the element's own descriptor.
 func ValidateEmptyMax(typ SszType, sizeHints []SszSizeHint, maxSizeHints []SszMaxSizeHint) error {
 	if len(maxSizeHints) == 0 {
 		return nil
@@ -523,20 +532,18 @@ func ValidateEmptyMax(typ SszType, sizeHints []SszSizeHint, maxSizeHints []SszMa
 				}
 			}
 		}
-		hint := maxSizeHints[0]
-		if !hint.Empty {
+		if !maxSizeHints[0].Empty {
 			return nil
 		}
 		if len(sizeHints) > 0 && sizeHints[0] != (SszSizeHint{Dynamic: true}) {
 			return sszutils.NewSszError(sszutils.ErrInvalidTag, `ssz-max:"empty" cannot be combined with a concrete size in the same dimension`)
 		}
-		if hint.NoValue || hint.Size != 0 || hint.Expr != "" {
-			return sszutils.NewSszError(sszutils.ErrInvalidTag, `ssz-max:"empty" cannot be combined with another limit in the same dimension`)
-		}
 		return nil
 	case SszVectorType, SszBitvectorType, SszOptionalType:
 		// The element will validate the remaining dimensions.
 		maxSizeHints = maxSizeHints[:1]
+	default:
+		// No other type has a capacity or an element to pass a limit on to.
 	}
 	for _, hint := range maxSizeHints {
 		if hint.Empty {

@@ -176,8 +176,8 @@ without a `dynssz-max`.
 Use `ssz-max:"empty"` for a list or bitlist that must have zero elements.
 This also works for progressive lists and bitlists. The field stays
 variable-size, and an empty value keeps its wire encoding. Do not declare
-a concrete size or `dynssz-max` for the same dimension. `ssz-max:"0"` still
-means no limit.
+a concrete size or `dynssz-max` for the same dimension. `ssz-max:"0"` is the
+placeholder described above and states no limit.
 
 Writing `?` is often the only way to reach a dimension further in, because the
 tags are positional. A dimension whose length comes from its Go type has to be

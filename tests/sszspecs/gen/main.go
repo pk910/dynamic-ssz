@@ -46,10 +46,6 @@ const (
 // declaration cannot reach the library at all.
 var errInexpressible = errors.New("inexpressible")
 
-// errUnsupported marks a legal declaration the library has no spelling for.
-// The test lists every vector that carries one instead of running it.
-var errUnsupported = errors.New("unsupported")
-
 type indexFile struct {
 	Cases []indexCase `json:"cases"`
 }
@@ -107,7 +103,6 @@ func run(fixtures, out string) error {
 	legal := newEmitter(legalPrefix)
 	illegal := newEmitter("X")
 	registry := make(map[string]string, 256)
-	unsupported := make(map[string]string, 16)
 	illegalRegistry := make(map[string]string, 32)
 	inexpressible := make(map[string]string, 32)
 
@@ -122,15 +117,11 @@ func run(fixtures, out string) error {
 			}
 
 			goType, emitErr := legal.emit(desc)
-
-			switch {
-			case errors.Is(emitErr, errUnsupported):
-				unsupported[key] = emitErr.Error()
-			case emitErr != nil:
+			if emitErr != nil {
 				return fmt.Errorf("%s: %w", c.ID, emitErr)
-			default:
-				registry[key] = goType
 			}
+
+			registry[key] = goType
 		case "ssz_type_rejection":
 			desc, _, readErr := readDescriptor(filepath.Join(fixtures, c.Path))
 			if readErr != nil {
@@ -153,7 +144,7 @@ func run(fixtures, out string) error {
 		}
 	}
 
-	if err := writeTypes(filepath.Join(out, typesFile), legal, registry, unsupported); err != nil {
+	if err := writeTypes(filepath.Join(out, typesFile), legal, registry); err != nil {
 		return err
 	}
 
@@ -321,10 +312,10 @@ func (e *emitter) declareList(key string, d *descriptor.Descriptor, underlying, 
 	}
 
 	switch {
-	case d.Limit != nil && *d.Limit == 0 && e.prefix == legalPrefix:
-		// The library reads a limit of zero as "no limit stated", so a list
-		// that can hold nothing has no spelling in it.
-		return "", fmt.Errorf("%w: a %s with a capacity of zero", errUnsupported, d.Kind)
+	case d.Limit != nil && *d.Limit == 0:
+		// The library reads a numeric limit of zero as "no limit stated"; a
+		// list that can hold nothing is spelled with the keyword.
+		tags = append(tags, `ssz-max:"empty"`)
 	case d.Limit != nil:
 		tags = append(tags, fmt.Sprintf(`ssz-max:"%d"`, *d.Limit))
 	case bounded:
@@ -482,7 +473,7 @@ func header(e *emitter, extraImports ...string) string {
 	return b.String()
 }
 
-func writeTypes(path string, e *emitter, registry, unsupported map[string]string) error {
+func writeTypes(path string, e *emitter, registry map[string]string) error {
 	var b strings.Builder
 
 	b.WriteString(header(e))
@@ -491,10 +482,6 @@ func writeTypes(path string, e *emitter, registry, unsupported map[string]string
 
 	for _, key := range sortedKeys(registry) {
 		fmt.Fprintf(&b, "\tvectorTypes[%q] = func() any { return new(%s) }\n", key, registry[key])
-	}
-
-	for _, key := range sortedKeys(unsupported) {
-		fmt.Fprintf(&b, "\tunsupportedTypes[%q] = %q\n", key, unsupported[key])
 	}
 
 	b.WriteString("}\n")

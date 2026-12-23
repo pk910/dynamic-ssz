@@ -54,9 +54,6 @@ Every case runs on both engines. The test ends with a tally per format, and
 each case that is not a plain pass falls into one of these groups:
 
 - **Feature not in the library.** The two formats above.
-- **Type not emitted by this harness.** The fixture generator skips lists,
-  byte lists and bitlists with a capacity of zero. Outside this harness,
-  `ssz-max:"empty"` expresses those bounds; `ssz-max:"0"` still means no limit.
 - **Illegal type not expressible in Go.** Declarations such as a 24-bit
   integer or a progressive container layout that ends on a gap. Go has no
   spelling for them, so they cannot reach the library.
