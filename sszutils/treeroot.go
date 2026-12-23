@@ -115,3 +115,55 @@ func HashUint64Slice[T ~uint64](hh HashWalker, s []T) {
 	}
 	hh.Append(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), len(s)*8))
 }
+
+// ParallelWalkMin is the element count from which the elements of a list are
+// offered to the walker for a parallel walk.
+const ParallelWalkMin = 4096
+
+// RangeHasher hashes ranges of the elements of one list for a parallel walk:
+// the elements [from, to) into hh. data and walk are what the walk was
+// started with.
+type RangeHasher interface {
+	HashRange(hh HashWalker, data unsafe.Pointer, walk any, from, to int) error
+}
+
+// ParallelWalker is an optional capability of a HashWalker: hashing the n
+// elements of the innermost open scope on several goroutines. Each element
+// leaves exactly one chunk in the scope. ranges hashes a range of them into
+// the walker it is called with, from several goroutines at once, each with a
+// walker of its own, and only reads the value. data and walk are handed back
+// to it with every call and are kept until the walk returns.
+type ParallelWalker interface {
+	WalkParallel(n int, data unsafe.Pointer, walk any, ranges RangeHasher) error
+}
+
+// sliceRanges is the RangeHasher of a slice of type S and a function that
+// hashes a range of it: data is the first element and walk the function.
+type sliceRanges[S ~[]E, E any] struct{}
+
+func (sliceRanges[S, E]) HashRange(hh HashWalker, data unsafe.Pointer, walk any, from, to int) error {
+	fn, ok := walk.(func(HashWalker, S, int, int) error)
+	if !ok {
+		return NewSszErrorf(ErrTypeMismatch, "parallel walk of %T with %T", S(nil), walk)
+	}
+
+	return fn(hh, S(unsafe.Slice((*E)(data), to)), from, to)
+}
+
+// WalkElements hashes the elements of the list s into the innermost open
+// scope of hh, each of which leaves exactly one chunk in it, by calling walk
+// for ranges of them. A list of ParallelWalkMin elements or more goes to the
+// parallel walk of a walker that has one; otherwise walk is called once, for
+// all elements, with hh.
+//
+// walk is called from several goroutines and should capture nothing: a
+// function literal without captured variables is not allocated.
+func WalkElements[S ~[]E, E any](hh HashWalker, s S, walk func(hh HashWalker, s S, from, to int) error) error {
+	if len(s) >= ParallelWalkMin {
+		if pw, ok := hh.(ParallelWalker); ok {
+			return pw.WalkParallel(len(s), unsafe.Pointer(unsafe.SliceData(s)), walk, sliceRanges[S, E]{})
+		}
+	}
+
+	return walk(hh, s, 0, len(s))
+}

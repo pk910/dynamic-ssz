@@ -192,6 +192,57 @@ func TestReflectFrontendBulkByteElems(t *testing.T) {
 	}
 }
 
+type walkedElem struct {
+	A uint64
+	B [32]byte
+}
+
+type walkedHolder struct {
+	Long   []*walkedElem   `ssz-max:"1048576"`
+	Short  []*walkedElem   `ssz-max:"16"`
+	Packed []uint32        `ssz-max:"1048576"`
+	Nested [][]*walkedElem `ssz-max:"8192,8192"`
+	Bound  []*walkedElem   `ssz-max:"1048576" dynssz-max:"WALK_MAX"`
+	Sized  [][]uint16      `ssz-size:"?,4" ssz-max:"8192" dynssz-size:"?,WALK_LEN"`
+	Prog   []*walkedElem   `ssz-type:"progressive-list"`
+}
+
+// A list of elements that are one chunk each and can grow long is hashed
+// through sszutils.WalkElements with a function literal that takes the list
+// and captures nothing: binary and progressive, also when its limit is a spec
+// value. A short list, a packed one, a list inside the loop of another and
+// one whose elements need a spec value keep their loop.
+func TestGenerateParallelWalk(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_test.go", WithReflectType(reflect.TypeFor[walkedHolder]()))
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+
+	const elems = "if err := sszutils.WalkElements(hh, t, func(hh sszutils.HashWalker, t []*walkedElem, from, to int) error {\n"
+	if n := strings.Count(code, elems); n != 3 {
+		t.Errorf("%d lists of elements are walked through WalkElements, want 3 (Long, Bound, Prog)", n)
+	}
+	const nested = "if err := sszutils.WalkElements(hh, t, func(hh sszutils.HashWalker, t [][]*walkedElem, from, to int) error {\n"
+	if n := strings.Count(code, nested); n != 1 {
+		t.Errorf("%d lists of lists are walked through WalkElements, want 1 (Nested)", n)
+	}
+	if n := strings.Count(code, "sszutils.WalkElements("); n != 4 {
+		t.Errorf("%d lists are walked through WalkElements, want 4", n)
+	}
+	for _, want := range []string{
+		"for idx1 := from; idx1 < to; idx1++ {\n",
+		"for idx2 := range len(t) {\n",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code lacks %q", want)
+		}
+	}
+}
+
 // checkedKey and checkedNum have their own SSZ methods, which refuse a zero
 // value.
 type checkedKey [48]byte

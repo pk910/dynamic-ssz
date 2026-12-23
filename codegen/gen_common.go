@@ -282,9 +282,11 @@ type staticSizeVarGenerator struct {
 	typePrinter      *TypePrinter
 	options          *CodeGeneratorOptions
 	exprVarGenerator *exprVarGenerator
-	codeBuf          *strings.Builder
-	varMap           map[[32]byte]string
-	varCounter       int
+	// used is set when a size variable is asked for.
+	used       bool
+	codeBuf    *strings.Builder
+	varMap     map[[32]byte]string
+	varCounter int
 	// retVars is the return statement's value list where this prelude is
 	// placed; empty means the expression generator's, which is the enclosing
 	// method's. A size closure returning an int sets "0".
@@ -352,6 +354,7 @@ func (g *staticSizeVarGenerator) appendVectorLenBound(lenVar, elemBytes, expr st
 
 // getStaticSizeVar generates a variable name for cached static size calculations.
 func (g *staticSizeVarGenerator) getStaticSizeVar(desc *ssztypes.TypeDescriptor) (string, error) {
+	g.used = true
 	descCopy := *desc
 	descCopy.GoTypeFlags &= ^ssztypes.GoTypeFlagIsPointer
 

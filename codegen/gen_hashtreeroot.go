@@ -6,6 +6,7 @@ package codegen
 
 import (
 	"fmt"
+	"go/token"
 	"reflect"
 	"slices"
 	"strings"
@@ -1044,21 +1045,57 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 			// Hash all elements
 			addVlen()
 
+			outermost := ctx.indexCounter == 0
 			indexVar, indexDefer := ctx.getIndexVar()
 			defer indexDefer()
 
-			ctx.appendCode(indent, "for %s := range len(%s) {\n", indexVar, getValueVar(true, ""))
+			// The loop is emitted aside: whether it is offered for a parallel
+			// walk depends on what its body turns out to need.
+			out := ctx.appendCode
+			usedDynSpecs, usedExprs, usedSizes := ctx.usedDynSpecs, ctx.exprVars.used, ctx.staticSizeVars.used
+			ctx.usedDynSpecs, ctx.exprVars.used, ctx.staticSizeVars.used = false, false, false
+			var body strings.Builder
+			ctx.appendCode = func(indent int, code string, args ...any) {
+				appendCode(&body, indent, code, args...)
+			}
 			valVar := "t"
 			if ctx.isInlineable(desc.ElemDesc) {
 				valVar = fmt.Sprintf("%s[%s]", getValueVar(false, ""), indexVar)
 			} else {
 				ctx.appendCode(indent, "\tt := %s[%s]\n", getValueVar(false, ctx.getPtrPrefix(desc.ElemDesc, "&")), indexVar)
 			}
-			if err := ctx.hashType(desc.ElemDesc, valVar, typePath.append("[%d]", indexVar), indent+1, false, packed); err != nil {
+			err := ctx.hashType(desc.ElemDesc, valVar, typePath.append("[%d]", indexVar), indent+1, false, packed)
+			ctx.appendCode(indent, "\tif (%s+1)%%256 == 0 {\n\t\thh.Collapse()\n\t}\n", indexVar)
+			ctx.appendCode = out
+			selfContained := !ctx.usedDynSpecs && !ctx.exprVars.used && !ctx.staticSizeVars.used
+			ctx.usedDynSpecs = ctx.usedDynSpecs || usedDynSpecs
+			ctx.exprVars.used = ctx.exprVars.used || usedExprs
+			ctx.staticSizeVars.used = ctx.staticSizeVars.used || usedSizes
+			if err != nil {
 				return err
 			}
-			ctx.appendCode(indent, "\tif (%s+1)%%256 == 0 {\n\t\thh.Collapse()\n\t}\n", indexVar)
-			ctx.appendCode(indent, "}\n")
+
+			// A list of elements that are one chunk each, which can grow
+			// long, is walked through sszutils.WalkElements: a walker that
+			// supports it hashes ranges of the elements on several
+			// goroutines, each into the walker the range is called with.
+			// The function literal has to capture nothing, which keeps it
+			// from being allocated: the list is passed to it, and a loop
+			// whose body needs a spec value, the depth of a recursive walk
+			// or the index of an enclosing loop is emitted in place.
+			if !packed && selfContained && !ctx.depthAware && outermost && token.IsIdentifier(valueVar) &&
+				(desc.Limit == 0 || desc.Limit >= sszutils.ParallelWalkMin) {
+				ctx.appendCode(indent, "if err := sszutils.WalkElements(hh, %s, func(hh sszutils.HashWalker, %s %s, from, to int) error {\n", valueVar, valueVar, ctx.typePrinter.InnerTypeString(desc))
+				ctx.appendCode(indent+1, "for %s := from; %s < to; %s++ {\n", indexVar, indexVar, indexVar)
+				ctx.appendCode(0, "%s", body.String())
+				ctx.appendCode(indent+1, "}\n")
+				ctx.appendCode(indent+1, "return nil\n")
+				ctx.appendCode(indent, "}); err != nil {\n\treturn err\n}\n")
+			} else {
+				ctx.appendCode(indent, "for %s := range len(%s) {\n", indexVar, getValueVar(true, ""))
+				ctx.appendCode(0, "%s", body.String())
+				ctx.appendCode(indent, "}\n")
+			}
 		}
 	}
 

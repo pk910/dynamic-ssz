@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -827,79 +828,6 @@ func TestHasherGetDepth(t *testing.T) {
 	}
 }
 
-func TestHasherMerkleizeImpl(t *testing.T) {
-	h := NewHasher()
-
-	// Test with empty input
-	dst := make([]byte, 0, 32)
-	result := h.merkleizeImpl(dst, []byte{}, 0)
-
-	if len(result) != 32 {
-		t.Errorf("expected 32 bytes for empty input, got %d", len(result))
-	}
-
-	// Test with single chunk
-	input := make([]byte, 32)
-	for i := range input {
-		input[i] = byte(i)
-	}
-
-	result = h.merkleizeImpl(dst[:0], input, 1)
-	if len(result) != 32 {
-		t.Errorf("expected 32 bytes for single chunk, got %d", len(result))
-	}
-
-	if !bytes.Equal(result, input) {
-		t.Error("single chunk should return input unchanged")
-	}
-
-	// Test with limit=1 but count=0 (should return zero bytes)
-	result = h.merkleizeImpl(dst[:0], []byte{}, 1)
-	expectedZero := make([]byte, 32)
-	if !bytes.Equal(result, expectedZero) {
-		t.Error("limit=1 with count=0 should return zero bytes")
-	}
-
-	// Test with multiple chunks to cover all merkleization paths
-	input64 := make([]byte, 64) // Two chunks
-	for i := range input64 {
-		input64[i] = byte(i)
-	}
-	result = h.merkleizeImpl(dst[:0], input64, 2)
-	if len(result) != 32 {
-		t.Errorf("expected 32 bytes for two chunks, got %d", len(result))
-	}
-
-	// Test with larger input to cover deeper merkleization
-	input128 := make([]byte, 128) // Four chunks
-	for i := range input128 {
-		input128[i] = byte(i)
-	}
-	result = h.merkleizeImpl(dst[:0], input128, 4)
-	if len(result) != 32 {
-		t.Errorf("expected 32 bytes for four chunks, got %d", len(result))
-	}
-
-	// A limit below the actual chunk count overflows the type it declares. The
-	// tree keeps the depth the limit asks for, so the surplus chunks fall
-	// outside it and the root is the one the chunks that fit produce -- what
-	// fastssz returns for the same call, rather than a panic or a deeper tree.
-	twoChunks := make([]byte, 64)
-	twoChunks[0], twoChunks[32] = 1, 2
-	over := h.merkleizeImpl(dst[:0], twoChunks, 1) // 2 chunks, limit 1
-	if len(over) != 32 {
-		t.Errorf("expected 32 bytes when limit is below count, got %d", len(over))
-	}
-	fits := h.merkleizeImpl(make([]byte, 0, 32), twoChunks[:32], 1)
-	if !bytes.Equal(over, fits) {
-		t.Error("an over-capacity list should hash as the chunks that fit")
-	}
-	deeper := h.merkleizeImpl(make([]byte, 0, 32), twoChunks, 2)
-	if bytes.Equal(over, deeper) {
-		t.Error("an over-capacity list must not grow the tree to fit")
-	}
-}
-
 func TestHasherMerkleizeProgressive(t *testing.T) {
 	h := NewHasher()
 
@@ -946,44 +874,6 @@ func TestHasherMerkleizeProgressiveWithActiveFields(t *testing.T) {
 	// Should result in 32 bytes (progressive merkle root with active fields)
 	if len(h.buf) != 32 {
 		t.Errorf("expected 32 bytes after progressive merkleization with active fields, got %d", len(h.buf))
-	}
-}
-
-func TestHasherMerkleizeProgressiveImpl(t *testing.T) {
-	h := NewHasher()
-
-	// Empty input yields zero_node(0): exactly one 32-byte zero chunk, so a
-	// parent scope sees a single root chunk instead of 32 bogus zero chunks.
-	dst := make([]byte, 0)
-	result := h.merkleizeProgressiveImpl(dst, []byte{}, 0)
-
-	if len(result) != 32 {
-		t.Errorf("expected a single 32-byte zero chunk for empty input, got %d bytes", len(result))
-	}
-
-	// Verify it's all zeros
-	for i, b := range result {
-		if b != 0 {
-			t.Errorf("expected all zeros, got non-zero byte %d at position %d", b, i)
-		}
-	}
-
-	// Test with single chunk
-	input := make([]byte, 32)
-	for i := range input {
-		input[i] = byte(i)
-	}
-
-	result = h.merkleizeProgressiveImpl(make([]byte, 0), input, 0)
-	if len(result) != 32 {
-		t.Errorf("expected 32 bytes for single chunk, got %d", len(result))
-	}
-
-	// Test with multiple chunks
-	input = make([]byte, 96) // Three chunks
-	result = h.merkleizeProgressiveImpl(make([]byte, 0), input, 0)
-	if len(result) != 32 {
-		t.Errorf("expected 32 bytes for multiple chunks, got %d", len(result))
 	}
 }
 
@@ -1415,135 +1305,6 @@ func TestCollapseAllDepthsRootMove(t *testing.T) {
 	}
 }
 
-func TestCollapseAllDepthsEmptyCounts(t *testing.T) {
-	h := FastHasherPool.Get()
-	defer FastHasherPool.Put(h)
-
-	// Call collapseAllDepths with an empty region (bufIdx == bufEnd)
-	// so syncCollapseStateWithEnd finds zero chunks, exercising the
-	// lowestDepth < 0 safety break. bufEnd must be >= 32 so the
-	// post-loop root-move check doesn't underflow.
-	h.buf = make([]byte, 64, 128)
-	layer := &treeLayer{
-		bufIdx:   32,
-		maxDepth: 0,
-		counts:   [maxTreeDepth]uint32{},
-	}
-	h.collapseAllDepths(layer, 32, 32, 0)
-}
-
-func TestCollapseAllDepthsRootNotAtIndx(t *testing.T) {
-	h := FastHasherPool.Get()
-	defer FastHasherPool.Put(h)
-
-	// Mixed-depth data where the root ends up at a position different from indx.
-	// With indx offset and limit-based expansion, the final root position
-	// after collapse and depth expansion differs from indx.
-	indx := 32
-	h.buf = make([]byte, 32+3*32, 32+6*32)
-	for i := range h.buf {
-		h.buf[i] = byte(i)
-	}
-
-	layer := &treeLayer{
-		bufIdx:    indx,
-		collapsed: true,
-		maxDepth:  1,
-		counts:    [maxTreeDepth]uint32{1, 1},
-	}
-	h.collapseAllDepths(layer, indx, indx+3*32, 16)
-}
-
-func TestMaybeCollapseProgressiveConsumedZero(t *testing.T) {
-	h := FastHasherPool.Get()
-	defer FastHasherPool.Put(h)
-
-	// Craft a state where leafCount >= baseSize but consuming any single
-	// chunk would exceed baseSize, so consumed stays 0 (safety break).
-	// counts[20] = 1 represents 2^20 leaves. baseSize at level 0 = 1.
-	// A d20 chunk has 2^20 > 1 leaves, so it can't be consumed.
-	// Use collapsed=true so syncCollapseState preserves our crafted counts
-	// (the else branch would reinitialize from the buffer).
-	h.buf = make([]byte, 32, 128)
-
-	layer := h.pushLayer()
-	layer.bufIdx = 0
-	layer.incremental = true
-	layer.progressive = true
-	layer.collapsed = true
-	layer.counts = [maxTreeDepth]uint32{}
-	layer.counts[20] = 1
-	layer.maxDepth = 20
-	layer.progressiveCount = 0
-	layer.progressiveLevel = 0
-
-	h.maybeCollapseProgressive(layer)
-}
-
-func TestProgressiveRemainderOddHighDepth(t *testing.T) {
-	h := FastHasherPool.Get()
-	defer FastHasherPool.Put(h)
-
-	// Exercise the `d > newMaxDepth` branch in the progressive remainder
-	// compaction. We need a remainder where the ONLY data is a single chunk
-	// at depth > 0 (so pairs=0, odd=1, and d > newMaxDepth which starts at 0).
-	//
-	// Set up: progressive layer at level 1 (baseSize=4), with collapsed=true
-	// and counts = [0, 1, 1]. leafCount = 2+4 = 6 >= 4.
-	// Finalization consumes 1 d2 chunk (4 leaves), leaving [0, 1].
-	// Remainder compaction: d=1, n=1, pairs=0, odd=1. d(1) > newMaxDepth(0) = true.
-	h.buf = make([]byte, 3*32, 256)
-	for i := range h.buf {
-		h.buf[i] = byte(i)
-	}
-
-	layer := h.pushLayer()
-	layer.bufIdx = 0
-	layer.incremental = true
-	layer.progressive = true
-	layer.collapsed = true
-	layer.counts = [maxTreeDepth]uint32{0, 1, 1}
-	layer.maxDepth = 2
-	layer.progressiveCount = 0
-	layer.progressiveLevel = 1
-
-	h.maybeCollapseProgressive(layer)
-}
-
-func TestMerkleizeProgressiveImplNonAlignedLeft(t *testing.T) {
-	h := FastHasherPool.Get()
-	defer FastHasherPool.Put(h)
-
-	// Input shorter than 32 bytes: left chunks get the full input
-	// which is not 32-byte-aligned, exercising the left padding guard.
-	input := make([]byte, 20)
-	for i := range input {
-		input[i] = byte(i + 1)
-	}
-
-	result := h.merkleizeProgressiveImpl(input[:0], input, 0)
-	if len(result) != 32 {
-		t.Errorf("expected 32-byte root, got %d", len(result))
-	}
-}
-
-func TestMerkleizeProgressiveImplNonAlignedRight(t *testing.T) {
-	h := FastHasherPool.Get()
-	defer FastHasherPool.Put(h)
-
-	// Input > 32 bytes where the right portion is not 32-byte-aligned,
-	// exercising the right chunk padding guard.
-	input := make([]byte, 50)
-	for i := range input {
-		input[i] = byte(i + 1)
-	}
-
-	result := h.merkleizeProgressiveImpl(input[:0], input, 0)
-	if len(result) != 32 {
-		t.Errorf("expected 32-byte root, got %d", len(result))
-	}
-}
-
 func TestMerkleizeProgressiveImplTmpBelow32(t *testing.T) {
 	h := FastHasherPool.Get()
 	defer FastHasherPool.Put(h)
@@ -1721,23 +1482,6 @@ func TestDeferWideFieldElement(t *testing.T) {
 	}
 }
 
-// TestFlushPendingNoPending covers the defensive no-op path of flushPending: when
-// a layer has no deferred subtrees it must leave the buffer untouched. Callers
-// normally guard this with `pendCount > 0`, so this exercises it directly.
-func TestFlushPendingNoPending(t *testing.T) {
-	h := newH()
-	h.PutUint64(7)
-	h.PutUint64(8)
-	before := h.CurrentIndex()
-
-	var layer treeLayer // pendCount == 0
-	h.flushPending(&layer, false)
-
-	if h.CurrentIndex() != before {
-		t.Fatalf("flushPending with no pending changed the buffer: %d != %d", h.CurrentIndex(), before)
-	}
-}
-
 // TestDeferProgressiveNoMixin checks that deferred composite elements under a
 // progressive scope finalized via MerkleizeProgressive (no length mixin) reduce
 // to the same root as pre-reduced element roots — exercising the flushPending
@@ -1855,11 +1599,14 @@ func TestGetDepthOverflow(t *testing.T) {
 	// A MaxUint64 limit must not index past the zeroHashes array.
 	defer func() {
 		if r := recover(); r != nil {
-			t.Fatalf("merkleizeImpl panicked on MaxUint64 limit: %v", r)
+			t.Fatalf("a MaxUint64 limit panicked: %v", r)
 		}
 	}()
-	if res := h.merkleizeImpl(make([]byte, 0, 32), make([]byte, 32), maxU); len(res) != 32 {
-		t.Errorf("merkleizeImpl returned %d bytes, want 32", len(res))
+	idx := h.Index()
+	h.Append(make([]byte, 32))
+	h.MerkleizeWithMixin(idx, 1, maxU)
+	if res := h.Hash(); len(res) != 32 {
+		t.Errorf("the root is %d bytes, want 32", len(res))
 	}
 }
 
@@ -2336,8 +2083,8 @@ func TestHashRootReportsHashFnError(t *testing.T) {
 	}
 }
 
-// Hash performs the pending reduction, so HashErr is nil before it and reports
-// a refusal after, and the bytes it returned are then not the root.
+// Hash performs the pending reduction, so HashErr reports a refusal after it,
+// and the bytes it returned are then not the root.
 func TestHashReportsARefusalNoEarlierCallCould(t *testing.T) {
 	refused := errors.New("hash backend unavailable")
 	good := NativeHashWrapperFactory(sha256.New)
@@ -2368,9 +2115,6 @@ func TestHashReportsARefusalNoEarlierCallCould(t *testing.T) {
 	hh.Reset()
 	refuse = true
 	fill()
-	if err := hh.HashErr(); err != nil {
-		t.Fatalf("HashErr before Hash = %v, want nil", err)
-	}
 	got := bytes.Clone(hh.Hash())
 	if err := hh.HashErr(); !errors.Is(err, refused) {
 		t.Errorf("HashErr after Hash = %v, want the refusal", err)
@@ -2626,7 +2370,7 @@ func TestHasherSmallReductions(t *testing.T) {
 				if gotRoot != wantRoot {
 					t.Fatalf("root %x != root of the reduced values %x", gotRoot, wantRoot)
 				}
-				if got.queuedEnd != 0 || len(got.queued.small[0].off)+len(got.queued.small[1].off) != 0 {
+				if got.set.levels != 0 || len(got.holes) != 0 {
 					t.Fatalf("small reductions left queued after HashRoot")
 				}
 			})
@@ -2672,7 +2416,7 @@ func TestHasherSmallReductionHashError(t *testing.T) {
 	hh.PutBytes(smallValue(0, 0, 48))
 	fail = false
 	hh.Reset()
-	if hh.queuedEnd != 0 || len(hh.queued.small[0].off) != 0 {
+	if hh.set.levels != 0 || len(hh.holes) != 0 {
 		t.Fatalf("Reset left a small reduction queued")
 	}
 
@@ -2806,7 +2550,7 @@ func TestHasherUint64SlicePieces(t *testing.T) { //nolint:paralleltest // async 
 		if got := root(async, true); got != want {
 			t.Errorf("%d values: async root in pieces %x, want %x", n, got, want)
 		}
-		if n > step && cap(async.buf) > 2*asyncSpareSize {
+		if n > step && cap(async.buf) > 2*asyncBufSize {
 			t.Errorf("%d values: the hasher's array grew to %d bytes", n, cap(async.buf))
 		}
 
@@ -3004,7 +2748,7 @@ func TestHasherListClimbs(t *testing.T) {
 				if got := walk(counting, true); got != want {
 					t.Fatalf("root %x, want %x", got, want)
 				}
-				if counting.queuedEnd != 0 || len(counting.queued.climbs.off) != 0 {
+				if counting.set.levels != 0 || len(counting.holes) != 0 {
 					t.Fatalf("climbs left queued after HashRoot")
 				}
 				// With lists that have no chunks of their own to reduce, what
@@ -3124,122 +2868,6 @@ func TestHasherListClimbsErrorAndAllocs(t *testing.T) {
 	fail = true
 	if err := drive(); !errors.Is(err, errBackend) {
 		t.Fatalf("HashRoot err = %v, want %v", err, errBackend)
-	}
-}
-
-// The queues of a deferred answer for their holes on their own: whether one
-// reaches across the end of a region, which entries a region takes, and where
-// the holes behind a shrunk run end up.
-func TestDeferredHoles(t *testing.T) {
-	node := func(v byte) []byte { return bytes.Repeat([]byte{v}, 32) }
-
-	var small deferred
-	small.small[0].in = make([]byte, 64)
-	small.small[0].off = []int{16} // a hole at 16..48, as a value in a packed scope leaves
-	if !small.across(0, 32, 32) {
-		t.Error("a small value's hole across the end of a region went unnoticed")
-	}
-	if small.across(64, 128, 32) {
-		t.Error("a hole in front of a region counted as reaching across it")
-	}
-
-	var climbs deferred
-	climbs.climbs.node = node(1)
-	climbs.climbs.off = []int{16}
-	climbs.climbs.meta = []climbMeta{{num: 1}}
-	if !climbs.across(32, 64, 32) {
-		t.Error("a list root's hole across the start of a region went unnoticed")
-	}
-
-	// Three list roots, of which a region takes the middle one.
-	var d, job deferred
-	for i, off := range []int{0, 64, 128} {
-		d.climbs.node = append(d.climbs.node, node(byte(i+1))...)
-		d.climbs.off = append(d.climbs.off, off)
-		d.climbs.meta = append(d.climbs.meta, climbMeta{num: uint64(i + 1), level: uint8(i), depth: 9})
-	}
-	if left := d.carry(&job, 64, 96, 32); left != 160 {
-		t.Errorf("highest hole left ends at %d, want 160", left)
-	}
-	if len(job.climbs.off) != 1 || job.climbs.off[0] != 64 || job.climbs.meta[0].num != 2 || !bytes.Equal(job.climbs.node, node(2)) {
-		t.Errorf("the region took %v %v %x, want the entry at 64", job.climbs.off, job.climbs.meta, job.climbs.node)
-	}
-	if len(d.climbs.off) != 2 || d.climbs.off[0] != 0 || d.climbs.off[1] != 128 ||
-		d.climbs.meta[1].num != 3 || !bytes.Equal(d.climbs.node, append(node(1), node(3)...)) {
-		t.Errorf("left behind %v %v %x, want the entries at 0 and 128", d.climbs.off, d.climbs.meta, d.climbs.node)
-	}
-
-	d.shift(100, 32)
-	if d.climbs.off[0] != 0 || d.climbs.off[1] != 96 {
-		t.Errorf("holes after a shift at %v, want 0 and 96", d.climbs.off)
-	}
-
-	// A region that holds every list root takes the queue as it is.
-	var whole deferred
-	if left := d.carry(&whole, 0, 128, 32); left != 0 {
-		t.Errorf("highest hole left ends at %d, want none", left)
-	}
-	if len(whole.climbs.off) != 2 || len(d.climbs.off) != 0 {
-		t.Errorf("the region took %v and left %v, want both entries taken", whole.climbs.off, d.climbs.off)
-	}
-}
-
-// A hash function that fails while lists climb is reported by the climb at
-// every step it can fail in: the length of a list on its own, a level of
-// lists that end at different depths, and the lengths of a run.
-func TestClimbQueueHashError(t *testing.T) {
-	errBackend := errors.New("hash backend unavailable")
-	fail := func(dst, src []byte) error { return errBackend }
-	zero := NewHasher().zero
-
-	queue := func(metas ...climbMeta) *climbQueue {
-		q := &climbQueue{}
-		for i, m := range metas {
-			q.node = append(q.node, bytes.Repeat([]byte{byte(i + 1)}, 32)...)
-			q.off = append(q.off, i*32)
-			q.meta = append(q.meta, m)
-		}
-		return q
-	}
-	for name, q := range map[string]*climbQueue{
-		"length of a list alone":     queue(climbMeta{num: 1, level: 3, depth: 3}),
-		"level of mixed depths":      queue(climbMeta{num: 1, level: 0, depth: 2}, climbMeta{num: 2, level: 0, depth: 5}),
-		"lengths of a run of lists":  queue(climbMeta{num: 1, level: 4, depth: 4}, climbMeta{num: 2, level: 4, depth: 4}),
-		"level of lists of one type": queue(climbMeta{num: 1, level: 0, depth: 4}, climbMeta{num: 2, level: 1, depth: 4}),
-	} {
-		if err := q.reduce(fail, zero); !errors.Is(err, errBackend) {
-			t.Errorf("%s: err = %v, want %v", name, err, errBackend)
-		}
-	}
-
-	// Lists queued together have the roots they have alone, whether they end
-	// at different depths or have nothing to climb at all.
-	for name, metas := range map[string][]climbMeta{
-		"mixed depths": {
-			{num: 7, level: 0, depth: 2}, {num: 9, level: 1, depth: 5}, {num: 4, level: 3, depth: 3},
-		},
-		"nothing to climb": {
-			{num: 7, level: 0, depth: 0}, {num: 9, level: 0, depth: 0}, {num: 4, level: 3, depth: 3},
-		},
-	} {
-		run := queue(metas...)
-		want := make([][]byte, len(metas))
-		for i, m := range metas {
-			alone := queue(m)
-			copy(alone.node, run.node[i*32:i*32+32])
-			if err := alone.reduce(hashtree.HashByteSlice, zero); err != nil {
-				t.Fatalf("%s: list %d alone: %v", name, i, err)
-			}
-			want[i] = alone.node
-		}
-		if err := run.reduce(hashtree.HashByteSlice, zero); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		for i := range want {
-			if !bytes.Equal(run.node[i*32:i*32+32], want[i]) {
-				t.Errorf("%s: list %d: root %x, want %x", name, i, run.node[i*32:i*32+32], want[i])
-			}
-		}
 	}
 }
 
@@ -4028,5 +3656,722 @@ func TestHasherChunkSizeSources(t *testing.T) {
 			t.Error("a hasher of 28-byte digests hashed a pair")
 		}
 		short.Reset()
+	}
+}
+
+// shapeNode is a value of a random SSZ shape: it is walked into a hasher, and
+// its root is computed from the definition of merkleization alone.
+type shapeNode struct {
+	kind  shapeKind
+	data  []byte       // the bytes of a leaf, or the values of a packed list
+	kids  []*shapeNode // the fields or elements
+	limit uint64       // the chunk limit of a list
+}
+
+type shapeKind int
+
+const (
+	shapeChunk shapeKind = iota
+	shapeBytes
+	shapeContainer
+	shapeLegacyContainer
+	shapeVector
+	shapeList
+	shapeProgressiveList
+	shapeProgressiveContainer
+	shapePackedList
+	shapeUint64Array
+	shapeBitlist
+	shapeKinds
+)
+
+// randomShape builds a value of a random shape. size bounds the number of
+// elements of a list, which only the lists near the root are long enough to
+// be reduced a piece at a time.
+func randomShape(rng *rand.Rand, depth, size int) *shapeNode {
+	kind := shapeKind(rng.Intn(int(shapeKinds)))
+	if depth == 0 && kind >= shapeContainer && kind <= shapeProgressiveContainer {
+		kind = shapeChunk
+	}
+	n := &shapeNode{kind: kind}
+	count := func() int {
+		switch rng.Intn(6) {
+		case 0:
+			return rng.Intn(3)
+		case 1:
+			return 1 + rng.Intn(size)
+		default:
+			return 1 + rng.Intn(9)
+		}
+	}
+	kids := func(c int) {
+		// Lists of records that repeat most of their fields are what the
+		// reduction looks for equal pairs in.
+		same := rng.Intn(3) == 0
+		var proto *shapeNode
+		for i := 0; i < c; i++ {
+			if same && proto != nil && rng.Intn(4) != 0 {
+				n.kids = append(n.kids, proto)
+				continue
+			}
+			proto = randomShape(rng, depth-1, max(size/16, 4))
+			n.kids = append(n.kids, proto)
+		}
+	}
+	switch kind {
+	case shapeChunk:
+		n.data = make([]byte, 32)
+		rng.Read(n.data[:1+rng.Intn(32)])
+	case shapeBytes:
+		n.data = make([]byte, 33+rng.Intn(1+rng.Intn(20000)))
+		if rng.Intn(3) != 0 {
+			rng.Read(n.data)
+		}
+	case shapeContainer, shapeLegacyContainer, shapeProgressiveContainer:
+		kids(1 + rng.Intn(1+rng.Intn(40)))
+	case shapeVector:
+		kids(max(count(), 1))
+	case shapeList, shapeProgressiveList:
+		kids(count())
+		n.limit = uint64(len(n.kids)) << uint(rng.Intn(30))
+		if rng.Intn(8) == 0 {
+			n.limit = 0
+		}
+	case shapePackedList, shapeUint64Array:
+		n.data = make([]byte, 8*rng.Intn(1+rng.Intn(size*40)))
+		if rng.Intn(3) != 0 {
+			rng.Read(n.data)
+		}
+		n.limit = uint64(len(n.data)/32+1) << uint(rng.Intn(20))
+	default:
+		n.data = make([]byte, 1+rng.Intn(1+rng.Intn(600)))
+		rng.Read(n.data)
+		n.data[len(n.data)-1] |= 1
+		n.limit = uint64(len(n.data)*8) << uint(rng.Intn(10))
+	}
+	return n
+}
+
+// walk puts the value into hh. collapse is called behind every element of a
+// list or vector.
+func (n *shapeNode) walk(hh *Hasher, collapse func()) {
+	elements := func() {
+		for _, kid := range n.kids {
+			kid.walk(hh, collapse)
+			collapse()
+		}
+	}
+	switch n.kind {
+	case shapeChunk, shapeBytes:
+		hh.PutBytes(n.data)
+	case shapeContainer:
+		idx := hh.StartTree(sszutils.TreeTypeNone)
+		for _, kid := range n.kids {
+			kid.walk(hh, collapse)
+		}
+		hh.Merkleize(idx)
+	case shapeLegacyContainer:
+		idx := hh.Index()
+		for _, kid := range n.kids {
+			kid.walk(hh, collapse)
+		}
+		hh.Merkleize(idx)
+	case shapeVector:
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		elements()
+		hh.Merkleize(idx)
+	case shapeList:
+		idx := hh.StartTree(sszutils.TreeTypeBinary)
+		elements()
+		hh.MerkleizeWithMixin(idx, uint64(len(n.kids)), n.limit)
+	case shapeProgressiveList:
+		idx := hh.StartTree(sszutils.TreeTypeProgressive)
+		elements()
+		hh.MerkleizeProgressiveWithMixin(idx, uint64(len(n.kids)))
+	case shapeProgressiveContainer:
+		idx := hh.StartTree(sszutils.TreeTypeNone)
+		for _, kid := range n.kids {
+			kid.walk(hh, collapse)
+		}
+		hh.MerkleizeProgressiveWithActiveFields(idx, []byte{byte(len(n.kids)), 0x01})
+	case shapePackedList:
+		idx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
+		for at := 0; at < len(n.data); at += 4096 {
+			hh.Append(n.data[at:min(at+4096, len(n.data))])
+			collapse()
+		}
+		hh.FillUpTo32()
+		hh.MerkleizeWithMixin(idx, uint64(len(n.data)/8), n.limit)
+	case shapeUint64Array:
+		values := make([]uint64, len(n.data)/8)
+		for i := range values {
+			values[i] = binary.LittleEndian.Uint64(n.data[8*i:])
+		}
+		hh.PutUint64Array(values, n.limit*4)
+	default:
+		hh.PutBitlist(n.data, n.limit)
+	}
+}
+
+// root computes the root of the value from the reference merkleization.
+func (n *shapeNode) root() [32]byte {
+	chunksOf := func(b []byte) [][32]byte {
+		chunks := make([][32]byte, (len(b)+31)/32)
+		for i := range chunks {
+			copy(chunks[i][:], b[32*i:])
+		}
+		return chunks
+	}
+	kids := func() [][32]byte {
+		chunks := make([][32]byte, len(n.kids))
+		for i, kid := range n.kids {
+			chunks[i] = kid.root()
+		}
+		return chunks
+	}
+	// A tree is as deep as its limit asks for, and no less deep than its
+	// chunks need.
+	bounded := func(chunks [][32]byte, limit uint64) [32]byte {
+		return refMerkleize(refSHA256, chunks, max(limit, uint64(len(chunks))))
+	}
+	switch n.kind {
+	case shapeChunk:
+		return [32]byte(n.data)
+	case shapeBytes:
+		return bounded(chunksOf(n.data), 0)
+	case shapeContainer, shapeLegacyContainer, shapeVector:
+		return bounded(kids(), 0)
+	case shapeList:
+		return refMixin(refSHA256, bounded(kids(), n.limit), uint64(len(n.kids)))
+	case shapeProgressiveList:
+		return refMixin(refSHA256, refMerkleizeProgressive(refSHA256, kids(), 1), uint64(len(n.kids)))
+	case shapeProgressiveContainer:
+		var fields [32]byte
+		fields[0], fields[1] = byte(len(n.kids)), 0x01
+		return refSHA256(refMerkleizeProgressive(refSHA256, kids(), 1), fields)
+	case shapePackedList:
+		return refMixin(refSHA256, bounded(chunksOf(n.data), n.limit), uint64(len(n.data)/8))
+	case shapeUint64Array:
+		limit := sszutils.PackedChunkLimit(32, n.limit*4, uint64(len(n.data)/8), 8)
+		return refMixin(refSHA256, bounded(chunksOf(n.data), limit), uint64(len(n.data)/8))
+	default:
+		bits, size := ParseBitlist(nil, n.data)
+		limit := sszutils.BitlistChunkLimit(32, n.limit)
+		return refMixin(refSHA256, bounded(chunksOf(bits), limit), size)
+	}
+}
+
+// Values of random shapes have the root their definition gives them, whatever
+// the walk collapses and whether pieces of it are reduced in the background.
+func TestRandomWalks(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	defer DisableAsyncHashing()
+
+	seeds := 300
+	if testing.Short() {
+		seeds = 60
+	}
+	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
+	for seed := 0; seed < seeds; seed++ {
+		rng := rand.New(rand.NewSource(int64(seed)))
+		size := 40
+		switch seed % 10 {
+		case 0:
+			size = 3000
+		case 1:
+			size = 20000
+		}
+		value := &shapeNode{kind: shapeContainer, kids: []*shapeNode{
+			randomShape(rng, 3, size), randomShape(rng, 3, size), randomShape(rng, 2, size),
+		}}
+		want := value.root()
+
+		for mode := 0; mode < 4; mode++ {
+			var seen int
+			collapse := func() {}
+			switch mode {
+			case 1:
+				collapse = func() {
+					seen++
+					if seen%256 == 0 {
+						hh.Collapse()
+					}
+				}
+			case 2:
+				collapse = func() {
+					seen++
+					if seen%(1+seed%7) == 0 {
+						hh.Collapse()
+					}
+				}
+			case 3:
+				EnableAsyncHashing(1 + seed%4)
+				collapse = func() {
+					seen++
+					if seen%256 == 0 {
+						hh.Collapse()
+					}
+				}
+			}
+			hh.SetAsyncHashing(mode == 3)
+			value.walk(hh, collapse)
+			got, err := hh.HashRoot()
+			DisableAsyncHashing()
+			if err != nil {
+				t.Fatalf("seed %d mode %d: HashRoot: %v", seed, mode, err)
+			}
+			if got != want {
+				t.Fatalf("seed %d mode %d: root %x, want %x", seed, mode, got, want)
+			}
+			hh.Reset()
+		}
+	}
+}
+
+// nestChain hashes containers of two fields nested depth deep: the first
+// field of each is the next container, down to one of two leaves.
+func nestChain(hh *Hasher, depth int, leaf []byte) {
+	idx := make([]int, depth+1)
+	for i := range idx {
+		idx[i] = hh.StartTree(sszutils.TreeTypeNone)
+	}
+	hh.AppendBytes32(leaf)
+	for i := depth; i >= 0; i-- {
+		hh.AppendBytes32(leaf)
+		hh.Merkleize(idx[i])
+	}
+}
+
+// refChain is the root nestChain leaves.
+func refChain(depth int, leaf [32]byte) [32]byte {
+	root := refSHA256(leaf, leaf)
+	for range depth {
+		root = refSHA256(root, leaf)
+	}
+	return root
+}
+
+// Subtrees nested deeper than the queues have dependency levels are hashed
+// in turns: what is queued is hashed before the subtree that would lie above
+// the last level is queued, whether that is a container, the climb of a list
+// or a group of a progressive container whose later groups wait beside it.
+func TestNestingBeyondQueueLevels(t *testing.T) {
+	var leaf [32]byte
+	leaf[0], leaf[31] = 7, 9
+
+	t.Run("containers", func(t *testing.T) {
+		for _, depth := range []int{maxLevel, maxLevel + 1, 3*maxLevel + 5} {
+			hh := NewHasher()
+			outer := hh.StartTree(sszutils.TreeTypeNone)
+			nestChain(hh, depth, leaf[:])
+			hh.AppendBytes32(leaf[:])
+			hh.Merkleize(outer)
+			got, err := hh.HashRoot()
+			if err != nil {
+				t.Fatalf("depth %d: %v", depth, err)
+			}
+			if want := refSHA256(refChain(depth, leaf), leaf); got != want {
+				t.Fatalf("depth %d: root %x, want %x", depth, got, want)
+			}
+		}
+	})
+
+	t.Run("list", func(t *testing.T) {
+		hh := NewHasher()
+		outer := hh.StartTree(sszutils.TreeTypeNone)
+		list := hh.StartTree(sszutils.TreeTypeBinary)
+		nestChain(hh, maxLevel, leaf[:])
+		hh.MerkleizeWithMixin(list, 1, 8)
+		hh.AppendBytes32(leaf[:])
+		hh.Merkleize(outer)
+		got, err := hh.HashRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		elems := [][32]byte{refChain(maxLevel, leaf)}
+		want := refSHA256(refMixin(refSHA256, refMerkleize(refSHA256, elems, 8), 1), leaf)
+		if got != want {
+			t.Fatalf("root %x, want %x", got, want)
+		}
+	})
+
+	t.Run("progressive container", func(t *testing.T) {
+		hh := NewHasher()
+		outer := hh.StartTree(sszutils.TreeTypeNone)
+		fields := hh.StartTree(sszutils.TreeTypeProgressive)
+		hh.AppendBytes32(leaf[:])
+		nestChain(hh, maxLevel, leaf[:])
+		for range 4 {
+			hh.AppendBytes32(leaf[:])
+		}
+		hh.MerkleizeProgressive(fields)
+		hh.AppendBytes32(leaf[:])
+		hh.Merkleize(outer)
+		got, err := hh.HashRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks := [][32]byte{leaf, refChain(maxLevel, leaf), leaf, leaf, leaf, leaf}
+		want := refSHA256(refMerkleizeProgressive(refSHA256, chunks, 1), leaf)
+		if got != want {
+			t.Fatalf("root %x, want %x", got, want)
+		}
+	})
+}
+
+// A region no scope began is reduced to its progressive root a piece at a
+// time once it is longer than the groups reduced at once.
+func TestProgressiveRegionWithoutScope(t *testing.T) {
+	for _, count := range []int{progressiveMax, progressiveMax + 1, 2000} {
+		chunks := make([][32]byte, count)
+		hh := NewHasher()
+		for i := range chunks {
+			binary.LittleEndian.PutUint64(chunks[i][:], uint64(i)+1)
+			hh.AppendBytes32(chunks[i][:])
+		}
+		hh.MerkleizeProgressive(0)
+		got, err := hh.HashRoot()
+		if err != nil {
+			t.Fatalf("%d chunks: %v", count, err)
+		}
+		if want := refMerkleizeProgressive(refSHA256, chunks, 1); got != want {
+			t.Fatalf("%d chunks: root %x, want %x", count, got, want)
+		}
+	}
+}
+
+// Content of more than a piece that is appended outside a scope stays in the
+// buffer as it is.
+func TestAppendLongContentWithoutScope(t *testing.T) {
+	content := make([]byte, (asyncPiece+3)*32)
+	for i := range content {
+		content[i] = byte(i * 31)
+	}
+	hh := NewHasher()
+	hh.Append(content)
+	if !bytes.Equal(hh.buf, content) {
+		t.Fatalf("buffer of %d bytes differs from the %d appended", len(hh.buf), len(content))
+	}
+}
+
+// A root that would not lie on a chunk of the scope around it, or that lies
+// among the packed values of one, is hashed where it is: the scope takes its
+// bytes as they are when it closes.
+func TestRootsOffTheChunksOfTheirScope(t *testing.T) {
+	var leaf, other [32]byte
+	leaf[0], other[0] = 3, 4
+	value := make([]byte, 48)
+	for i := range value {
+		value[i] = byte(i + 1)
+	}
+	var low, high [32]byte
+	copy(low[:], value[:32])
+	copy(high[:], value[32:])
+	valueRoot := refSHA256(low, high)
+	pairRoot := refSHA256(leaf, other)
+
+	// region is the root of four raw bytes followed by a root, as two chunks.
+	region := func(root [32]byte) [32]byte {
+		var first, second [32]byte
+		first[0] = 5
+		copy(first[4:], root[:28])
+		copy(second[:], root[28:])
+		return refSHA256(first, second)
+	}
+
+	for _, tc := range []struct {
+		name string
+		walk func(hh *Hasher)
+		want [32]byte
+	}{
+		{"value in a packed scope", func(hh *Hasher) {
+			idx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.TreeTypePacked)
+			hh.AppendUint32(5)
+			hh.PutBytes(value)
+			hh.Merkleize(idx)
+		}, region(valueRoot)},
+		{"value behind a partial chunk", func(hh *Hasher) {
+			idx := hh.StartTree(sszutils.TreeTypeNone)
+			hh.AppendUint32(5)
+			hh.PutBytes(value)
+			hh.Merkleize(idx)
+		}, region(valueRoot)},
+		{"scope behind a partial chunk", func(hh *Hasher) {
+			idx := hh.StartTree(sszutils.TreeTypeNone)
+			hh.AppendUint32(5)
+			inner := hh.StartTree(sszutils.TreeTypeNone)
+			hh.AppendBytes32(leaf[:])
+			hh.AppendBytes32(other[:])
+			hh.Merkleize(inner)
+			hh.Merkleize(idx)
+		}, region(pairRoot)},
+		{"array behind a partial chunk", func(hh *Hasher) {
+			idx := hh.StartTree(sszutils.TreeTypeNone)
+			hh.AppendUint32(5)
+			hh.PutUint64Array([]uint64{1, 2, 3, 4, 5})
+			hh.Merkleize(idx)
+		}, func() [32]byte {
+			var first, second [32]byte
+			for i := range 4 {
+				binary.LittleEndian.PutUint64(first[i*8:], uint64(i)+1)
+			}
+			second[0] = 5
+			return region(refSHA256(first, second))
+		}()},
+	} {
+		hh := NewHasher()
+		outer := hh.StartTree(sszutils.TreeTypeNone)
+		tc.walk(hh)
+		hh.AppendBytes32(leaf[:])
+		hh.Merkleize(outer)
+		got, err := hh.HashRoot()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if want := refSHA256(tc.want, leaf); got != want {
+			t.Errorf("%s: root %x, want %x", tc.name, got, want)
+		}
+	}
+}
+
+// runItem is one element of a test list: a container of width chunks, the
+// first of them the root of a value of two chunks when value is set, or a
+// plain chunk for width 1.
+type runItem struct {
+	width int
+	value bool
+}
+
+// runItems hashes the items into the innermost scope of hh as generated code
+// does, with a hint every cadence items, and returns the chunks they leave.
+func runItems(hh *Hasher, items []runItem, cadence int) [][32]byte {
+	roots := make([][32]byte, len(items))
+	for i, item := range items {
+		chunks := make([][32]byte, item.width)
+		for c := range chunks {
+			binary.LittleEndian.PutUint64(chunks[c][:], uint64(i%7)<<32|uint64(c))
+			chunks[c][31] = byte(item.width)
+		}
+		chunks[0][8] = byte(i)
+		chunks[0][9] = byte(i >> 8)
+		if item.width == 1 {
+			hh.AppendBytes32(chunks[0][:])
+			roots[i] = chunks[0]
+			continue
+		}
+		idx := hh.StartTree(sszutils.TreeTypeNone)
+		for c := range chunks {
+			if c == 0 && item.value {
+				value := make([]byte, 48)
+				copy(value, chunks[0][:])
+				hh.PutBytes(value)
+				var low, high [32]byte
+				copy(low[:], value[:32])
+				copy(high[:], value[32:])
+				chunks[0] = refSHA256(low, high)
+				continue
+			}
+			hh.AppendBytes32(chunks[c][:])
+		}
+		hh.Merkleize(idx)
+		roots[i] = refMerkleize(refSHA256, chunks, uint64(item.width))
+		if (i+1)%cadence == 0 {
+			hh.Collapse()
+		}
+	}
+	return roots
+}
+
+// The elements of a long list are kept whole in the buffer and reduced where
+// they lie. The root is the one of their roots whatever the list holds: few
+// elements or many, of an odd width, with values that wait for a root, of
+// widths that change, with plain chunks between them, and with more of them
+// than are kept at a time.
+func TestListElementsKeptWhole(t *testing.T) {
+	repeat := func(n int, item runItem) []runItem {
+		items := make([]runItem, n)
+		for i := range items {
+			items[i] = item
+		}
+		return items
+	}
+	mixed := func(n int, at func(i int) runItem) []runItem {
+		items := make([]runItem, n)
+		for i := range items {
+			items[i] = at(i)
+		}
+		return items
+	}
+	cases := map[string][]runItem{
+		"few":           repeat(runAfter, runItem{width: 8}),
+		"one kept":      repeat(runAfter+1, runItem{width: 8}),
+		"many":          repeat(700, runItem{width: 8, value: true}),
+		"odd width":     repeat(300, runItem{width: 5}),
+		"pairs":         repeat(1000, runItem{width: 2}),
+		"wide":          repeat(100, runItem{width: queueMax}),
+		"wide and odd":  repeat(70, runItem{width: queueMax - 1, value: true}),
+		"width changes": mixed(400, func(i int) runItem { return runItem{width: 4 + 4*(i/90%2), value: i%3 == 0} }),
+		"one other": mixed(200, func(i int) runItem {
+			if i == 100 {
+				return runItem{width: 3}
+			}
+			return runItem{width: 8}
+		}),
+		"chunks between": mixed(600, func(i int) runItem { return runItem{width: 1 + 7*min(i%40, 1), value: true} }),
+		"every second":   mixed(300, func(i int) runItem { return runItem{width: 1 + 3*(i%2)} }),
+	}
+	for name, items := range cases {
+		for _, cadence := range []int{256, 1 << 30, 1} {
+			for _, shape := range []sszutils.TreeType{sszutils.TreeTypeBinary, sszutils.TreeTypeProgressive} {
+				hh := NewHasher()
+				outer := hh.StartTree(sszutils.TreeTypeNone)
+				hh.PutUint64(11)
+				list := hh.StartTree(shape)
+				roots := runItems(hh, items, cadence)
+				var want [32]byte
+				if shape == sszutils.TreeTypeProgressive {
+					hh.MerkleizeProgressiveWithMixin(list, uint64(len(items)))
+					want = refMixin(refSHA256, refMerkleizeProgressive(refSHA256, roots, 1), uint64(len(items)))
+				} else {
+					hh.MerkleizeWithMixin(list, uint64(len(items)), 1<<20)
+					want = refMixin(refSHA256, refMerkleize(refSHA256, roots, 1<<20), uint64(len(items)))
+				}
+				hh.Merkleize(outer)
+				got, err := hh.HashRoot()
+				if err != nil {
+					t.Fatalf("%s, cadence %d, shape %d: %v", name, cadence, shape, err)
+				}
+				var first [32]byte
+				first[0] = 11
+				if want = refSHA256(first, want); got != want {
+					t.Errorf("%s, cadence %d, shape %d: root %x, want %x", name, cadence, shape, got, want)
+				}
+			}
+		}
+	}
+}
+
+// A vector of containers keeps its elements whole as a list does, and is
+// itself kept whole by the list it is an element of.
+func TestListElementsKeptWholeNested(t *testing.T) {
+	const n, inner = 40, 32
+	roots := make([][32]byte, n)
+	hh := NewHasher()
+	outer := hh.StartTree(sszutils.TreeTypeNone)
+	list := hh.StartTree(sszutils.TreeTypeBinary)
+	items := make([]runItem, inner)
+	for i := range items {
+		items[i] = runItem{width: 4, value: i%2 == 0}
+	}
+	for i := range roots {
+		vector := hh.StartTree(sszutils.TreeTypeBinary)
+		roots[i] = refMerkleize(refSHA256, runItems(hh, items, 1<<30), inner)
+		hh.Merkleize(vector)
+	}
+	hh.MerkleizeWithMixin(list, n, 64)
+	hh.AppendBytes32(roots[0][:])
+	hh.Merkleize(outer)
+	got, err := hh.HashRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := refSHA256(refMixin(refSHA256, refMerkleize(refSHA256, roots, 64), n), roots[0])
+	if got != want {
+		t.Fatalf("root %x, want %x", got, want)
+	}
+}
+
+// Hash and HashErr reduce the elements a list keeps whole: the tail of the
+// buffer is the root of the element closed last, and a refusal of the hash
+// function to hash them is reported.
+func TestListElementsKeptWholeAccessors(t *testing.T) {
+	items := make([]runItem, 100)
+	for i := range items {
+		items[i] = runItem{width: 8, value: true}
+	}
+
+	hh := NewHasher()
+	hh.StartTree(sszutils.TreeTypeNone)
+	hh.StartTree(sszutils.TreeTypeBinary)
+	roots := runItems(hh, items, 1<<30)
+	if hh.scopes[hh.top].run == 0 {
+		t.Fatal("the list keeps no element whole")
+	}
+	if got := [32]byte(hh.Hash()); got != roots[len(roots)-1] {
+		t.Fatalf("tail %x, want the root %x of the last element", got, roots[len(roots)-1])
+	}
+	if hh.scopes[hh.top].run != 0 || len(hh.buf) != hh.scopes[hh.top].idx+len(roots)*32 {
+		t.Fatalf("%d elements kept whole behind Hash, buffer of %d bytes", hh.scopes[hh.top].run, len(hh.buf))
+	}
+
+	refused := errors.New("refused")
+	var refuse bool
+	hh = NewHasherWithHashFn(func(dst, src []byte) error {
+		if refuse {
+			return refused
+		}
+		return defaultHash(dst, src)
+	})
+	hh.StartTree(sszutils.TreeTypeNone)
+	hh.StartTree(sszutils.TreeTypeBinary)
+	runItems(hh, items, 1<<30)
+	refuse = true
+	if err := hh.HashErr(); !errors.Is(err, refused) {
+		t.Fatalf("HashErr: %v, want the refusal", err)
+	}
+}
+
+// A region no scope began is reduced with the elements the list around it
+// keeps whole: behind them as it is, and across them from one of their roots.
+func TestListElementsKeptWholeAndRegions(t *testing.T) {
+	items := make([]runItem, 60)
+	for i := range items {
+		items[i] = runItem{width: 4}
+	}
+	var leaf [32]byte
+	leaf[0] = 9
+
+	hh := NewHasher()
+	outer := hh.StartTree(sszutils.TreeTypeNone)
+	list := hh.StartTree(sszutils.TreeTypeBinary)
+	roots := runItems(hh, items, 1<<30)
+	behind := hh.CurrentIndex()
+	hh.AppendBytes32(leaf[:])
+	hh.AppendBytes32(leaf[:])
+	hh.Merkleize(behind)
+	hh.MerkleizeWithMixin(list, uint64(len(roots)+1), 128)
+	hh.Merkleize(outer)
+	got, err := hh.HashRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := append(append([][32]byte(nil), roots...), refSHA256(leaf, leaf))
+	if want := refMixin(refSHA256, refMerkleize(refSHA256, chunks, 128), uint64(len(chunks))); got != want {
+		t.Fatalf("region behind the elements: root %x, want %x", got, want)
+	}
+
+	hh = NewHasher()
+	outer = hh.StartTree(sszutils.TreeTypeNone)
+	list = hh.StartTree(sszutils.TreeTypeBinary)
+	roots = runItems(hh, items, 1<<30)
+	s := hh.scopes[hh.top]
+	if s.run == 0 {
+		t.Fatal("the list keeps no element whole")
+	}
+	// The region begins in the middle of the second element kept whole,
+	// where one of their roots lies once they are reduced.
+	across := s.runIdx + 6*32
+	kept := (s.runIdx - s.idx) / 32
+	hh.Merkleize(across)
+	hh.Merkleize(list)
+	hh.Merkleize(outer)
+	got, err = hh.HashRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := append([][32]byte(nil), roots[:kept+6]...)
+	tail := refMerkleize(refSHA256, roots[kept+6:], uint64(len(roots)-kept-6))
+	want := refMerkleize(refSHA256, append(head, tail), uint64(len(head)+1))
+	if got != want {
+		t.Fatalf("region across the elements: root %x, want %x", got, want)
 	}
 }

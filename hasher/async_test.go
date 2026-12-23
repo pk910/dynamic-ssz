@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	hashtree "github.com/pk910/hashtree-bindings"
 
@@ -155,7 +154,7 @@ func TestAsyncMatchesSync(t *testing.T) { //nolint:tparallel // async hashing is
 		asyncSequence{elemChunks: 8, n: 10000, cadence: 0, limit: 1 << 40},
 		asyncSequence{progressive: true, elemChunks: 8, n: 10000, cadence: 0},
 		// The partial last group left at finalization exceeds one job cap
-		// (60000 - 21845 > lazyFlushChunks), so the finalization rounds
+		// (60000 - 21845 > asyncPiece), so the finalization rounds
 		// emit pre-collapse jobs whose holes the partial-remainder collapse
 		// must drain before reading.
 		asyncSequence{progressive: true, elemChunks: 8, n: 60000, cadence: 256},
@@ -413,9 +412,13 @@ func TestAsyncPanicReturnsSharedState(t *testing.T) {
 	driveFlushes(parker, rng, 2)
 	failing.StartTree(sszutils.TreeTypeBinary)
 	raised := flush(1)
-	parker.drainOldestJob()
+	if parker.jobCount > 0 {
+		parker.drainOldestJob()
+	}
 	raised = raised || flush(1)
-	parker.drainOldestJob()
+	if parker.jobCount > 0 {
+		parker.drainOldestJob()
+	}
 	raised = raised || flush(1)
 	if !raised {
 		func() {
@@ -517,7 +520,7 @@ func TestAsyncEnableDisable(t *testing.T) {
 	jobs := make([]*asyncJob, 0, asyncRunners.Load())
 	for int64(len(jobs)) < asyncRunners.Load() {
 		st.admit <- struct{}{}
-		job := &asyncJob{st: st, fn: blockFn, in: make([]byte, 64), outLen: 32, chunk: 32,
+		job := &asyncJob{st: st, fn: blockFn, in: make([]byte, 64), chunk: 32,
 			done: make(chan struct{}, 1)}
 		asyncHandoff <- job
 		<-started
@@ -532,86 +535,6 @@ func TestAsyncEnableDisable(t *testing.T) {
 	for _, job := range jobs {
 		<-job.done
 	}
-}
-
-// TestAsyncCollapseSubCapRemainder drives Collapse over deferred runs wider
-// than one job cap but not a multiple of it, so the capped async flush
-// leaves a sub-cap remainder pending: a binary layer keeps the remainder
-// pending for the next round, while a progressive layer reduces it
-// synchronously before group finalization. The runs are registered on the
-// layer directly, mirroring the state the Merkleize deferral path builds —
-// that path self-flushes at exactly the cap, so it never presents an
-// over-cap run to Collapse itself.
-func TestAsyncCollapseSubCapRemainder(t *testing.T) {
-	defer DisableAsyncHashing()
-
-	registerRun := func(hh *Hasher, seed int64, idx, elemChunks, n int) {
-		chunk := make([]byte, 32)
-		fill := seqFiller(seed, chunk)
-		for i := 0; i < n*elemChunks; i++ {
-			fill()
-			hh.Append(chunk)
-		}
-		layer := &hh.layers[hh.layerCount]
-		layer.pendStart = idx
-		layer.pendElemChunks = elemChunks
-		layer.pendCount = n
-	}
-
-	t.Run("binary", func(t *testing.T) {
-		const n = 4100 // one cap-sized job of 4096 elements plus a remainder of 4
-		s := asyncSequence{elemChunks: 8, n: n, limit: 1 << 40}
-		DisableAsyncHashing()
-		want := runAsyncSequence(t, NewHasherWithHashFn(hashtree.HashByteSlice), s, 83, false)
-
-		EnableAsyncHashing(4)
-		hh := NewHasherWithHashFn(hashtree.HashByteSlice)
-		hh.SetAsyncHashing(true)
-		idx := hh.StartTree(sszutils.TreeTypeBinary)
-		registerRun(hh, 83, idx, 8, n)
-		hh.Collapse()
-		if pend := hh.layers[hh.layerCount].pendCount; pend != 4 {
-			t.Fatalf("remainder not kept pending after Collapse: %d != 4", pend)
-		}
-		hh.MerkleizeWithMixin(idx, n, 1<<40)
-		got, err := hh.HashRoot()
-		if err != nil {
-			t.Fatalf("HashRoot: %v", err)
-		}
-		if got != want {
-			t.Errorf("binary remainder root %x != sync root %x", got, want)
-		}
-	})
-
-	t.Run("progressive", func(t *testing.T) {
-		// Eight cap-sized jobs of 16384 two-chunk elements plus a remainder
-		// of 4: the flush compacts the run to 131080 chunks of element
-		// roots, just past the deferred-finalization bound
-		// (asyncActiveChunks), so Collapse reduces the remainder and
-		// finalizes instead of returning early.
-		const n = 8*16384 + 4
-		s := asyncSequence{progressive: true, elemChunks: 2, n: n}
-		DisableAsyncHashing()
-		want := runAsyncSequence(t, NewHasherWithHashFn(hashtree.HashByteSlice), s, 89, false)
-
-		EnableAsyncHashing(4)
-		hh := NewHasherWithHashFn(hashtree.HashByteSlice)
-		hh.SetAsyncHashing(true)
-		idx := hh.StartTree(sszutils.TreeTypeProgressive)
-		registerRun(hh, 89, idx, 2, n)
-		hh.Collapse()
-		if pend := hh.layers[hh.layerCount].pendCount; pend != 0 {
-			t.Fatalf("remainder not reduced before finalization: %d != 0", pend)
-		}
-		hh.MerkleizeProgressiveWithMixin(idx, n)
-		got, err := hh.HashRoot()
-		if err != nil {
-			t.Fatalf("HashRoot: %v", err)
-		}
-		if got != want {
-			t.Errorf("progressive remainder root %x != sync root %x", got, want)
-		}
-	})
 }
 
 // TestAsyncRingFull runs enough flushes past a tiny worker limit that the
@@ -804,10 +727,10 @@ func TestAsyncStaleSiblingLayer(t *testing.T) {
 	}
 }
 
-// TestAsyncAccessorsDrain covers the accessor boundary: after an async flush
-// compacts a run to a single placeholder chunk, a mid-scope HashRoot must
-// not mistake the 32-byte buffer for a finished computation, and Hash must
-// never expose unfilled hole bytes.
+// TestAsyncAccessorsDrain covers the accessor boundary: while a piece of a
+// list is with a job, a mid-scope HashRoot must not mistake the buffer for a
+// finished computation, and it awaits the job; finishing the scope then gives
+// the root of the list.
 func TestAsyncAccessorsDrain(t *testing.T) {
 	EnableAsyncHashing(4)
 	defer DisableAsyncHashing()
@@ -817,8 +740,6 @@ func TestAsyncAccessorsDrain(t *testing.T) {
 	rng := rand.New(rand.NewSource(37))
 	chunk := make([]byte, 32)
 
-	// A declared binary scope is what compacts a run to one node; an
-	// undeclared one keeps element roots, as either closer may follow.
 	elems := make([][]byte, 4096)
 	idx := hh.StartTree(sszutils.TreeTypeBinary)
 	for i := range elems {
@@ -830,21 +751,21 @@ func TestAsyncAccessorsDrain(t *testing.T) {
 			hh.Append(chunk)
 		}
 		hh.Merkleize(ci)
+		if (i+1)%256 == 0 {
+			hh.Collapse()
+		}
 	}
 	if hh.jobCount == 0 {
 		t.Fatal("expected an async reduction in flight")
 	}
 
-	// Mid-scope: the buffer holds exactly one placeholder chunk, but the
-	// computation is not finished — HashRoot must refuse.
+	// Mid-scope: the computation is not finished — HashRoot must refuse.
 	if _, err := hh.HashRoot(); err == nil {
 		t.Error("HashRoot must reject unfinished scopes")
 	}
-
-	// Hash drains before reading, so it returns the completed subtree root,
-	// not the stale first chunk of the reduced run.
-	got := make([]byte, 32)
-	copy(got, hh.Hash())
+	if hh.jobCount != 0 {
+		t.Errorf("%d jobs outstanding behind HashRoot", hh.jobCount)
+	}
 
 	ref := NewHasherWithHashFn(hashtree.HashByteSlice)
 	refIdx := ref.StartTree(sszutils.TreeTypeBinary)
@@ -853,15 +774,20 @@ func TestAsyncAccessorsDrain(t *testing.T) {
 		ref.Append(e)
 		ref.Merkleize(ci)
 	}
-	ref.Merkleize(refIdx)
-	if !bytes.Equal(got, ref.Hash()) {
-		t.Errorf("mid-scope Hash %x != subtree root %x", got, ref.Hash())
+	ref.MerkleizeWithMixin(refIdx, 4096, 1<<40)
+	want, err := ref.HashRoot()
+	if err != nil {
+		t.Fatalf("reference HashRoot: %v", err)
 	}
 
-	// Finishing the scope still yields a valid root.
+	// Finishing the scope still yields the root.
 	hh.MerkleizeWithMixin(idx, 4096, 1<<40)
-	if _, err := hh.HashRoot(); err != nil {
+	got, err := hh.HashRoot()
+	if err != nil {
 		t.Errorf("finished HashRoot: %v", err)
+	}
+	if got != want {
+		t.Errorf("root %x behind a mid-scope HashRoot, want %x", got, want)
 	}
 	hh.Reset()
 }
@@ -1002,32 +928,19 @@ func TestAsyncConcurrentHashers(t *testing.T) {
 	}
 }
 
-// TestAsyncHashDrainsTailHole carves an exactly cap-sized deferred run into a
-// background job via Collapse, leaving the job's hole as the buffer tail, and
-// verifies Hash() waits for the reduction instead of returning unfilled hole
-// bytes. The final root must match a fully synchronous run of the same
+// TestAsyncHashMidList calls Hash while a piece of exactly a job's size is
+// with a job: the list keeps the root of a fully synchronous run of the same
 // sequence.
-func TestAsyncHashDrainsTailHole(t *testing.T) {
+func TestAsyncHashMidList(t *testing.T) {
 	defer DisableAsyncHashing()
 
 	const elemChunks = 8
-	elems := lazyFlushChunks / elemChunks
+	elems := asyncPiece / elemChunks
 
-	chunks := make([]byte, lazyFlushChunks*32)
+	chunks := make([]byte, asyncPiece*32)
 	rand.New(rand.NewSource(7)).Read(chunks)
 
-	// Reference: the job reduces the raw run pairwise to a single node, which
-	// equals the plain binary merkleization of the run.
-	ref := NewHasherWithHashFn(hashtree.HashByteSlice)
-	refIdx := ref.Index()
-	ref.Append(chunks)
-	ref.Merkleize(refIdx)
-	wantHash, err := ref.HashRoot()
-	if err != nil {
-		t.Fatalf("reference HashRoot: %v", err)
-	}
-
-	run := func(async bool) [32]byte {
+	run := func() [32]byte {
 		hh := NewHasherWithHashFn(hashtree.HashByteSlice)
 		hh.SetAsyncHashing(true)
 
@@ -1038,15 +951,7 @@ func TestAsyncHashDrainsTailHole(t *testing.T) {
 			hh.Merkleize(ci)
 		}
 		hh.Collapse()
-
-		// Only the async run carves the whole run into a job whose hole is
-		// the tail; the sync control flushes to element roots instead and
-		// its Hash() value differs legitimately.
-		var got [32]byte
-		copy(got[:], hh.Hash())
-		if async && got != wantHash {
-			t.Errorf("Hash() over tail hole: got %x, want %x", got, wantHash)
-		}
+		hh.Hash()
 
 		hh.MerkleizeWithMixin(listIdx, uint64(elems), 1<<40)
 		root, err := hh.HashRoot()
@@ -1057,9 +962,9 @@ func TestAsyncHashDrainsTailHole(t *testing.T) {
 	}
 
 	DisableAsyncHashing()
-	want := run(false)
+	want := run()
 	EnableAsyncHashing(4)
-	got := run(true)
+	got := run()
 	if got != want {
 		t.Errorf("async root %x != sync root %x", got, want)
 	}
@@ -1140,7 +1045,7 @@ func TestAsyncHashSkipsDrainBelowTail(t *testing.T) {
 	EnableAsyncHashing(4)
 
 	const elemChunks = 8
-	batchElems := lazyFlushChunks / elemChunks
+	batchElems := asyncPiece / elemChunks
 
 	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
 	hh.SetAsyncHashing(true)
@@ -1332,16 +1237,15 @@ func TestAsyncCollapseHintOnUndeclaredScope(t *testing.T) {
 	}
 }
 
-// With async hashing the small values of a deferred run are reduced by the
-// background job that reduces the run: the walk hands them over with the
-// region and hashes none of them itself. Entries queued behind a handed-off
-// run keep pointing at their holes when the run shrinks.
+// With async hashing the small values of the elements of a piece are reduced
+// by the background job that reduces the piece: the walk hands them over
+// with it and hashes none of them itself.
 func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(2)
 	defer DisableAsyncHashing()
 
 	const elemChunks = 8
-	capElems := lazyFlushChunks / elemChunks
+	capElems := asyncPiece / elemChunks
 
 	drive := func(hh *Hasher, n, cadence int, put func(hh *Hasher, b []byte), check func(i int)) [32]byte {
 		idx := hh.StartTree(sszutils.TreeTypeBinary)
@@ -1401,8 +1305,8 @@ func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest
 					if hh.jobCount == 0 {
 						t.Errorf("no job outstanding after %d elements", done)
 					}
-					if queued := len(hh.queued.small[0].off) + len(hh.queued.small[1].off); queued != 0 {
-						t.Errorf("%d small reductions still queued after %d elements", queued, done)
+					if hh.set.levels != 0 || len(hh.holes) != 0 {
+						t.Errorf("subtrees still queued after %d elements", done)
 					}
 					handedOff = true
 				}
@@ -1418,8 +1322,10 @@ func TestAsyncSmallReductionsTravelWithJob(t *testing.T) { //nolint:paralleltest
 			if tc.cadence == 256 && !handedOff {
 				t.Fatalf("the sequence never handed a full run to a job")
 			}
-			if n := narrow.Load(); n != 0 {
-				t.Errorf("the walk made %d narrow hash calls, want none", n)
+			// The nodes of the jobs are hashed with each other on the
+			// goroutine of the walk, a pair at a time.
+			if n := narrow.Load(); n >= int64(max(tc.n/capElems, 1)) {
+				t.Errorf("the walk made %d narrow hash calls, want fewer than it has jobs", n)
 			}
 		})
 	}
@@ -1458,7 +1364,7 @@ func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest //
 				fields[i] = sizes[rng.Intn(len(sizes))]
 			}
 		}
-		perJob := lazyFlushChunks
+		perJob := asyncPiece
 		if elemChunks > 0 {
 			perJob /= elemChunks
 		}
@@ -1523,97 +1429,6 @@ func TestAsyncSmallReductionsRandomized(t *testing.T) { //nolint:paralleltest //
 	}
 }
 
-// A run handed to a job leaves with the array it was written in: the hasher
-// goes on in another one, so the two share no memory while the job runs, and
-// the root is the synchronous one. A run with more in front of it than in it
-// is copied instead, and so is a run in an array much larger than a job
-// buffer; the hasher keeps its array then.
-func TestAsyncRunLeavesWithItsArray(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
-	EnableAsyncHashing(2)
-	defer DisableAsyncHashing()
-
-	const elemChunks = 8
-	capElems := lazyFlushChunks / elemChunks
-
-	for _, tc := range []struct {
-		name     string
-		leading  int // chunks of the enclosing container in front of the list
-		grown    int // capacity the hasher's array has before the walk
-		handOver bool
-	}{
-		{"little in front of the run", 3, 0, true},
-		{"more in front of the run than in it", lazyFlushChunks + 5, 0, false},
-		{"array much larger than a job buffer", 3, 8 * asyncSpareSize, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var arrays []*byte // the hasher's array after each element that filled a run
-			var jobIn []*byte  // the input of the job that run went to
-			drive := func(hh *Hasher, n int, record bool) [32]byte {
-				outer := hh.StartTree(sszutils.TreeTypeNone)
-				for i := 0; i < tc.leading; i++ {
-					hh.PutUint64(uint64(i))
-				}
-				idx := hh.StartTree(sszutils.TreeTypeBinary)
-				for i := 0; i < n; i++ {
-					ci := hh.StartTree(sszutils.TreeTypeNone)
-					hh.PutBytes(smallValue(i, 0, 48))
-					for c := 1; c < elemChunks; c++ {
-						hh.PutUint64(uint64(i*elemChunks + c))
-					}
-					// The element that fills a run sends it off, either when it
-					// closes or with the collapse hint behind it.
-					before := &hh.buf[:1][0]
-					hh.Merkleize(ci)
-					if (i+1)%256 == 0 {
-						hh.Collapse()
-						if record && (i+1)%capElems == 0 && hh.jobCount > 0 {
-							arrays = append(arrays, before, &hh.buf[:1][0])
-							newest := &hh.jobRing[(hh.jobHead+hh.jobCount-1)%len(hh.jobRing)]
-							jobIn = append(jobIn, &newest.in[:1][0])
-						}
-					}
-				}
-				hh.MerkleizeWithMixin(idx, uint64(n), 1<<40)
-				hh.Merkleize(outer)
-				root, err := hh.HashRoot()
-				if err != nil {
-					t.Fatalf("HashRoot: %v", err)
-				}
-				return root
-			}
-
-			n := 3*capElems + 100
-			want := drive(NewHasher(), n, false)
-
-			hh := NewHasherWithHashFn(hashtree.HashByteSlice)
-			if tc.grown > 0 {
-				hh.buf = make([]byte, 0, tc.grown)
-			}
-			hh.SetAsyncHashing(true)
-			if got := drive(hh, n, true); got != want {
-				t.Fatalf("async root %x, want %x", got, want)
-			}
-			if len(jobIn) == 0 {
-				t.Fatalf("no run went to a job")
-			}
-			for i := range jobIn {
-				before, after := arrays[2*i], arrays[2*i+1]
-				if handedOver := before != after; handedOver != tc.handOver {
-					t.Errorf("run %d: array handed over = %v, want %v", i, handedOver, tc.handOver)
-				}
-				if tc.grown > 0 && cap(hh.buf) != tc.grown {
-					t.Errorf("run %d: the hasher's array holds %d bytes, want the %d it had", i, cap(hh.buf), tc.grown)
-				}
-				// The job never reduces inside the array the hasher holds.
-				start := uintptr(unsafe.Pointer(after))
-				if in := uintptr(unsafe.Pointer(jobIn[i])); in >= start && in < start+uintptr(cap(hh.buf)) {
-					t.Errorf("run %d: the job's input lies in the hasher's array", i)
-				}
-			}
-		})
-	}
-}
-
 // With async hashing the climbs of a run of sibling lists go to the job that
 // reduces the run: more inner lists than a job holds have the root of the
 // synchronous walk, and the walk makes no single-pair hash call while the
@@ -1622,7 +1437,7 @@ func TestAsyncListClimbsTravelWithJob(t *testing.T) { //nolint:paralleltest // a
 	EnableAsyncHashing(2)
 	defer DisableAsyncHashing()
 
-	n := 2*lazyFlushChunks + 777
+	n := 2*asyncPiece + 777
 	var chunk [32]byte
 	drive := func(hh *Hasher, opened func()) [32]byte {
 		idx := hh.StartTree(sszutils.TreeTypeBinary)
@@ -1776,7 +1591,7 @@ func TestAsyncQueuedHashErrorReachesCaller(t *testing.T) { //nolint:paralleltest
 	hh.SetAsyncHashing(true)
 
 	const elemChunks = 8
-	n := lazyFlushChunks/elemChunks + 10
+	n := asyncPiece/elemChunks + 10
 	idx := hh.StartTree(sszutils.TreeTypeBinary)
 	for i := 0; i < n; i++ {
 		ci := hh.StartTree(sszutils.TreeTypeNone)
@@ -1866,7 +1681,7 @@ func driveBusyList(
 }
 
 // A walk never waits for a runner: with every runner held in its hash
-// function, the walk appends the whole list, reducing the runs no runner
+// function, the walk appends the whole list, reducing the pieces no runner
 // takes on its own goroutine, and the root is the synchronous one.
 func TestAsyncWalkReducesBehindBusyRunners(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	defer DisableAsyncHashing()
@@ -1891,7 +1706,7 @@ func TestAsyncWalkReducesBehindBusyRunners(t *testing.T) { //nolint:paralleltest
 	} {
 		EnableAsyncHashing(tc.workers)
 		st := asyncState.Load()
-		n := lazyFlushChunks/tc.elemChunks*(2*tc.workers+6) + 317
+		n := asyncPiece/tc.elemChunks*(2*tc.workers+6) + 317
 
 		want := driveBusyList(t, NewHasher(), n, tc.elemChunks, tc.cadence, tc.progressive, rootPut, nil)
 
@@ -1901,7 +1716,7 @@ func TestAsyncWalkReducesBehindBusyRunners(t *testing.T) { //nolint:paralleltest
 			stuck  atomic.Bool
 		)
 		hh := NewHasherWithHashFn(gatedHash(gate, func(src []byte) error {
-			if len(src) == lazyFlushChunks*32 {
+			if len(src) >= maxPiece*32 {
 				inline++
 			}
 			return nil
@@ -1935,9 +1750,8 @@ func TestAsyncWalkReducesBehindBusyRunners(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-// A progressive group that would go to a runner is reduced by the walk too
-// when other hashers hold every admission, and its root lands in the group's
-// slot.
+// The pieces of a progressive group that would go to runners are reduced by
+// the walk too when other hashers hold every admission.
 func TestAsyncWalkReducesGroupBehindOtherHashers(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(1)
 	defer DisableAsyncHashing()
@@ -1952,13 +1766,11 @@ func TestAsyncWalkReducesGroupBehindOtherHashers(t *testing.T) { //nolint:parall
 		t.Fatalf("%d of %d admissions held by the parked hasher", len(st.admit), cap(st.admit))
 	}
 
-	// Raw chunks with frequent hints: the groups are finalized from plain
-	// leaves once enough of them are in, the one of a job's size as a job,
-	// the wider ones from megabyte runs reduced ahead of them. With no
-	// runner to take either, the walk reduces them and goes on to finalize
-	// the groups in the same round: the last sequence ends one chunk into
-	// the group behind a complete one.
-	const groupChunks = 16384
+	// Raw chunks with frequent hints: the groups are reduced from plain
+	// leaves once enough of them are in, a piece of a job's size at a time.
+	// With no runner to take one, the walk reduces them and goes on to
+	// complete the groups: the last sequence ends one chunk into the group
+	// behind a complete one.
 	for _, seq := range []asyncSequence{
 		{progressive: true, n: 200000, cadence: 64, limit: 1 << 40},
 		{progressive: true, n: 349525, cadence: 256, limit: 1 << 40},
@@ -1968,7 +1780,7 @@ func TestAsyncWalkReducesGroupBehindOtherHashers(t *testing.T) { //nolint:parall
 
 		groups := 0
 		hh := NewHasherWithHashFn(func(dst, src []byte) error {
-			if len(src) == groupChunks*32 {
+			if len(src) == maxPiece*32 {
 				groups++
 			}
 			return hashtree.HashByteSlice(dst, src)
@@ -1989,6 +1801,91 @@ func TestAsyncWalkReducesGroupBehindOtherHashers(t *testing.T) { //nolint:parall
 	}
 }
 
+// A hasher whose own running jobs hold the last buffer tokens reduces the
+// next pieces itself and gives the admission back.
+func TestAsyncWalkReducesBehindOwnJobs(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(2)
+	defer DisableAsyncHashing()
+	st := asyncState.Load()
+
+	chunk := make([]byte, 32)
+	step := func(hh *Hasher, rng *rand.Rand, i int) {
+		ci := hh.StartTree(sszutils.TreeTypeNone)
+		for c := 0; c < 8; c++ {
+			rng.Read(chunk)
+			hh.Append(chunk)
+		}
+		hh.Merkleize(ci)
+		if (i+1)%256 == 0 {
+			hh.Collapse()
+		}
+	}
+	const total = 16384
+
+	ref := NewHasher()
+	refRng := rand.New(rand.NewSource(17))
+	refIdx := ref.StartTree(sszutils.TreeTypeBinary)
+	for i := 0; i < total; i++ {
+		step(ref, refRng, i)
+	}
+	ref.Merkleize(refIdx)
+	want, err := ref.HashRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gate := make(chan struct{})
+	walked := 0
+	hh := NewHasherWithHashFn(gatedHash(gate, func([]byte) error {
+		walked++
+		return nil
+	}))
+	hh.SetAsyncHashing(true)
+	rng := rand.New(rand.NewSource(17))
+	idx := hh.StartTree(sszutils.TreeTypeBinary)
+	i := 0
+	for ; hh.jobCount == 0 && i < total/2; i++ {
+		step(hh, rng, i)
+	}
+	if hh.jobCount == 0 || hh.jobCount == len(hh.jobRing) {
+		t.Fatalf("%d jobs out of a ring of %d", hh.jobCount, len(hh.jobRing))
+	}
+
+	var held []asyncSpare
+	for len(st.bufs) > 0 {
+		held = append(held, <-st.bufs)
+	}
+	jobs, admitted, before := hh.jobCount, len(st.admit), walked
+	for ; i < total; i++ {
+		step(hh, rng, i)
+	}
+	if hh.jobCount != jobs || len(st.admit) != admitted {
+		t.Errorf("%d jobs and %d admissions without a token, %d and %d before",
+			hh.jobCount, len(st.admit), jobs, admitted)
+	}
+	if walked == before {
+		t.Error("the walk did not reduce the pieces itself")
+	}
+	for _, spare := range held {
+		st.bufs <- spare
+	}
+
+	close(gate)
+	hh.Merkleize(idx)
+	got, err := hh.HashRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("root %x, want %x", got, want)
+	}
+	hh.Reset()
+	if len(st.admit) != 0 || len(st.bufs) != cap(st.bufs) {
+		t.Errorf("%d admissions held, %d of %d buffer tokens returned",
+			len(st.admit), len(st.bufs), cap(st.bufs))
+	}
+}
+
 // A hash error and a panic met while the walk reduces a run itself reach the
 // caller as they do from any other hash call of the walk, and leave nothing
 // of the shared state held.
@@ -1999,12 +1896,12 @@ func TestAsyncWalkReductionFailure(t *testing.T) { //nolint:paralleltest // asyn
 
 	errBackend := errors.New("hash function failed")
 	bytesPut := func(hh *Hasher, b []byte) { hh.PutBytes(b) }
-	n := lazyFlushChunks / 8 * 8
+	n := asyncPiece / 8 * 8
 
 	for _, panics := range []bool{false, true} {
 		gate := make(chan struct{})
 		hh := NewHasherWithHashFn(gatedHash(gate, func(src []byte) error {
-			if len(src) != lazyFlushChunks*32 {
+			if len(src) != asyncPiece*32 {
 				return nil
 			}
 			if panics {
@@ -2073,7 +1970,7 @@ func TestAsyncWalkReductionAllocFree(t *testing.T) { //nolint:paralleltest // as
 
 	values := [][]byte{smallValue(1, 0, 48), smallValue(2, 1, 96)}
 	hh := NewHasherWithHashFn(hashtree.HashByteSlice)
-	n := lazyFlushChunks / 8 * 12
+	n := asyncPiece / 8 * 12
 	walk := func() {
 		hh.SetAsyncHashing(true)
 		idx := hh.StartTree(sszutils.TreeTypeBinary)
@@ -2109,7 +2006,7 @@ func TestAsyncHashErrSettlesJobs(t *testing.T) { //nolint:paralleltest // async 
 
 	errBackend := errors.New("hash backend unavailable")
 	const elemChunks = 8
-	n := lazyFlushChunks/elemChunks + 10
+	n := asyncPiece/elemChunks + 10
 	refused := smallValue(n-20, 0, 48) // among the last values of the run a job takes
 	hh := NewHasherWithHashFn(func(dst, src []byte) error {
 		if bytes.Contains(src, refused) {
@@ -2154,7 +2051,7 @@ func TestAsyncHandoffFullWalkReducesJob(t *testing.T) { //nolint:paralleltest //
 	jobs := make([]*asyncJob, 0, workers+cap(asyncHandoff))
 	hand := func(fn HashFn) {
 		st.admit <- struct{}{}
-		job := &asyncJob{st: st, fn: fn, in: make([]byte, 64), outLen: 32, chunk: 32, done: make(chan struct{}, 1)}
+		job := &asyncJob{st: st, fn: fn, in: make([]byte, 64), chunk: 32, done: make(chan struct{}, 1)}
 		ensureAsyncRunner(st)
 		asyncHandoff <- job
 		jobs = append(jobs, job)
@@ -2175,7 +2072,7 @@ func TestAsyncHandoffFullWalkReducesJob(t *testing.T) { //nolint:paralleltest //
 	}
 
 	bytesPut := func(hh *Hasher, b []byte) { hh.PutBytes(b) }
-	n := lazyFlushChunks/8*2 + 10
+	n := asyncPiece/8*2 + 10
 	want := driveBusyList(t, NewHasher(), n, 8, 256, false, func(hh *Hasher, b []byte) { hh.PutBytes(smallValueRoot(b)) }, nil)
 
 	// The walk runs on this goroutine; should it wait for room in the queue,
@@ -2209,16 +2106,15 @@ func TestAsyncHandoffFullWalkReducesJob(t *testing.T) { //nolint:paralleltest //
 	}
 }
 
-// A run of exactly as many queued entries as it has chunks goes to its job
-// with all of them: the walk does not hash the full queue itself one entry
-// before the run is handed over. Both queues are covered, the list climbs
-// with a list of single-chunk lists and the small values with a list of
-// 48-byte values.
+// A piece goes to its job with all the entries queued for its chunks: the
+// walk does not hash a queue itself before the piece is handed over. Both
+// kinds of queue are covered, the climbs with a list of single-chunk lists
+// and the subtrees with a list of 48-byte values.
 func TestAsyncFullQueueTravelsWithJob(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
 	EnableAsyncHashing(2)
 	defer DisableAsyncHashing()
 
-	const n = lazyFlushChunks
+	const n = asyncPiece
 	for _, tc := range []struct {
 		name string
 		put  func(hh *Hasher, i int)
@@ -2252,7 +2148,7 @@ func TestAsyncFullQueueTravelsWithJob(t *testing.T) { //nolint:paralleltest // a
 		walker := curGoroutine()
 		var onWalker, onRunner atomic.Int64
 		hh := NewHasherWithHashFn(func(dst, src []byte) error {
-			if len(src) == n*64 {
+			if len(src) >= n*16 {
 				if curGoroutine() == walker {
 					onWalker.Add(1)
 				} else {
@@ -2266,7 +2162,7 @@ func TestAsyncFullQueueTravelsWithJob(t *testing.T) { //nolint:paralleltest // a
 			t.Errorf("%s: async root %x, want %x", tc.name, got, want)
 		}
 		if onWalker.Load() != 0 || onRunner.Load() == 0 {
-			t.Errorf("%s: %d full-queue hash calls on the walk and %d in a job, want all in a job",
+			t.Errorf("%s: %d hash calls of a queue on the walk and %d in a job, want all in a job",
 				tc.name, onWalker.Load(), onRunner.Load())
 		}
 	}
