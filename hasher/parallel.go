@@ -44,11 +44,13 @@ type parallelWalk struct {
 	ranges sszutils.RangeHasher
 
 	// The spans begin at element first. roots is where their roots go, one
-	// chunk each, and scope what the hasher of a span opens for it.
-	first int
-	spans int
-	roots []byte
-	scope sszutils.TreeType
+	// chunk each, and scope what the hasher of a span opens for it. rootBuf
+	// is the memory of the roots, kept for the next walk.
+	first   int
+	spans   int
+	roots   []byte
+	rootBuf []byte
+	scope   sszutils.TreeType
 
 	// next is the span handed out next. A failure sets it past the last
 	// span, so no further one is started.
@@ -191,17 +193,18 @@ func (h *Hasher) handWalk(want int) {
 // goroutine.
 func (h *Hasher) WalkParallel(n int, data unsafe.Pointer, walk any, ranges sszutils.RangeHasher) error {
 	st := h.asyncShared()
-	if st == nil || h.spanWalker || h.layerCount < 0 {
+	if st == nil || h.spanWalker || h.top < 0 {
 		return ranges.HashRange(h, data, walk, 0, n)
 	}
-	layer := &h.layers[h.layerCount]
+	si := h.top
+	s := &h.scopes[si]
 	first := 0
-	if layer.progressive {
+	if s.progressive {
 		first = parallelFirst
 	}
 	spans := (n - first) >> parallelSpanShift
-	if spans < 2 || !layer.incremental || layer.legacy || layer.packed || layer.spread != 0 ||
-		layer.collapsed || layer.pendCount > 0 || len(h.buf) != layer.bufIdx {
+	if spans < 2 || !s.incremental || s.legacy || s.packed || s.spread != 0 ||
+		s.streamed || len(h.buf) != s.idx {
 		return ranges.HashRange(h, data, walk, 0, n)
 	}
 
@@ -210,26 +213,20 @@ func (h *Hasher) WalkParallel(n int, data unsafe.Pointer, walk any, ranges sszut
 		// nothing in the background, so that the spans begin a group.
 		h.async = false
 		err := ranges.HashRange(h, data, walk, 0, first)
-		if err == nil {
-			layer = &h.layers[h.layerCount]
-			if layer.pendCount > 0 {
-				h.flushPending(layer, false)
-			}
-			h.maybeCollapseProgressive(layer)
+		if err == nil && h.top == si {
+			h.absorb(si, false)
 		}
 		h.async = true
 		if err != nil {
 			return err
 		}
-		if layer = &h.layers[h.layerCount]; len(h.buf) != h.activeSubtreeStart(layer) {
+		if s = &h.scopes[si]; h.top != si || len(h.buf) != s.idx || s.count != 0 ||
+			(uint64(1)<<(2*uint(s.groups))-1)/3 != parallelFirst {
 			return ranges.HashRange(h, data, walk, first, n)
 		}
 	}
 
 	chunk := h.chunk
-	base := len(h.buf)
-	h.appendZeros(spans * chunk)
-
 	w := h.par
 	if w == nil {
 		w = &parallelWalk{h: h}
@@ -237,11 +234,12 @@ func (h *Hasher) WalkParallel(n int, data unsafe.Pointer, walk any, ranges sszut
 	}
 	w.st, w.data, w.walk, w.ranges = st, data, walk, ranges
 	w.first, w.spans = first, spans
-	// Nothing is appended to the buffer while the spans are walked, so the
-	// goroutines write their roots straight into it.
-	w.roots = h.buf[base : base+spans*chunk]
+	if cap(w.rootBuf) < spans*chunk {
+		w.rootBuf = make([]byte, spans*chunk)
+	}
+	w.roots = w.rootBuf[:spans*chunk]
 	w.scope = sszutils.TreeTypeBinary
-	if layer.sized {
+	if s.sized {
 		w.scope |= sszutils.TreeTypeUnpacked
 	}
 	w.next.Store(0)
@@ -271,6 +269,7 @@ func (h *Hasher) WalkParallel(n int, data unsafe.Pointer, walk any, ranges sszut
 	clear(w.jobs[:w.handed])
 
 	err, panicked := w.err, w.panicked
+	roots := w.roots
 	w.st, w.data, w.walk, w.ranges, w.roots, w.err, w.panicked = nil, nil, nil, nil, nil, nil, nil
 	if panicked != nil {
 		panic(panicked)
@@ -281,18 +280,7 @@ func (h *Hasher) WalkParallel(n int, data unsafe.Pointer, walk any, ranges sszut
 
 	// The span roots are nodes of the scope, a span's depth above its
 	// leaves.
-	layer = &h.layers[h.layerCount]
-	layer.collapsed = true
-	layer.counts = [maxTreeDepth]uint32{}
-	layer.counts[parallelSpanShift] = uint32(spans)
-	layer.maxDepth = parallelSpanShift
-	if layer.progressive {
-		// The groups the spans complete are closed on this goroutine: a
-		// handful of hashes of span roots.
-		h.async = false
-		h.maybeCollapseProgressive(layer)
-		h.async = true
-	}
+	h.absorbNodes(si, roots, parallelSpanShift)
 
 	return ranges.HashRange(h, data, walk, first+spans<<parallelSpanShift, n)
 }

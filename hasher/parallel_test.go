@@ -517,3 +517,35 @@ func TestWalkParallelAllocs(t *testing.T) { //nolint:paralleltest // async hashi
 		}
 	}
 }
+
+// A progressive scope whose first elements fail, or leave something other
+// than one chunk each, is walked by the calling goroutine alone.
+func TestWalkParallelProgressiveFirstElements(t *testing.T) { //nolint:paralleltest // async hashing is a process-wide switch
+	EnableAsyncHashing(8)
+	t.Cleanup(DisableAsyncHashing)
+
+	s := walkList(parallelFirst + 4*parallelSpan)
+	pairs := func(hh sszutils.HashWalker, s []int, from, to int) error {
+		for i := from; i < to; i++ {
+			hh.PutUint64(uint64(s[i]))
+			hh.PutUint64(uint64(s[i]) + 1)
+		}
+		return nil
+	}
+	want := listRoot(t, NewHasher(), s, pairs, 0, true, false)
+	hh := NewHasher()
+	hh.SetAsyncHashing(true)
+	if got := listRoot(t, hh, s, pairs, 0, true, true); !bytes.Equal(got, want) {
+		t.Fatalf("root %x, want %x", got, want)
+	}
+
+	failing := walkList(parallelFirst + 4*parallelSpan)
+	failing[5] = -1
+	hh = NewHasher()
+	hh.SetAsyncHashing(true)
+	hh.StartTree(sszutils.TreeTypeProgressive)
+	err := sszutils.WalkElements(hh, failing, walkRange(walkElems["root"], -1))
+	if err == nil || err.Error() != "element 5" {
+		t.Fatalf("error %v, want that of element 5", err)
+	}
+}
