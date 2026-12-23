@@ -54,8 +54,6 @@ Every case runs on both engines. The test ends with a tally per format, and
 each case that is not a plain pass falls into one of these groups:
 
 - **Feature not in the library.** The two formats above.
-- **Type not expressible in the library.** A list, byte list or bit list with
-  a capacity of zero. The library reads a limit of zero as "no limit stated".
 - **Illegal type not expressible in Go.** Declarations such as a 24-bit
   integer or a progressive container layout that ends on a gap. Go has no
   spelling for them, so they cannot reach the library.

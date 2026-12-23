@@ -1255,12 +1255,9 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	}
 
 	if len(maxSizeHints) > 0 {
-		// A resolved limit of 0 is a "no limit" placeholder (ssz-max:"0", with
-		// the real limit supplied dynamically via dynssz-max), not a limit of
-		// zero. The reflection type cache reads it the same way; treating it as
-		// a real limit here made the two engines disagree on which values are
-		// valid and on the resulting root.
-		if !maxSizeHints[0].NoValue && maxSizeHints[0].Size > 0 {
+		// A numeric zero states no limit: it is the placeholder for a limit
+		// that dynssz-max supplies. Only "empty" declares a limit of zero.
+		if !maxSizeHints[0].NoValue && (maxSizeHints[0].Size > 0 || maxSizeHints[0].Empty) {
 			desc.SszTypeFlags |= ssztypes.SszTypeFlagHasLimit
 			desc.Limit = maxSizeHints[0].Size
 		}
@@ -1344,6 +1341,9 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 		}
 	}
 
+	if err := ssztypes.ValidateEmptyMax(sszType, sizeHints, maxSizeHints); err != nil {
+		return nil, err
+	}
 	desc.SszType = sszType
 
 	// Check type compatibility and build descriptor based on SSZ type

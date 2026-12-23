@@ -4699,3 +4699,47 @@ func TestTypeHintOverridesOnlyAnotherType(t *testing.T) {
 		}
 	}
 }
+
+// The parser reads ssz-max:"empty" as the reflection type cache does: a limit
+// of zero on the list or bitlist it reaches, and a refusal anywhere else.
+func TestParserEmptyMax(t *testing.T) {
+	field := func(typ types.Type) *types.Var {
+		return types.NewField(token.NoPos, nil, "Items", typ, false)
+	}
+	bytesType := types.NewSlice(types.Typ[types.Uint8])
+
+	for tag, limited := range map[string]bool{
+		`ssz-max:"empty"`: true,
+		`ssz-type:"progressive-list" ssz-max:"empty"`:    true,
+		`ssz-type:"bitlist" ssz-max:"empty"`:             true,
+		`ssz-type:"progressive-list" ssz-max:"0"`:        false,
+		`ssz-type:"progressive-list" ssz-max:"?"`:        false,
+		`ssz-type:"progressive-bitlist" ssz-max:"empty"`: true,
+	} {
+		desc, err := NewParser().GetTypeDescriptor(types.NewStruct([]*types.Var{field(bytesType)}, []string{tag}), nil, nil, nil)
+		if err != nil {
+			t.Errorf("%s: %v", tag, err)
+			continue
+		}
+		fieldDesc := desc.ContainerDesc.Fields[0].Type
+		if got := fieldDesc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0; got != limited || fieldDesc.Limit != 0 {
+			t.Errorf("%s: limited=%v limit=%d, want %v and 0", tag, got, fieldDesc.Limit, limited)
+		}
+	}
+
+	for tag, want := range map[string]string{
+		`ssz-max:"empty" ssz-type:"progressive-list" ssz-size:"1"`:    "cannot be combined with a concrete size",
+		`ssz-max:"empty" ssz-type:"progressive-list" dynssz-size:"N"`: "cannot be combined with a concrete size",
+		`ssz-max:"empty" ssz-type:"progressive-list" dynssz-max:"N"`:  "cannot be combined with dynssz-max",
+		`ssz-max:"empty" ssz-type:"progressive-list" dynssz-max:"0"`:  "cannot be combined with dynssz-max",
+		`ssz-max:"empty" ssz-type:"vector" ssz-size:"1"`:              "only applies to lists and bitlists",
+		`ssz-max:"?,?,empty" ssz-type:"progressive-list"`:             "only applies to lists and bitlists",
+		`ssz-max:"?,empty" ssz-type:"bitlist"`:                        "cannot apply beyond the bitlist dimension",
+		`ssz-max:"?,empty" ssz-type:"progressive-bitlist"`:            "cannot apply beyond the bitlist dimension",
+	} {
+		_, err := NewParser().GetTypeDescriptor(types.NewStruct([]*types.Var{field(bytesType)}, []string{tag}), nil, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", tag, err, want)
+		}
+	}
+}

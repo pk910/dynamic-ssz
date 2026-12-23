@@ -7677,3 +7677,161 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 		}
 	}
 }
+
+// A list or bitlist declared with ssz-max:"empty" holds nothing: every path of
+// both engines refuses a value, and the empty one keeps the encoding and root
+// of an empty list. The same shapes under the ssz-max:"0" placeholder state no
+// limit and take the values.
+func TestEmptyMaxLists(t *testing.T) {
+	type legacyUnmarshaler interface {
+		UnmarshalSSZ(buf []byte) error
+	}
+	type unbounded struct {
+		Bytes    []byte   `ssz-type:"progressive-list" ssz-max:"0"`
+		Words    []uint64 `ssz-type:"progressive-list" ssz-max:"0"`
+		Rows     [][]byte `ssz-type:"progressive-list,progressive-list" ssz-max:"0,0"`
+		Plain    []byte   `ssz-max:"0"`
+		Bits     []byte   `ssz-type:"bitlist" ssz-max:"0"`
+		ProgBits []byte   `ssz-type:"progressive-bitlist" ssz-max:"0"`
+	}
+	reflection := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation())
+	// An empty progressive list has the root in the consensus-specs Deposits
+	// at_limit vector: SHA-256 of a zero tree root and a zero length chunk.
+	emptyListRoot := sha256.Sum256(make([]byte, 64))
+	pair := func(left, right [32]byte) [32]byte { return sha256.Sum256(append(left[:], right[:]...)) }
+	two := pair(emptyListRoot, emptyListRoot)
+	wantRoot := pair(pair(two, two), pair(two, emptyListRoot))
+	wantWire := []byte{24, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0, 25, 0, 0, 0, 1, 1}
+	isEmpty := func(value EmptyMaxLists) bool {
+		return len(value.Bytes)+len(value.Words)+len(value.Rows)+len(value.Plain) == 0 &&
+			bytes.Equal(value.Bits, []byte{1}) && bytes.Equal(value.ProgBits, []byte{1})
+	}
+
+	for _, engine := range []struct {
+		name string
+		ds   *dynssz.DynSsz
+	}{
+		{"reflection", reflection},
+		{"generated", dynssz.NewDynSsz(nil)},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			empty := EmptyMaxLists{Bits: []byte{1}, ProgBits: []byte{1}}
+			legacy, generated := any(&empty).(legacyUnmarshaler)
+			if engine.name == "generated" {
+				if !generated {
+					t.Skip("no generated code present")
+				}
+				if _, ok := any(&empty).(sszutils.DynamicDecoder); !ok {
+					t.Fatal("missing generated streaming decoder")
+				}
+				if err := legacy.UnmarshalSSZ(wantWire); err != nil {
+					t.Fatalf("legacy decode rejected an empty list: %v", err)
+				}
+			}
+			wire, err := engine.ds.MarshalSSZ(&empty)
+			if err != nil || !bytes.Equal(wire, wantWire) {
+				t.Fatalf("empty encoding = %x, %v; want %x", wire, err, wantWire)
+			}
+			var buf bytes.Buffer
+			if err := engine.ds.MarshalSSZWriter(&empty, &buf); err != nil || !bytes.Equal(buf.Bytes(), wantWire) {
+				t.Fatalf("empty stream encoding = %x, %v; want %x", buf.Bytes(), err, wantWire)
+			}
+			if root, err := engine.ds.HashTreeRoot(&empty); err != nil || root != wantRoot {
+				t.Fatalf("empty root = %x, %v; want %x", root, err, wantRoot)
+			}
+
+			for _, example := range []struct {
+				name  string
+				value unbounded
+			}{
+				{"bytes", unbounded{Bytes: []byte{1}}},
+				{"words", unbounded{Words: []uint64{1}}},
+				{"rows", unbounded{Rows: [][]byte{{}}}},
+				{"plain", unbounded{Plain: []byte{1}}},
+				{"bits", unbounded{Bits: []byte{2}}},
+				{"progressive bits", unbounded{ProgBits: []byte{2}}},
+			} {
+				t.Run(example.name, func(t *testing.T) {
+					if example.value.Bits == nil {
+						example.value.Bits = []byte{1}
+					}
+					if example.value.ProgBits == nil {
+						example.value.ProgBits = []byte{1}
+					}
+					wire, err := reflection.MarshalSSZ(&example.value)
+					if err != nil {
+						t.Fatalf("the ssz-max:\"0\" placeholder refused a value: %v", err)
+					}
+					value := EmptyMaxLists(example.value)
+					if _, err := engine.ds.MarshalSSZ(&value); err == nil {
+						t.Error("buffer marshal accepted a nonempty list")
+					}
+					if err := engine.ds.MarshalSSZWriter(&value, &bytes.Buffer{}); err == nil {
+						t.Error("stream marshal accepted a nonempty list")
+					}
+					if _, err := engine.ds.HashTreeRoot(&value); err == nil {
+						t.Error("hash accepted a nonempty list")
+					}
+					if err := engine.ds.UnmarshalSSZ(&value, wire); err == nil {
+						t.Error("buffer decode accepted a nonempty list")
+					}
+					if err := engine.ds.UnmarshalSSZReader(&value, bytes.NewReader(wire), len(wire)); err == nil {
+						t.Error("stream decode accepted a nonempty list")
+					}
+					if legacyValue, ok := any(&value).(legacyUnmarshaler); ok && engine.name == "generated" {
+						if err := legacyValue.UnmarshalSSZ(wire); err == nil {
+							t.Error("legacy decode accepted a nonempty list")
+						}
+					}
+					value = EmptyMaxLists(example.value)
+					if err := engine.ds.UnmarshalSSZ(&value, wantWire); err != nil || !isEmpty(value) {
+						t.Fatalf("buffer decode did not clear previous contents: %+v, %v", value, err)
+					}
+					value = EmptyMaxLists(example.value)
+					if err := engine.ds.UnmarshalSSZReader(&value, bytes.NewReader(wantWire), len(wantWire)); err != nil || !isEmpty(value) {
+						t.Fatalf("stream decode did not clear previous contents: %+v, %v", value, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// An empty limit past the first dimension bounds the element it reaches: the
+// rows of a bounded list, and the list behind an optional-list pointer.
+func TestEmptyMaxNestedLists(t *testing.T) {
+	// Two dynamic fields, each containing one empty list.
+	wire := []byte{8, 0, 0, 0, 12, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0}
+	for _, engine := range []struct {
+		name string
+		ds   *dynssz.DynSsz
+	}{
+		{"reflection", dynssz.NewDynSsz(nil, dynssz.WithNoDelegation())},
+		{"generated", dynssz.NewDynSsz(nil)},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			var value EmptyMaxNestedLists
+			if _, generated := any(&value).(sszutils.DynamicMarshaler); engine.name == "generated" && !generated {
+				t.Skip("no generated code present")
+			}
+			if err := engine.ds.UnmarshalSSZ(&value, wire); err != nil {
+				t.Fatal(err)
+			}
+			if len(value.Rows) != 1 || len(value.Rows[0]) != 0 || value.Optional == nil || len(*value.Optional) != 0 {
+				t.Fatalf("unexpected nested lists: %+v", value)
+			}
+			if got, err := engine.ds.MarshalSSZ(&value); err != nil || !bytes.Equal(got, wire) {
+				t.Fatalf("nested encoding = %x, %v; want %x", got, err, wire)
+			}
+			value.Rows[0] = []byte{1}
+			if _, err := engine.ds.MarshalSSZ(&value); err == nil {
+				t.Error("marshal accepted a nonempty inner list")
+			}
+			value.Rows[0] = nil
+			*value.Optional = []byte{1}
+			if _, err := engine.ds.MarshalSSZ(&value); err == nil {
+				t.Error("marshal accepted a nonempty optional list element")
+			}
+		})
+	}
+}

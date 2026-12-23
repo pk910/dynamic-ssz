@@ -985,7 +985,7 @@ func (ctx *decoderContext) unmarshalList(desc *ssztypes.TypeDescriptor, varName 
 	case maxExpression != nil:
 		maxVar = ctx.exprVars.getExprVar(*maxExpression, desc.Limit)
 		hasMax = true
-	case desc.Limit > 0:
+	case desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0:
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:
@@ -1344,7 +1344,7 @@ func (ctx *decoderContext) unmarshalBitlist(desc *ssztypes.TypeDescriptor, varNa
 	case maxExpression != nil:
 		maxVar = ctx.exprVars.getExprVar(*maxExpression, desc.Limit)
 		hasMax = true
-	case desc.Limit > 0:
+	case desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0:
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:
