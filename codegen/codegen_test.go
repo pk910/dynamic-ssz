@@ -5166,6 +5166,19 @@ func TestGenerateCustomStaticMethodGuard(t *testing.T) {
 	if code := generate(reflect.TypeFor[guardBakedHolder](), WithoutDynamicExpressions()); strings.Contains(code, refusal) {
 		t.Errorf("static build guards the static methods:\n%s", code)
 	}
+	// Its streaming methods take the spec, and so do the sizes they read.
+	stream := generate(reflect.TypeFor[guardBakedHolder](), WithoutDynamicExpressions(), WithCreateEncoderFn(), WithCreateDecoderFn())
+	_, encoder, _ := strings.Cut(stream, "func (t *guardBakedHolder) MarshalSSZEncoder(")
+	encoder, _, _ = strings.Cut(encoder, "\n}\n")
+	if !strings.Contains(encoder, "has only a static marshaler"+refusal) {
+		t.Errorf("static build's streaming encoder does not guard the static marshalers:\n%s", encoder)
+	}
+	if !regexp.MustCompile(`exprs\[\d\] != 8 \{\s+return -1`).MatchString(encoder) {
+		t.Errorf("static build's streaming encoder does not refuse the static sizer:\n%s", encoder)
+	}
+	if !strings.Contains(stream, "has only a static unmarshaler"+refusal) {
+		t.Errorf("static build's streaming decoder does not guard the static unmarshalers:\n%s", stream)
+	}
 	if code := generate(reflect.TypeFor[guardPlainHolder](), WithCreateEncoderFn(), WithCreateDecoderFn()); strings.Contains(code, refusal) {
 		t.Errorf("a custom type that declares nothing from the spec is guarded:\n%s", code)
 	}
