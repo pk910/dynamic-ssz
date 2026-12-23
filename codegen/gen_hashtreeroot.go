@@ -961,7 +961,7 @@ func (ctx *hashTreeRootContext) hashList(desc *ssztypes.TypeDescriptor, varName 
 
 		hasMax = true
 		maxVar = exprVar
-	case desc.Limit > 0:
+	case desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0:
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:
@@ -1109,7 +1109,7 @@ func (ctx *hashTreeRootContext) hashBitlist(desc *ssztypes.TypeDescriptor, varNa
 		exprVar := ctx.exprVars.getExprVar(*maxExpression, desc.Limit)
 
 		maxVar = exprVar
-	} else if desc.Limit > 0 {
+	} else if desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0 {
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 	}
 

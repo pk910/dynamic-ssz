@@ -173,6 +173,12 @@ value that is missing (or resolves to zero) stays an error there — a missing
 limit must not silently un-bound the list. Spell explicit unboundedness
 without a `dynssz-max`.
 
+Use `ssz-max:"empty"` for a list or bitlist that must have zero elements.
+This also works for progressive lists and bitlists. The field stays
+variable-size, and an empty value keeps its wire encoding. Do not declare
+a concrete size or `dynssz-max` for the same dimension. `ssz-max:"0"` is the
+placeholder described above and states no limit.
+
 Writing `?` is often the only way to reach a dimension further in, because the
 tags are positional. A dimension whose length comes from its Go type has to be
 skipped in both families to leave room for the ones that need a length and a
@@ -183,6 +189,10 @@ limit:
 // because the array type already gives it a length.
 Grid [2][][]byte `ssz-size:"?,?,4" ssz-max:"?,8"`
 ```
+
+`optional-list` keeps its outer cap of one and passes size and max hints to
+its element. For example, `ssz-max:"empty"` on a `*[]byte` tagged
+`ssz-type:"optional-list,list"` bounds the pointed-to list, not the wrapper.
 
 ### ssz-size
 
@@ -339,7 +349,7 @@ type Advanced struct {
 Like the size tags, `ssz-type` names one dimension per level of nesting, and a
 type with no element is where they run out. Naming fewer dimensions than the
 type has is fine; naming more is accepted and the surplus is ignored, as is a
-limit that reaches a type with no capacity (a container or a basic type):
+numeric limit that reaches a type with no capacity (a container or a basic type):
 
 ```go
 Grid  [][]uint64 `ssz-type:"list,list,uint64" ssz-max:"8,8"`  // three levels, three names
@@ -348,12 +358,13 @@ Extra []uint64   `ssz-type:"list,uint64,uint32" ssz-max:"8"`  // the trailing ui
 ```
 
 A limit on a fixed-length dimension is still rejected: a vector has no
-capacity to bound.
+capacity to bound. An `empty` hint must reach a list or bitlist dimension;
+surplus `empty` hints are rejected.
 
-The surplus, and such a limit, do not change the encoding, but they still
-count as tags the field adds: a type with its own SSZ methods is then described
-inline from its fields, like any field whose tags override the type, and its
-methods are not called:
+Ignored hints do not change the encoding, but they still count as tags the
+field adds: a type with its own SSZ methods is then described inline from
+its fields, like any field whose tags override the type, and its methods are
+not called:
 
 ```go
 A Inner `ssz-type:"container,uint32"` // same bytes, but Inner's own methods are not called

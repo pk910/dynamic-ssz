@@ -90,8 +90,6 @@ const (
 	// outcomeStricter is a case the suite refuses beyond what the
 	// specification requires, where the library follows the specification.
 	outcomeStricter
-	// outcomeUnsupported is a case whose legal type the library cannot spell.
-	outcomeUnsupported
 	// outcomeInexpressible is an illegal declaration Go cannot spell either.
 	outcomeInexpressible
 	// outcomeDiverges is a known divergence listed in knownDivergences.
@@ -102,7 +100,6 @@ const (
 var outcomeNames = map[outcome]string{
 	outcomePassed:        "passed",
 	outcomeStricter:      "spec-faithful where the suite is stricter",
-	outcomeUnsupported:   "type not expressible in the library",
 	outcomeInexpressible: "illegal type not expressible in Go",
 	outcomeDiverges:      "known divergence",
 	outcomeNotApplicable: "feature not in the library",
@@ -239,11 +236,6 @@ func runCase(t *testing.T, dss map[string]*dynssz.DynSsz, root, format string, c
 		key, keyErr := v.TypeDescriptor.Key()
 		if keyErr != nil {
 			tb.Fatalf("descriptor key: %v", keyErr)
-		}
-
-		if _, unsupported := unsupportedTypes[key]; unsupported {
-			result = outcomeUnsupported
-			return
 		}
 
 		newValue, ok := vectorTypes[key]

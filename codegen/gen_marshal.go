@@ -869,7 +869,7 @@ func (ctx *marshalContext) marshalList(desc *ssztypes.TypeDescriptor, varName st
 
 		hasMax = true
 		maxVar = exprVar
-	case desc.Limit > 0:
+	case desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0:
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:
@@ -1007,7 +1007,7 @@ func (ctx *marshalContext) marshalBitlist(desc *ssztypes.TypeDescriptor, varName
 
 		hasMax = true
 		maxVar = exprVar
-	case desc.Limit > 0:
+	case desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0:
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:

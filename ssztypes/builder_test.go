@@ -7,6 +7,7 @@ package ssztypes
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -111,5 +112,68 @@ func TestDelegatedStaticSizeViewSizerServesNothing(t *testing.T) {
 	_, sized, err := newBuilder(tc).delegatedStaticSize(desc, reflect.TypeOf(delegatedViewNilRuntime{}))
 	if sized || !errors.Is(err, sszutils.ErrMissingInterface) {
 		t.Fatalf("sized=%v err=%v, want ErrMissingInterface", sized, err)
+	}
+}
+
+// A list or bitlist declared empty carries a limit of zero, which the
+// ssz-max:"0" placeholder does not state.
+func TestEmptyMaxDescriptor(t *testing.T) {
+	type lists struct {
+		Empty    []uint64   `ssz-max:"empty"`
+		Prog     []uint64   `ssz-type:"progressive-list" ssz-size:"?" ssz-max:"empty"`
+		Bits     []byte     `ssz-type:"bitlist" ssz-max:"empty"`
+		Rows     [][]uint64 `ssz-max:"2,empty"`
+		Optional *[]byte    `ssz-type:"optional-list,list" ssz-max:"empty"`
+		Zero     []uint64   `ssz-max:"0"`
+		Bounded  []uint64   `ssz-max:"4"`
+	}
+
+	desc, err := NewTypeCache(nil).GetTypeDescriptor(reflect.TypeOf(lists{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	fields := desc.ContainerDesc.Fields
+	for i, want := range []struct {
+		limited bool
+		limit   uint64
+	}{{true, 0}, {true, 0}, {true, 0}, {true, 2}, {true, 1}, {false, 0}, {true, 4}} {
+		fieldDesc := fields[i].Type
+		if limited := fieldDesc.SszTypeFlags&SszTypeFlagHasLimit != 0; limited != want.limited || fieldDesc.Limit != want.limit {
+			t.Errorf("%s: limited=%v limit=%d, want %v and %d", fields[i].Name, limited, fieldDesc.Limit, want.limited, want.limit)
+		}
+	}
+
+	for _, inner := range []*TypeDescriptor{fields[3].Type.ElemDesc, fields[4].Type.ElemDesc} {
+		if inner.SszTypeFlags&SszTypeFlagHasLimit == 0 || inner.Limit != 0 {
+			t.Errorf("element %v: flags %b limit %d, want a limit of zero", inner.Type, inner.SszTypeFlags, inner.Limit)
+		}
+	}
+
+	if fields[0].Type.SszTypeFlags&SszTypeFlagNoSszRoot != 0 {
+		t.Error("an empty list is marked as having no SSZ root")
+	}
+}
+
+// emptyMaxConflicts are the tags that declare an empty limit where it cannot
+// apply, on a []byte field, with the reason each is refused for.
+var emptyMaxConflicts = map[string]string{
+	`ssz-max:"empty" ssz-type:"progressive-list" ssz-size:"1"`:    "cannot be combined with a concrete size",
+	`ssz-max:"empty" ssz-type:"progressive-list" dynssz-size:"N"`: "cannot be combined with a concrete size",
+	`ssz-max:"empty" ssz-type:"progressive-list" dynssz-max:"N"`:  "cannot be combined with dynssz-max",
+	`ssz-max:"empty" ssz-type:"progressive-list" dynssz-max:"0"`:  "cannot be combined with dynssz-max",
+	`ssz-max:"empty" ssz-type:"vector" ssz-size:"1"`:              "only applies to lists and bitlists",
+	`ssz-max:"?,?,empty" ssz-type:"progressive-list"`:             "only applies to lists and bitlists",
+	`ssz-max:"?,empty" ssz-type:"bitlist"`:                        "cannot apply beyond the bitlist dimension",
+	`ssz-max:"?,empty" ssz-type:"progressive-bitlist"`:            "cannot apply beyond the bitlist dimension",
+}
+
+func TestEmptyMaxConflictingTags(t *testing.T) {
+	for tag, want := range emptyMaxConflicts {
+		shape := reflect.StructOf([]reflect.StructField{{Name: "Items", Type: reflect.TypeOf([]byte(nil)), Tag: reflect.StructTag(tag)}})
+		tc := NewTypeCache(&dummyDynamicSpecs{specValues: map[string]uint64{"N": 1}})
+		if _, err := tc.GetTypeDescriptor(shape, nil, nil, nil); !errors.Is(err, sszutils.ErrInvalidTag) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want ErrInvalidTag with %q", tag, err, want)
+		}
 	}
 }

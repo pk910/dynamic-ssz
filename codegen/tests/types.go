@@ -390,6 +390,23 @@ type ProgIndexOnly struct {
 
 var ProgIndexOnly_Payload = ProgIndexOnly{A: 1, B: 2, C: 3}
 
+// EmptyMaxLists declares a limit of zero on each list and bitlist shape, which
+// ssz-max:"0" cannot: that is the placeholder for no limit.
+type EmptyMaxLists struct {
+	Bytes    []byte   `ssz-type:"progressive-list" ssz-max:"empty"`
+	Words    []uint64 `ssz-type:"progressive-list" ssz-size:"?" ssz-max:"empty"`
+	Rows     [][]byte `ssz-type:"progressive-list,progressive-list" ssz-max:"empty,0"`
+	Plain    []byte   `ssz-max:"empty"`
+	Bits     []byte   `ssz-type:"bitlist" ssz-max:"empty"`
+	ProgBits []byte   `ssz-type:"progressive-bitlist" ssz-max:"empty"`
+}
+
+// EmptyMaxNestedLists carries the empty limit past the first dimension.
+type EmptyMaxNestedLists struct {
+	Rows     [][]byte `ssz-type:"list,progressive-list" ssz-max:"2,empty"`
+	Optional *[]byte  `ssz-type:"optional-list,list" ssz-max:"empty"`
+}
+
 // ZeroMaxList exercises ssz-max:"0", which is a "no limit" placeholder rather
 // than a limit of zero -- the real limit is expected from dynssz-max. A list
 // with no limit has no SSZ hash tree root, so the type needs extended types,
