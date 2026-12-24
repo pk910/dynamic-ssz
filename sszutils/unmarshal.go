@@ -121,6 +121,17 @@ func DecodeUint64Slice[T ~uint64](dec Decoder, dst []T) error {
 	return err
 }
 
+// DecodeFixedBytesSlice reads dst, a slice whose elements are fixed-size byte
+// arrays (e.g. []Root where Root is [32]byte), from a Decoder with one read:
+// the elements are contiguous with no padding, as in UnmarshalFixedBytesSlice.
+func DecodeFixedBytesSlice[T any](dec Decoder, dst []T) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	_, err := dec.DecodeBytes(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(dst))), len(dst)*int(unsafe.Sizeof(dst[0]))))
+	return err
+}
+
 // ---- offset functions ----
 
 // ReadOffset reads an offset from buf. A short buffer is treated as zero-padded
