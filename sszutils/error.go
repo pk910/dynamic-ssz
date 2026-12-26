@@ -80,10 +80,12 @@ var (
 	ErrMaxDepthExceeded = fmt.Errorf("maximum nesting depth exceeded")
 
 	// ErrHashAlgorithmMismatch is returned when a call names a hash algorithm
-	// other than the one the given hash walker compresses with, and when a
-	// type that offers only an argument-less HashTreeRoot(), which hashes
-	// with SHA256, is hashed by a walker of another hash.
-	ErrHashAlgorithmMismatch = fmt.Errorf("hash walker compresses with another hash algorithm")
+	// other than the one the given hash walker compresses with, when a type
+	// that offers only an argument-less HashTreeRoot(), which hashes with
+	// SHA256, is hashed by a walker of another hash, and when a node or
+	// subtree is added to a tree built for another hash algorithm or chunk
+	// size.
+	ErrHashAlgorithmMismatch = fmt.Errorf("hash algorithm mismatch")
 
 	// ErrChunkSizeMismatch is returned when a walk hands a hash walker
 	// something that holds only for chunks of DefaultChunkSize bytes while the
