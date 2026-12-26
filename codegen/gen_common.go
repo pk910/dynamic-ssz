@@ -1127,15 +1127,29 @@ func customLacksSizer(desc *ssztypes.TypeDescriptor, isRoot bool) bool {
 	return desc.SszCompatFlags&sizer == 0
 }
 
+// customSkipOptions names, per generated operation, the option that leaves the
+// operation out of a type.
+var customSkipOptions = map[string]string{
+	"marshaler":      "skip-marshal",
+	"unmarshaler":    "skip-unmarshal",
+	"sizer":          "skip-size",
+	"encoder":        "skip-encoder",
+	"decoder":        "skip-decoder",
+	"hash tree root": "skip-hashtreeroot",
+}
+
 // errCustomMethod is the refusal for a custom type that no method serves in
 // the operation being generated. A custom type has no structure to inline, so
 // generated code reaches it through its own methods only: its view methods
-// under a view, its static or spec-aware ones otherwise.
+// under a view, its static or spec-aware ones otherwise. The refusal names
+// the option that generates the holding type without the operation.
 func errCustomMethod(typePrinter *TypePrinter, desc *ssztypes.TypeDescriptor, operation, method string) error {
+	kind := "fastssz or dynssz"
 	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
-		return fmt.Errorf("cannot generate %s: custom type %s has no view %s", operation, typePrinter.TypeString(desc), method)
+		kind = "view"
 	}
-	return fmt.Errorf("cannot generate %s: custom type %s has no fastssz or dynssz %s", operation, typePrinter.TypeString(desc), method)
+	return fmt.Errorf("cannot generate %s: custom type %s has no %s %s (generate the type that holds it with %s)",
+		operation, typePrinter.TypeString(desc), kind, method, customSkipOptions[operation])
 }
 
 // appendCustomStaticGuard emits, ahead of the call to a custom type's static

@@ -4930,13 +4930,13 @@ func TestGeneratePartialCustomTypes(t *testing.T) {
 		{"sizer", reflect.TypeFor[partialHashHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ()}, "cannot generate sizer: custom type"},
 		{"encoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
 		{"decoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
-		{"marshaler sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot()}, "cannot generate marshaler: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
+		{"marshaler sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot()}, "cannot generate marshaler: custom type partialMarshalCustom has no fastssz or dynssz sizer (generate the type that holds it with skip-marshal)"},
 		{"encoder sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot(), WithCreateEncoderFn()}, "cannot generate encoder: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
-		{"hasher", reflect.TypeFor[partialCodecHolder](), nil, "cannot generate hash tree root: custom type"},
+		{"hasher", reflect.TypeFor[partialCodecHolder](), nil, "cannot generate hash tree root: custom type partialCodecCustom has no fastssz or dynssz hasher (generate the type that holds it with skip-hashtreeroot)"},
 		{"view marshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly}, "cannot generate marshaler: custom type"},
 		{"view unmarshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly, WithNoMarshalSSZ()}, "cannot generate unmarshaler: custom type"},
 		{"view encoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
-		{"view decoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
+		{"view decoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateDecoderFn()), "has no view unmarshaler (generate the type that holds it with skip-decoder)"},
 	} {
 		cg := NewCodeGenerator(nil)
 		cg.BuildFile("gen.go", WithReflectType(tc.typ, tc.opts...))
