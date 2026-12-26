@@ -29,13 +29,17 @@ The generated code is never touched. A harness file may be corrected when it
 asserted something the release's own code never delivered, and the correction
 is recorded here:
 
-- `v1.3.0`, `v1.3.1`, `codegen_test.go`, `TestCodegenCoverageTypes1`: the
-  streaming encoders of these releases index past the end of a slice vector
-  shorter than its declared length. The harness ran that type under specs that
-  make it spec-bound, which now reaches the streaming encoder; it did not
-  before, because a type whose only spec dependence was a limit was still
-  served by its static methods. The case now runs the original short-vector
-  payload under the default specs and a full-vector payload under the spec set.
+- `v1.2.0` to `v1.3.1`, `codegen_test.go`, `testCodegenPayload` and
+  `TestCodegenCoverageTypes1`: the streaming encoders of these releases index
+  past the end of a slice vector shorter than its declared length. The harness
+  streamed `SimpleTypes2` and `CoverageTypes1` with such a vector and passed
+  only because a type with a static marshaler was written through it, also on
+  a stream. A type with a streaming encoder is now streamed unless it has a
+  fixed size of at most 1024 bytes, which reaches that encoder.
+  `testCodegenPayload` streams `SimpleTypes2` with the vector filled with zero
+  elements, which encodes to the same bytes, and `TestCodegenCoverageTypes1`
+  (`v1.3.0`, `v1.3.1`) runs a full-vector payload under the default specs and
+  under the spec set.
 - `v1.4.0`, `codegen_test.go` and `probe_test.go`: five tests ran the code
   generator itself (`TestCodegenRejectsUngeneratableTopLevelTypes`,
   `TestReflectFrontendDelegatedDynamicListElement`,

@@ -236,6 +236,14 @@ func (ctx *ReflectionCtx) tryMarshalCompat(sourceType *ssztypes.TypeDescriptor, 
 		useDynamicMarshal = false
 		useDynamicEncoder = false
 	}
+	// On a stream, a type with a streaming encoder is streamed. Its static
+	// method holds the whole value in memory, so it is taken only for a fixed
+	// size within StreamBufferLimit.
+	if useFastSsz && useDynamicEncoder &&
+		(sourceType.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) != 0 || sourceType.Size > ssztypes.StreamBufferLimit) &&
+		!encoder.Seekable() {
+		useFastSsz = false
+	}
 
 	if useFastSsz {
 		if sourceType.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler != 0 {

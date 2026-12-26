@@ -94,6 +94,12 @@ const SszCompatFlagDelegateMethods = SszCompatFlagFastsszSurface | SszCompatFlag
 const SszCompatFlagDynamicViewMethods = SszCompatFlagDynamicViewMarshaler | SszCompatFlagDynamicViewUnmarshaler |
 	SszCompatFlagDynamicViewSizer | SszCompatFlagDynamicViewHashRoot | SszCompatFlagDynamicViewEncoder | SszCompatFlagDynamicViewDecoder
 
+// StreamBufferLimit is the largest fixed size, in bytes, that a streaming
+// operation handles through a type's static buffer method when the type also
+// has a streaming method. A larger or variable-size value is streamed, so it
+// is never held in memory whole.
+const StreamBufferLimit = 1024
+
 // GoTypeFlag is a bitmask indicating Go-specific type properties that affect
 // SSZ encoding behavior.
 type GoTypeFlag uint8

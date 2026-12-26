@@ -130,6 +130,14 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 			useDynamicUnmarshal = false
 			useDynamicDecoder = false
 		}
+		// On a stream, a type with a streaming decoder is streamed. Its
+		// static method reads the whole value into memory, so it is taken
+		// only for a fixed size within StreamBufferLimit.
+		if useFastSsz && useDynamicDecoder &&
+			(targetType.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) != 0 || targetType.Size > ssztypes.StreamBufferLimit) &&
+			!decoder.Seekable() {
+			useFastSsz = false
+		}
 
 		if useFastSsz {
 			if unmarshaller, ok := getPtr(targetValue).Interface().(sszutils.FastsszUnmarshaler); ok {

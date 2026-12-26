@@ -347,6 +347,13 @@ func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName 
 		// only when it has none.
 		useFastSsz = isFastsszUnmarshaler && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0
 	}
+	// A child with a streaming decoder is streamed. Its static method reads
+	// the whole value into memory, so it is taken only for a fixed size
+	// within StreamBufferLimit.
+	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0 &&
+		(desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) != 0 || desc.Size > ssztypes.StreamBufferLimit) {
+		useFastSsz = false
+	}
 
 	if useFastSsz && !isRoot && !isView {
 		appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "unmarshaler", func(errExpr string) string {

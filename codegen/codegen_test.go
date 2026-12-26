@@ -510,6 +510,57 @@ func TestGenerateStaticChildrenInOneRun(t *testing.T) {
 	}
 }
 
+// streamChildSmall, streamChildLarge and streamChildList are children of a
+// fixed size within ssztypes.StreamBufferLimit, a fixed size above it, and a
+// variable size.
+type streamChildSmall struct{ D [32]byte }
+
+type streamChildLarge struct {
+	D [ssztypes.StreamBufferLimit + 1]byte
+}
+
+type streamChildList struct {
+	D []byte `ssz-max:"64"`
+}
+
+type streamChildHolder struct {
+	Small streamChildSmall
+	Large streamChildLarge
+	List  streamChildList
+}
+
+// A streaming method reaches a child that has one through it, so the child is
+// never held in memory whole; only a fixed size within the buffer limit takes
+// the static method.
+func TestGenerateStreamsChildWithStreamingMethod(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	stream := []CodeGeneratorOption{WithCreateEncoderFn(), WithCreateDecoderFn()}
+	cg.BuildFile("gen_test.go",
+		WithReflectType(reflect.TypeFor[streamChildSmall](), stream...),
+		WithReflectType(reflect.TypeFor[streamChildLarge](), stream...),
+		WithReflectType(reflect.TypeFor[streamChildList](), stream...),
+		WithReflectType(reflect.TypeFor[streamChildHolder](), stream...),
+	)
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	// Small takes its static method; Large and List are streamed.
+	for call, want := range map[string]int{
+		".MarshalSSZTo(enc.GetBuffer())":         1,
+		".MarshalSSZEncoder(ds, enc)":            2,
+		"sszutils.DecodeDelegateBuffer(dec, 32)": 1,
+		"sszutils.DecodeDelegateBuffer(":         1,
+		".UnmarshalSSZDecoder(ds, dec)":          2,
+	} {
+		if n := strings.Count(code, call); n != want {
+			t.Errorf("%s emitted %d times, want %d", call, n, want)
+		}
+	}
+}
+
 func TestGenerateLimitlessListRoot(t *testing.T) {
 	t.Run("HashRefused", func(t *testing.T) {
 		cg := NewCodeGenerator(nil)

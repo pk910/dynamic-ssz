@@ -2412,3 +2412,118 @@ func TestPartialCustomStaticMethodsUnderSpec(t *testing.T) {
 		t.Errorf("static unmarshaler under a differing spec value: err = %v", err)
 	}
 }
+
+// streamPathCalls records which method served a value of the streamPath types.
+var streamPathCalls []string
+
+// streamPathSmall, streamPathLarge and streamPathList each carry a static
+// buffer method and a streaming method: a fixed size within
+// ssztypes.StreamBufferLimit, a fixed size above it, and a variable size.
+type streamPathSmall struct{ D [32]byte }
+
+func (v *streamPathSmall) SizeSSZ() int { return len(v.D) }
+func (v *streamPathSmall) MarshalSSZTo(buf []byte) ([]byte, error) {
+	streamPathCalls = append(streamPathCalls, "small:static")
+	return append(buf, v.D[:]...), nil
+}
+func (v *streamPathSmall) UnmarshalSSZ(buf []byte) error {
+	streamPathCalls = append(streamPathCalls, "small:static")
+	copy(v.D[:], buf)
+	return nil
+}
+func (v *streamPathSmall) MarshalSSZEncoder(_ sszutils.DynamicSpecs, enc sszutils.Encoder) error {
+	streamPathCalls = append(streamPathCalls, "small:stream")
+	enc.EncodeBytes(v.D[:])
+	return nil
+}
+func (v *streamPathSmall) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszutils.Decoder) error {
+	streamPathCalls = append(streamPathCalls, "small:stream")
+	_, err := dec.DecodeBytes(v.D[:])
+	return err
+}
+
+type streamPathLarge struct {
+	D [ssztypes.StreamBufferLimit + 1]byte
+}
+
+func (v *streamPathLarge) SizeSSZ() int { return len(v.D) }
+func (v *streamPathLarge) MarshalSSZTo(buf []byte) ([]byte, error) {
+	streamPathCalls = append(streamPathCalls, "large:static")
+	return append(buf, v.D[:]...), nil
+}
+func (v *streamPathLarge) UnmarshalSSZ(buf []byte) error {
+	streamPathCalls = append(streamPathCalls, "large:static")
+	copy(v.D[:], buf)
+	return nil
+}
+func (v *streamPathLarge) MarshalSSZEncoder(_ sszutils.DynamicSpecs, enc sszutils.Encoder) error {
+	streamPathCalls = append(streamPathCalls, "large:stream")
+	enc.EncodeBytes(v.D[:])
+	return nil
+}
+func (v *streamPathLarge) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszutils.Decoder) error {
+	streamPathCalls = append(streamPathCalls, "large:stream")
+	_, err := dec.DecodeBytes(v.D[:])
+	return err
+}
+
+type streamPathList struct {
+	D []byte `ssz-max:"64"`
+}
+
+func (v *streamPathList) SizeSSZ() int { return len(v.D) }
+func (v *streamPathList) MarshalSSZTo(buf []byte) ([]byte, error) {
+	streamPathCalls = append(streamPathCalls, "list:static")
+	return append(buf, v.D...), nil
+}
+func (v *streamPathList) UnmarshalSSZ(buf []byte) error {
+	streamPathCalls = append(streamPathCalls, "list:static")
+	v.D = append([]byte(nil), buf...)
+	return nil
+}
+func (v *streamPathList) MarshalSSZEncoder(_ sszutils.DynamicSpecs, enc sszutils.Encoder) error {
+	streamPathCalls = append(streamPathCalls, "list:stream")
+	enc.EncodeBytes(v.D)
+	return nil
+}
+func (v *streamPathList) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszutils.Decoder) (err error) {
+	streamPathCalls = append(streamPathCalls, "list:stream")
+	v.D, err = dec.DecodeBytesBuf(dec.GetLength())
+	return err
+}
+
+type streamPathHolder struct {
+	Small streamPathSmall
+	Large streamPathLarge
+	List  streamPathList
+}
+
+// On a stream a child with a streaming method is written through it, so it
+// is never held in memory whole; only a fixed size within the buffer limit
+// takes the static method. Into a buffer every child takes its static method.
+func TestMarshalStreamsChildWithStreamingMethod(t *testing.T) {
+	ds := NewDynSsz(nil)
+	holder := &streamPathHolder{List: streamPathList{D: []byte{1, 2, 3}}}
+	holder.Small.D[0], holder.Large.D[0] = 4, 5
+
+	streamPathCalls = nil
+	want, err := ds.MarshalSSZ(holder)
+	if err != nil {
+		t.Fatalf("MarshalSSZ failed: %v", err)
+	}
+	if got := strings.Join(streamPathCalls, " "); got != "small:static large:static list:static" {
+		t.Errorf("buffer calls = %q, want every static method", got)
+	}
+
+	streamPathCalls = nil
+	var stream bytes.Buffer
+	if err = ds.MarshalSSZWriter(holder, &stream); err != nil {
+		t.Fatalf("MarshalSSZWriter failed: %v", err)
+	}
+	if got := strings.Join(streamPathCalls, " "); got != "small:static large:stream list:stream" {
+		t.Errorf("stream calls = %q, want the large and the variable-size child streamed", got)
+	}
+	if !bytes.Equal(stream.Bytes(), want) {
+		t.Errorf("stream bytes differ from buffer bytes:\n  stream=%x\n  buffer=%x", stream.Bytes(), want)
+	}
+}

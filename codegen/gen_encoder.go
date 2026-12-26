@@ -369,6 +369,13 @@ func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		// only when it has none.
 		useFastSsz = isFastsszMarshaler && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0
 	}
+	// A child with a streaming encoder is streamed. Its static method holds
+	// the whole value in memory, so it is taken only for a fixed size within
+	// StreamBufferLimit.
+	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicEncoder != 0 &&
+		(desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) != 0 || desc.Size > ssztypes.StreamBufferLimit) {
+		useFastSsz = false
+	}
 
 	if useFastSsz && !isRoot && !isView {
 		appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "marshaler", func(errExpr string) string {
