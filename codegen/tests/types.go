@@ -844,6 +844,56 @@ var ViewList_Payload = ViewList_Base{
 	Tail: 11,
 }
 
+// ViewOptional_Child is a child with a view of its own, generated in the same
+// batch as its holder.
+type ViewOptional_Child struct {
+	A uint64
+	B [20]byte
+}
+
+type ViewOptional_ChildView struct {
+	A uint64
+	B [20]byte
+}
+
+// ViewOptional_Base holds children its view frames as optional-list and as
+// optional: List and Opt hold a child generated in the same batch, ListExt and
+// OptExt one generated in an earlier batch. The framing belongs to the holder
+// and the child's view methods encode the element inside it.
+type ViewOptional_Base struct {
+	X       uint32
+	List    *ViewOptional_Child
+	Opt     *ViewOptional_Child
+	ListExt *ViewTypes1_Base
+	OptExt  *ViewTypes1_Base
+}
+
+type ViewOptional_View struct {
+	X       uint32
+	List    *ViewOptional_ChildView `ssz-type:"optional-list"`
+	Opt     *ViewOptional_ChildView `ssz-type:"optional"`
+	ListExt *ViewTypes1_View2       `ssz-type:"optional-list"`
+	OptExt  *ViewTypes1_View2       `ssz-type:"optional"`
+}
+
+// ViewOptional_Walked has the layout of ViewOptional_Base and no generated
+// code: the reflection engine walks it and meets the generated children.
+type ViewOptional_Walked struct {
+	X       uint32
+	List    *ViewOptional_Child
+	Opt     *ViewOptional_Child
+	ListExt *ViewTypes1_Base
+	OptExt  *ViewTypes1_Base
+}
+
+type ViewOptional_WalkedView struct {
+	X       uint32
+	List    *ViewOptional_ChildView `ssz-type:"optional-list"`
+	Opt     *ViewOptional_ChildView `ssz-type:"optional"`
+	ListExt *ViewTypes1_View2       `ssz-type:"optional-list"`
+	OptExt  *ViewTypes1_View2       `ssz-type:"optional"`
+}
+
 // OptionalListTypes exercises ssz-type:"optional-list" — pointers encoded as
 // canonical List[T, 1]. Static and dynamic element pointers are covered, and
 // optional-list works without extended types.

@@ -1212,7 +1212,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// must not be invoked at this level — they would skip the framing and
 	// emit the inner value as if it were the canonical encoding.
 	if desc.SszType == SszOptionalType || desc.SszType == SszOptionalListType {
-		desc.SszCompatFlags &^= SszCompatFlagDynamicMarshaler |
+		desc.SszCompatFlags &^= SszCompatFlagDynamicViewMethods |
+			SszCompatFlagDynamicMarshaler |
 			SszCompatFlagDynamicUnmarshaler |
 			SszCompatFlagDynamicSizer |
 			SszCompatFlagDynamicHashRoot |

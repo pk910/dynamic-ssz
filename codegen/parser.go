@@ -1653,7 +1653,8 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	// must not be invoked at this level — they would skip the framing and
 	// emit the inner value as if it were the canonical encoding.
 	if desc.SszType == ssztypes.SszOptionalType || desc.SszType == ssztypes.SszOptionalListType {
-		desc.SszCompatFlags &^= ssztypes.SszCompatFlagDynamicMarshaler |
+		desc.SszCompatFlags &^= ssztypes.SszCompatFlagDynamicViewMethods |
+			ssztypes.SszCompatFlagDynamicMarshaler |
 			ssztypes.SszCompatFlagDynamicUnmarshaler |
 			ssztypes.SszCompatFlagDynamicSizer |
 			ssztypes.SszCompatFlagDynamicHashRoot |

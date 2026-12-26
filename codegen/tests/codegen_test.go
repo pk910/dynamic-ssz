@@ -1284,6 +1284,97 @@ func TestCodegenViewList(t *testing.T) {
 	}
 }
 
+// TestCodegenOptionalViewFields covers children a view frames as optional-list
+// and as optional: the holder frames the pointer and the child's view methods
+// encode the element inside it, absent and present, for a generated holder and
+// for one the reflection engine walks.
+func TestCodegenOptionalViewFields(t *testing.T) {
+	child := &ViewOptional_Child{A: 7, B: [20]byte{1, 2, 3}}
+	ext := &ViewTypes1_Base{F1: 9, F2: []uint64{10, 11}, C1: &ViewTypes1_C1{F2: []uint64{12}}}
+
+	ds := dynssz.NewDynSsz(nil, dynssz.WithExtendedTypes())
+	ref := dynssz.NewDynSsz(nil, dynssz.WithExtendedTypes(), dynssz.WithNoDelegation(), dynssz.WithNoFastSsz())
+
+	for _, tt := range []struct {
+		name    string
+		payload any
+		empty   func() any
+		view    any
+		size    int
+	}{
+		{"generated/absent", &ViewOptional_Base{X: 1}, func() any { return &ViewOptional_Base{} },
+			(*ViewOptional_View)(nil), 22},
+		{"generated/present", &ViewOptional_Base{X: 1, List: child, Opt: child, ListExt: ext, OptExt: ext},
+			func() any { return &ViewOptional_Base{} }, (*ViewOptional_View)(nil), 170},
+		{"walked/absent", &ViewOptional_Walked{X: 1}, func() any { return &ViewOptional_Walked{} },
+			(*ViewOptional_WalkedView)(nil), 22},
+		{"walked/present", &ViewOptional_Walked{X: 1, List: child, Opt: child, ListExt: ext, OptExt: ext},
+			func() any { return &ViewOptional_Walked{} }, (*ViewOptional_WalkedView)(nil), 170},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opt := dynssz.WithViewDescriptor(tt.view)
+
+			want, err := ref.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection MarshalSSZ failed: %v", err)
+			}
+			if len(want) != tt.size {
+				t.Fatalf("reflection encoded %d bytes, want %d", len(want), tt.size)
+			}
+			wantRoot, err := ref.HashTreeRoot(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection HashTreeRoot failed: %v", err)
+			}
+
+			got, err := ds.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("MarshalSSZ failed: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("MarshalSSZ mismatch:\n  got=%x\n  want=%x", got, want)
+			}
+			size, err := ds.SizeSSZ(tt.payload, opt)
+			if err != nil || size != len(want) {
+				t.Fatalf("SizeSSZ = %d, %v, want %d", size, err, len(want))
+			}
+			var stream bytes.Buffer
+			if err = ds.MarshalSSZWriter(tt.payload, &stream, opt); err != nil {
+				t.Fatalf("MarshalSSZWriter failed: %v", err)
+			}
+			if !bytes.Equal(stream.Bytes(), want) {
+				t.Fatalf("MarshalSSZWriter mismatch:\n  got=%x\n  want=%x", stream.Bytes(), want)
+			}
+
+			root, err := ds.HashTreeRoot(tt.payload, opt)
+			if err != nil || root != wantRoot {
+				t.Fatalf("HashTreeRoot = %x, %v, want %x", root, err, wantRoot)
+			}
+			tree, err := ds.GetTree(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("GetTree failed: %v", err)
+			}
+			if treeRoot := tree.Hash(); !bytes.Equal(treeRoot, wantRoot[:]) {
+				t.Fatalf("GetTree root = %x, want %x", treeRoot, wantRoot)
+			}
+
+			decoded := tt.empty()
+			if err = ds.UnmarshalSSZ(decoded, want, opt); err != nil {
+				t.Fatalf("UnmarshalSSZ failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZ decoded %+v, want %+v", decoded, tt.payload)
+			}
+			decoded = tt.empty()
+			if err = ds.UnmarshalSSZReader(decoded, bytes.NewReader(want), len(want), opt); err != nil {
+				t.Fatalf("UnmarshalSSZReader failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZReader decoded %+v, want %+v", decoded, tt.payload)
+			}
+		})
+	}
+}
+
 // TestCodegenSpecSizedList covers a list of elements generated in an earlier
 // batch whose fixed section a spec value decides: the list is bounded by what
 // every preset guarantees, so a preset that shrinks the element below its

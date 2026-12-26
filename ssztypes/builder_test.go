@@ -177,3 +177,53 @@ func TestEmptyMaxConflictingTags(t *testing.T) {
 		}
 	}
 }
+
+// optionalViewChild serves a view through its view methods.
+type optionalViewChild struct{ A uint64 }
+
+func (*optionalViewChild) MarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) ([]byte, error) {
+	return nil
+}
+func (*optionalViewChild) UnmarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) error {
+	return nil
+}
+func (*optionalViewChild) SizeSSZDynView(any) func(sszutils.DynamicSpecs) int { return nil }
+func (*optionalViewChild) HashTreeRootWithDynView(any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+type optionalViewChildView struct{ A uint64 }
+
+// An optional or optional-list frames its element, so its descriptor carries
+// none of the element type's view methods: the element's descriptor does.
+func TestOptionalViewDescriptorFramesElement(t *testing.T) {
+	type holder struct {
+		List *optionalViewChild
+		Opt  *optionalViewChild
+	}
+	type view struct {
+		List *optionalViewChildView `ssz-type:"optional-list"`
+		Opt  *optionalViewChildView `ssz-type:"optional"`
+	}
+
+	tc := NewTypeCache(nil)
+	tc.ExtendedTypes = true
+	desc, err := tc.GetTypeDescriptorWithSchema(reflect.TypeOf(holder{}), reflect.TypeOf(view{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	for i, want := range []SszType{SszOptionalListType, SszOptionalType} {
+		field := desc.ContainerDesc.Fields[i]
+		if field.Type.SszType != want {
+			t.Fatalf("%s: ssz type = %v, want %v", field.Name, field.Type.SszType, want)
+		}
+		if flags := field.Type.SszCompatFlags & SszCompatFlagDynamicViewMethods; flags != 0 {
+			t.Errorf("%s: descriptor carries view methods %b", field.Name, flags)
+		}
+		elem := field.Type.ElemDesc
+		if elem.GoTypeFlags&GoTypeFlagIsView == 0 || elem.SszCompatFlags&SszCompatFlagDynamicViewMethods == 0 {
+			t.Errorf("%s: element go flags = %b, compat flags = %b, want a view with its view methods", field.Name, elem.GoTypeFlags, elem.SszCompatFlags)
+		}
+	}
+}

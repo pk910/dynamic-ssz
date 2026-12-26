@@ -4813,3 +4813,39 @@ func TestParserEmptyMax(t *testing.T) {
 		}
 	}
 }
+
+// An optional or optional-list frames its element, so its descriptor carries
+// none of the element type's view methods: the element's descriptor does.
+func TestOptionalViewDescriptorFramesElement(t *testing.T) {
+	pkg := loadTestsPackage(t)
+	lookup := func(name string) types.Type {
+		obj := pkg.Types.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("%s not found", name)
+		}
+		return obj.Type()
+	}
+
+	p := NewParser()
+	p.ExtendedTypes = true
+	if !p.getDynamicViewMarshalerCompatibility(types.NewPointer(lookup("ViewOptional_Child"))) {
+		t.Skip("generated code not present; ViewOptional_Child serves no views")
+	}
+	desc, err := p.buildTypeDescriptor(lookup("ViewOptional_Walked"), lookup("ViewOptional_WalkedView"), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	for _, field := range desc.ContainerDesc.Fields[1:] {
+		if field.Type.SszType != ssztypes.SszOptionalListType && field.Type.SszType != ssztypes.SszOptionalType {
+			t.Fatalf("%s: ssz type = %v, want an optional", field.Name, field.Type.SszType)
+		}
+		if flags := field.Type.SszCompatFlags & ssztypes.SszCompatFlagDynamicViewMethods; flags != 0 {
+			t.Errorf("%s: descriptor carries view methods %b", field.Name, flags)
+		}
+		elem := field.Type.ElemDesc
+		if elem.GoTypeFlags&ssztypes.GoTypeFlagIsView == 0 || elem.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods == 0 {
+			t.Errorf("%s: element go flags = %b, compat flags = %b, want a view with its view methods", field.Name, elem.GoTypeFlags, elem.SszCompatFlags)
+		}
+	}
+}
