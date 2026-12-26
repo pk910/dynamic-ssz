@@ -5,6 +5,9 @@
 package codegen
 
 import (
+	"go/token"
+	"go/types"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -39,5 +42,22 @@ func TestValidateEmittableGraphStaticMethodsWithExpressions(t *testing.T) {
 	err := validateEmittableGraph(build(ssztypes.SszTypeFlagHasMaxExpr), true, true)
 	if err == nil || !strings.Contains(err.Error(), "only referenced inline") {
 		t.Fatalf("static methods of a child with a limit expression are not called: err = %v, want the inline-cycle refusal", err)
+	}
+}
+
+// A type is named the same way whichever front end described it: qualified
+// by its package name, not by its import path.
+func TestDescribeDescriptorQualifiesByPackageName(t *testing.T) {
+	fromReflect := &ssztypes.TypeDescriptor{Type: reflect.TypeFor[*ssztypes.TypeDescriptor]()}
+	if got := describeDescriptor(fromReflect); got != "*ssztypes.TypeDescriptor" {
+		t.Errorf("reflect front end: %q, want *ssztypes.TypeDescriptor", got)
+	}
+
+	pkg := types.NewPackage("github.com/pk910/dynamic-ssz/ssztypes", "ssztypes")
+	named := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "TypeDescriptor", nil), types.NewStruct(nil, nil), nil)
+	var info any = &CodegenInfo{Type: types.NewPointer(named)}
+	fromTypes := &ssztypes.TypeDescriptor{CodegenInfo: &info}
+	if got := describeDescriptor(fromTypes); got != "*ssztypes.TypeDescriptor" {
+		t.Errorf("go/types front end: %q, want *ssztypes.TypeDescriptor", got)
 	}
 }
