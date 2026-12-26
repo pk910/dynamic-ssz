@@ -255,6 +255,9 @@ func (ctx *marshalContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 	}
 
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
+	if customLacksSizer(desc, isRoot) {
+		return errCustomMethod(ctx.typePrinter, desc, "marshaler", "sizer")
+	}
 	if !isRoot && isView {
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMarshaler != 0 {
 			viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZDynView")

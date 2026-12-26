@@ -4867,8 +4867,8 @@ type partialCodecHolder struct {
 	N uint64
 }
 
-// partialMarshalCustom is a variable-size custom type that serves marshaling
-// only: it has no sizer.
+// partialMarshalCustom is a variable-size custom type with a marshaler and no
+// sizer, which marshaling takes as well.
 type partialMarshalCustom struct{ V uint64 }
 
 func (c *partialMarshalCustom) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
@@ -4930,7 +4930,8 @@ func TestGeneratePartialCustomTypes(t *testing.T) {
 		{"sizer", reflect.TypeFor[partialHashHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ()}, "cannot generate sizer: custom type"},
 		{"encoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
 		{"decoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
-		{"encoder sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot(), WithCreateEncoderFn()}, "cannot generate encoder: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
+		{"marshaler sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot()}, "cannot generate marshaler: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
+		{"encoder sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot(), WithCreateEncoderFn()}, "cannot generate encoder: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
 		{"hasher", reflect.TypeFor[partialCodecHolder](), nil, "cannot generate hash tree root: custom type"},
 		{"view marshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly}, "cannot generate marshaler: custom type"},
 		{"view unmarshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly, WithNoMarshalSSZ()}, "cannot generate unmarshaler: custom type"},

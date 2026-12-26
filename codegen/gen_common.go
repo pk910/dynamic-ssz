@@ -1112,6 +1112,21 @@ func appendElemPaddingCheck(appendCode func(int, string, ...any), indent int, el
 	}
 }
 
+// customLacksSizer reports whether desc is a variable-size custom type held
+// by the type being generated and has no sizer. Marshaling such a type takes
+// its sizer as well as its marshaler: the reflection engine sizes a value
+// before it marshals it, and both engines serve the same types.
+func customLacksSizer(desc *ssztypes.TypeDescriptor, isRoot bool) bool {
+	if isRoot || desc.SszType != ssztypes.SszCustomType || desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 {
+		return false
+	}
+	sizer := ssztypes.SszCompatFlagFastsszSizer | ssztypes.SszCompatFlagDynamicSizer
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+		sizer = ssztypes.SszCompatFlagDynamicViewSizer
+	}
+	return desc.SszCompatFlags&sizer == 0
+}
+
 // errCustomMethod is the refusal for a custom type that no method serves in
 // the operation being generated. A custom type has no structure to inline, so
 // generated code reaches it through its own methods only: its view methods

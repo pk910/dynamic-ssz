@@ -2273,6 +2273,19 @@ type partialSizerHolder struct {
 // partialCodecSSZ is partialCodecHolder{N: 1, C: {V: 2}} serialized.
 var partialCodecSSZ = fromHex("0x01000000000000000c0000000200000000000000")
 
+// partialMarshalCustom is a variable-size custom type with a marshaler and no
+// sizer, which marshaling takes as well.
+type partialMarshalCustom struct{ V uint64 }
+
+func (c *partialMarshalCustom) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(buf, c.V), nil
+}
+
+type partialMarshalHolder struct {
+	N uint64
+	C partialMarshalCustom `ssz-type:"custom"`
+}
+
 // A custom type is marshaled through its marshaler, and one without a
 // marshaler fails the marshal that reaches it.
 func TestPartialCustomMarshal(t *testing.T) {
@@ -2286,6 +2299,22 @@ func TestPartialCustomMarshal(t *testing.T) {
 	err = ds.MarshalSSZWriter(&partialCodecHolder{N: 1, C: partialCodecCustom{V: 2}}, &stream)
 	if err != nil || !bytes.Equal(stream.Bytes(), partialCodecSSZ) {
 		t.Fatalf("custom type with a marshaler, streamed: %x, %v", stream.Bytes(), err)
+	}
+
+	// Marshaling takes the sizer as well: the value is sized before it is
+	// marshaled, into a buffer and to a stream.
+	unsized := &partialMarshalHolder{N: 1, C: partialMarshalCustom{V: 2}}
+	_, err = ds.MarshalSSZ(unsized)
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialMarshalCustom has no fastssz or dynssz sizer") {
+		t.Errorf("custom type without a sizer: err = %v", err)
+	}
+	_, err = ds.MarshalSSZTo(unsized, nil)
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialMarshalCustom has no fastssz or dynssz sizer") {
+		t.Errorf("custom type without a sizer, appended: err = %v", err)
+	}
+	err = ds.MarshalSSZWriter(unsized, &bytes.Buffer{})
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialMarshalCustom has no fastssz or dynssz sizer") {
+		t.Errorf("custom type without a sizer, streamed: err = %v", err)
 	}
 
 	_, err = ds.MarshalSSZ(&partialSizerHolder{})

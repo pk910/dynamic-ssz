@@ -153,10 +153,11 @@ for fails with `ErrMissingInterface` where it reaches the value, and the
 generator refuses to generate a method that would reach it there. A type that
 is only ever hashed carries a hasher alone, and the types that hold it are
 generated with `skip-marshal`, `skip-unmarshal` and `skip-size`, and with
-`skip-encoder` and `skip-decoder` where streaming is on. The reflection
-engine sizes a variable-size value before it marshals it, so marshaling takes
-the sizer as well as the marshaler. A custom type with no method for any
-operation is refused when it is described.
+`skip-encoder` and `skip-decoder` where streaming is on. Marshaling a
+variable-size custom type takes its sizer as well as its marshaler: the
+reflection engine sizes a value before it marshals it, and the generator
+refuses a marshaler that would reach such a type without a sizer. A custom
+type with no method for any operation is refused when it is described.
 
 Under a view whose schema declares another type for it, a custom type is
 reached through its view methods only, whatever it serves without a view, and
