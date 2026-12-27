@@ -2,6 +2,42 @@
 
 All notable changes to the `dynamic-ssz` library are documented here.
 
+## [v1.5.0] 2026-12-27 hash algorithms & digest sizes
+
+The merkleization hash is now selectable. SHA-256 stays the default, and existing and previously generated code keep their roots, proofs and encodings under it.
+
+### Breaking Changes
+- `sszutils.HashWalker` gained `ChunkSize()` and `HashRootTo()`; `sszutils.Encoder` and `sszutils.Decoder` gained `BufferSize()`. Own implementations have to add them.
+- A hasher built around a hash function other than SHA-256 now pads with that function's zero subtree roots, so its roots change.
+- `treeproof`: `Get`, `Left` and `Right` return a new `*Node` on every call; compare nodes with `Same` instead of `==`.
+  The constructors and verifiers gained a variadic option, which breaks their use as function values.
+
+### Added
+- Selectable hash algorithms (`hasher.Algorithm`), chosen per instance, per call or per type with an `ssz-hash` annotation. Regenerate before hashing generated types with another hash than SHA-256.
+- Digests of a size other than 32 bytes, with `HashTreeRootTo` for roots of any size.
+- `treeproof` builds, proves and verifies trees under any algorithm.
+- `ssz-max:"empty"` for lists and bitlists with a capacity of zero.
+- A `ssz-type:"custom"` type only needs the SSZ methods of the operations it is used for.
+
+### Changed
+- Type descriptor lookups are lock-free.
+- Generated size and hash methods call a child's static method on the same condition as marshal and unmarshal.
+- Faster hashing and proof tree construction.
+
+### Fixed
+- A type with static methods only that holds a type with the full dynamic method set returned a wrong root under a non-default preset.
+- Generated code dropped the spec set of a delegated child, and lost the proofs for its fields.
+- Generated code copied a list or vector in bulk without calling the element type's own SSZ methods.
+- A view the generated code does not serve failed instead of being walked; optional view fields served by the child lost their framing.
+- A short vector of optional elements was padded differently by encoding and hashing.
+- A stream encoder or decoder held a child with a streaming method in memory whole.
+- The streaming decoder restarted the nesting depth of recursive types, and panicked on a reader that reports more bytes than given.
+- An async worker slot was lost when enqueueing a hash job panicked.
+- Reflect lookups by dynamic method name disabled the linker's method pruning and grew binaries.
+- Generator: static methods needed several runs to settle; output differed between Go toolchains for type aliases and was not gofmt-canonical.
+
+---
+
 ## [v1.4.0] 2026-10-08 hardening & async hashing
 
 This is a hardening release. The reflection engine, the code generator, the hasher and `treeproof` went through many rounds of differential fuzzing, external audits and conformance testing. Both engines now produce the same bytes, roots, trees and errors for the same schema, bad input returns an error instead of panicking or allocating without bound, and the code generator is no longer in beta.
