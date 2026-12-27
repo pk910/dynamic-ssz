@@ -2716,6 +2716,52 @@ func TestCodegenStreamTruncatedUnionRegion(t *testing.T) {
 // Delegated static fields around a dynamic field must each be sized from
 // their own type; two shallow delegated descriptors previously shared one
 // size variable, making the decoder reject its own marshal output.
+// A type generated without dynamic expressions baked in what the tags below
+// it state, also for a child generated in default mode. It is encoded,
+// decoded, sized and hashed as the spec states, also where the spec resolves
+// a limit or a length of that child differently.
+func TestCodegenStaticHolderOfSpecChild(t *testing.T) {
+	if _, generated := any(&MixedStaticListHolder{}).(interface {
+		MarshalSSZTo([]byte) ([]byte, error)
+	}); !generated {
+		t.Skip("no generated code present")
+	}
+
+	list := func(n int) MixedStaticListHolder {
+		return MixedStaticListHolder{X: 7, C: &MixedSpecList{D: make([]uint64, n)}}
+	}
+	vector := func(n int) MixedStaticVectorHolder {
+		return MixedStaticVectorHolder{X: 7, C: &MixedSpecVector{V: make([]uint64, n)}}
+	}
+	wide := map[string]any{"MIXED_SPEC_MAX": uint64(64), "MIXED_SPEC_LEN": uint64(4)}
+
+	testCodegenPayloadByReflection(t, list(4), nil)
+	testCodegenPayloadByReflection(t, list(1), wide)
+	testCodegenPayloadByReflection(t, list(4), wide)
+	testCodegenPayloadByReflection(t, list(20), wide)
+	testCodegenPayloadByReflection(t, vector(2), nil)
+	testCodegenPayloadByReflection(t, vector(4), wide)
+
+	// A list within the limit of the tag and above the limit of the spec is
+	// refused by every operation.
+	narrow := dynssz.NewDynSsz(map[string]any{"MIXED_SPEC_MAX": uint64(2)})
+	value := list(4)
+	if _, err := narrow.HashTreeRoot(&value); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Errorf("HashTreeRoot above the limit of the spec: err = %v, want ErrListTooBig", err)
+	}
+	if _, err := narrow.MarshalSSZ(&value); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Errorf("MarshalSSZ above the limit of the spec: err = %v, want ErrListTooBig", err)
+	}
+	encoded, err := dynssz.NewDynSsz(nil).MarshalSSZ(&value)
+	if err != nil {
+		t.Fatalf("MarshalSSZ within the limit of the tag: %v", err)
+	}
+	var decoded MixedStaticListHolder
+	if err = narrow.UnmarshalSSZ(&decoded, encoded); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Errorf("UnmarshalSSZ above the limit of the spec: err = %v, want ErrListTooBig", err)
+	}
+}
+
 func TestCodegenMixedDelegatedContainer(t *testing.T) {
 	assertRequiresDelegation(t, MixedDelegatedContainer_Payload)
 

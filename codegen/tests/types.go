@@ -6041,6 +6041,28 @@ type MixedStatic struct {
 	B []uint64 `ssz-max:"4"`
 }
 
+// MixedSpecList and MixedSpecVector are generated in default mode: a list
+// whose limit and a vector whose length the spec decides. MixedStaticListHolder
+// and MixedStaticVectorHolder hold them and are generated without dynamic
+// expressions, so their methods bake in what the tags state.
+type MixedSpecList struct {
+	D []uint64 `ssz-max:"8" dynssz-max:"MIXED_SPEC_MAX"`
+}
+
+type MixedSpecVector struct {
+	V []uint64 `ssz-size:"2" dynssz-size:"MIXED_SPEC_LEN"`
+}
+
+type MixedStaticListHolder struct {
+	X uint64
+	C *MixedSpecList
+}
+
+type MixedStaticVectorHolder struct {
+	X uint64
+	C *MixedSpecVector
+}
+
 // MixedExt needs extended types; the neighbouring default-mode types must not
 // inherit that.
 type MixedExt struct {

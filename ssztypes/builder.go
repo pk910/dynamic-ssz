@@ -796,20 +796,25 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 					return err
 				}
 			}
+			// The type is not traversed, so what a size or limit below it
+			// takes from the spec is not seen. It is treated as depending on
+			// the spec, and the types that hold it are not served by a
+			// static method that baked the values in. For code generation a
+			// variable-size type is treated as carrying a spec expression.
 			if sized {
 				desc.Size = size
 				if sizerWidth {
 					desc.SszTypeFlags |= SszTypeFlagSizerWidth
 				}
+				if !tc.noSpecResolution {
+					desc.SszTypeFlags |= SszTypeFlagHasDynamicSize
+				}
 			} else {
 				desc.SszTypeFlags |= SszTypeFlagIsDynamic
 				if tc.noSpecResolution {
-					// The type is not traversed, so what a size or limit
-					// below it takes from the spec is not seen. For code
-					// generation it is treated as carrying a spec expression,
-					// and the types that hold it are not served by a static
-					// method that baked the values in.
 					desc.SszTypeFlags |= SszTypeFlagHasMaxExpr
+				} else {
+					desc.SszTypeFlags |= SszTypeFlagHasDynamicMax
 				}
 			}
 			b.detectCompatFlags(desc, runtimeType, schemaType)
