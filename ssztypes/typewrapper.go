@@ -19,7 +19,7 @@ type wrapperDescriptorInfo struct {
 	TypeHints    []SszTypeHint
 }
 
-// ExtractWrapperDescriptorInfo extracts wrapper information from a wrapper descriptor type.
+// extractWrapperDescriptorInfo extracts wrapper information from a wrapper descriptor type.
 // This function validates that the descriptor has exactly one SSZ-eligible field (unexported
 // and ssz-excluded fields are ignored) and extracts its annotations.
 func extractWrapperDescriptorInfo(descriptorType reflect.Type, ds sszutils.DynamicSpecs) (*wrapperDescriptorInfo, error) {

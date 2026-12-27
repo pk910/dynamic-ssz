@@ -199,7 +199,8 @@ func (ctx *encoderContext) isInlineable(desc *ssztypes.TypeDescriptor) bool {
 	return false
 }
 
-// getStaticSizeVar generates a variable name for cached static size calculations.
+// getSizeFnCall returns the call of the context's size function for the type,
+// which it registers on first use.
 func (ctx *encoderContext) getSizeFnCall(desc *ssztypes.TypeDescriptor, varName string) string {
 	if sizeFnIdx, ok := ctx.sizeFnNameMap[desc]; ok {
 		return fmt.Sprintf("ctx.sizeFn%d(ctx, %s)", sizeFnIdx, varName)

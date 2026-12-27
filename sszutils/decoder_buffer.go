@@ -46,13 +46,13 @@ func (e *BufferDecoder) Reset(buffer []byte) {
 	e.malformed = false
 }
 
-// Seekable returns true, indicating that BufferDecoder supports random-access
-// offset reads via DecodeOffsetAt and byte skipping via SkipBytes.
 // BufferSize returns math.MaxInt: the decoder holds its whole input.
 func (e *BufferDecoder) BufferSize() int {
 	return math.MaxInt
 }
 
+// Seekable returns true, indicating that BufferDecoder supports random-access
+// offset reads via DecodeOffsetAt and byte skipping via SkipBytes.
 func (e *BufferDecoder) Seekable() bool {
 	return true
 }

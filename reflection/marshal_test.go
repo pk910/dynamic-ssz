@@ -2522,6 +2522,23 @@ func (v *streamPathList) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszuti
 	return err
 }
 
+// streamPathUnsized carries a static buffer method and a streaming method like
+// streamPathList, but no static sizer.
+type streamPathUnsized struct {
+	D []byte `ssz-max:"4096"`
+}
+
+func (v *streamPathUnsized) MarshalSSZTo(buf []byte) ([]byte, error) {
+	streamPathCalls = append(streamPathCalls, "unsized:static")
+	return append(binary.LittleEndian.AppendUint32(buf, 4), v.D...), nil
+}
+func (v *streamPathUnsized) MarshalSSZEncoder(_ sszutils.DynamicSpecs, enc sszutils.Encoder) error {
+	streamPathCalls = append(streamPathCalls, "unsized:stream")
+	enc.EncodeOffset(4)
+	enc.EncodeBytes(v.D)
+	return nil
+}
+
 type streamPathHolder struct {
 	Small streamPathSmall
 	Large streamPathLarge
@@ -2572,5 +2589,37 @@ func TestMarshalStreamsChildWithStreamingMethod(t *testing.T) {
 				t.Errorf("stream bytes differ from buffer bytes:\n  stream=%x\n  buffer=%x", stream.Bytes(), want)
 			}
 		})
+	}
+}
+
+// A child of variable size that has no static sizer cannot say whether it
+// fits the encoder's buffer, so on a stream it is always written through its
+// streaming method. Into a buffer it takes its static method.
+func TestMarshalStreamsChildWithoutStaticSizer(t *testing.T) {
+	type holder struct {
+		List streamPathUnsized
+	}
+	ds := NewDynSsz(nil)
+	value := &holder{List: streamPathUnsized{D: []byte{1, 2, 3}}}
+
+	streamPathCalls = nil
+	want, err := ds.MarshalSSZ(value)
+	if err != nil {
+		t.Fatalf("MarshalSSZ failed: %v", err)
+	}
+	if got := strings.Join(streamPathCalls, " "); got != "unsized:static" {
+		t.Errorf("buffer calls = %q, want the static method", got)
+	}
+
+	streamPathCalls = nil
+	var stream bytes.Buffer
+	if err = ds.MarshalSSZWriter(value, &stream); err != nil {
+		t.Fatalf("MarshalSSZWriter failed: %v", err)
+	}
+	if got := strings.Join(streamPathCalls, " "); got != "unsized:stream" {
+		t.Errorf("stream calls = %q, want the streaming method", got)
+	}
+	if !bytes.Equal(stream.Bytes(), want) {
+		t.Errorf("stream bytes differ from buffer bytes:\n  stream=%x\n  buffer=%x", stream.Bytes(), want)
 	}
 }

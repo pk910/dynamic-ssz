@@ -256,8 +256,6 @@ func getSszTypeTag(field *reflect.StructField) ([]SszTypeHint, error) {
 //     'dynssz-size' annotations, suggesting a deviation from standard size expectations that might influence the encoding or decoding process.
 //   - bits: A boolean flag indicating whether the size is in bits rather than bytes.
 //   - expr: The dynamic expression used to calculate the size of the field, typically through 'dynssz-size' annotations.
-//
-
 type SszSizeHint struct {
 	Size    int64
 	Dynamic bool

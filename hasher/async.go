@@ -659,7 +659,7 @@ func (h *Hasher) flushPendingAsync(st *asyncShared, layer *treeLayer) bool {
 	return emitted
 }
 
-// precollapseProgressiveRun replaces cap-aligned spans of a progressive
+// precollapseCapRun replaces cap-aligned spans of a progressive
 // layer's trailing depth-0 run with cap-depth nodes reduced in the
 // background, so groups wider than one job buffer are later consumed from a
 // handful of nodes instead of one oversized reduction. Progressive callers

@@ -4,15 +4,15 @@
 
 package sszspecs
 
-// knownDivergences lists the cases the library is known not to pass, by case
-// id, with the reason. A listed case has to keep failing: one that starts to
-// pass fails the test until it is removed from this list, so the list cannot
-// go stale.
 // unionCompatibility is the one rule behind every entry so far. EIP-8016
 // requires the options of a compatible union to merkleize alike; the library
 // leaves that to the schema author (see docs/supported-types.md).
 const unionCompatibility = "the library does not verify that the options of a compatible union merkleize alike"
 
+// knownDivergences lists the cases the library is known not to pass, by case
+// id, with the reason. A listed case has to keep failing: one that starts to
+// pass fails the test until it is removed from this list, so the list cannot
+// go stale.
 var knownDivergences = map[string]string{
 	"compatibility/incompatible/bitlist_capacities":         unionCompatibility,
 	"compatibility/incompatible/bitvector_capacities":       unionCompatibility,
