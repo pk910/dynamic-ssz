@@ -1,7 +1,7 @@
 github.com/klauspost/cpuid/v2 v2.3.0 h1:S4CRMLnYUhGeDFDqkGriYKdfoFlDnMtqTiI/sFzhA9Y=
 github.com/klauspost/cpuid/v2 v2.3.0/go.mod h1:hqwkgyIinND0mEev00jJYCxPNVRVXFQeu1XKlok6oO0=
-github.com/pk910/hashtree-bindings v0.2.6 h1:BjRQho04nWzGrXwBCLVTyQRNV30O59iPcvQRcidFt2o=
-github.com/pk910/hashtree-bindings v0.2.6/go.mod h1:zrWt88783JmhBfcgni6kkIMYRdXTZi/FL//OyI5T/l4=
+github.com/pk910/hashtree-bindings v0.2.7-0.20261227213444-3634db205927 h1:QOzoBfopFiHFqCOjzyedGrpE+vpivF1CJ7ZPZPH/d3Y=
+github.com/pk910/hashtree-bindings v0.2.7-0.20261227213444-3634db205927/go.mod h1:x6aqp0PFL4kTzWhU1u/X9vMXM+7VTxcJkjVZAFtGQkA=
 github.com/pk910/keccaktree v0.0.4 h1:xBR89+VTMAZ7H6jo0ixx5uhEqYPRDBLk+2BEH5DjUhE=
 github.com/pk910/keccaktree v0.0.4/go.mod h1:e2yRpR4PEIa/w+r0Y6jkdg9AtjR+DOLUFCWVZqCVUog=
 golang.org/x/crypto v0.31.0 h1:ihbySMvVjLAeSH1IbfcRTkD/iNscyz8rGzjF/E5hV6U=

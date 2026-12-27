@@ -9,7 +9,7 @@ require (
 
 require (
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
-	github.com/pk910/hashtree-bindings v0.2.6 // indirect
+	github.com/pk910/hashtree-bindings v0.2.7-0.20261227213444-3634db205927 // indirect
 	golang.org/x/sys v0.30.0 // indirect
 )
 
