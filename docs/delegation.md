@@ -79,15 +79,17 @@ These combinations work with any spec values:
 "Through the buffer" means the child's whole region is read from the stream
 into the decoder buffer, or written to the encoder's scratch buffer, and the
 child's buffer method runs on it. That holds the child in memory whole, so a
-child with a streaming method takes the buffer method only when it is small:
-at most `ssztypes.StreamBufferLimit` (2048 bytes, the size of the stream
-encoder's and decoder's own buffer). A fixed size is settled
-when the code is generated. A variable size is compared when the code runs:
-the encoder asks the child's static sizer, the decoder reads the length of
-the child's region, and a region of unknown length is streamed. A streaming
-method that works on a buffer takes the static method whatever the size. The
-reflection engine applies the same order when it writes to or reads from a
-stream, and the dynamic buffer order when it works on a buffer.
+child with a streaming method takes the buffer method only when it fits the
+buffer the stream encoder or decoder keeps anyway: 2048 bytes by default
+(`ssztypes.StreamBufferLimit`), or the size set with
+`WithStreamWriterBufferSize` and `WithStreamReaderBufferSize`. A fixed size
+within the default is settled when the code is generated. Any other size is
+compared with the buffer size when the code runs: the encoder asks the
+child's static sizer, the decoder reads the length of the child's region,
+and a region of unknown length is streamed. A streaming method that works on
+a buffer takes the static method whatever the size. The reflection engine
+applies the same order when it writes to or reads from a stream, and the
+dynamic buffer order when it works on a buffer.
 
 Generated hash code takes the static surface of a child through
 `HashTreeRootWith(hh)`, which hashes into the walker. A method over a walker

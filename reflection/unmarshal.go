@@ -18,6 +18,23 @@ import (
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
+// staticFromStream reports whether a value that has a streaming decoder is
+// read through its static method all the same. From a stream such a value is
+// streamed when it is larger than the decoder's buffer, since its static
+// method reads the whole value into memory: a fixed size within the default
+// buffer size takes the static method, and a variable size is the length of
+// the region, where that is known. From a buffer every value takes its static
+// method.
+func staticFromStream(targetType *ssztypes.TypeDescriptor, decoder sszutils.Decoder) bool {
+	if decoder.Seekable() {
+		return true
+	}
+	if targetType.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0 {
+		return targetType.Size <= ssztypes.StreamBufferLimit || targetType.Size <= int64(decoder.BufferSize())
+	}
+	return decoder.LengthKnown() && decoder.GetLength() <= decoder.BufferSize()
+}
+
 // unmarshalType is the core recursive generic function for decoding SSZ-encoded data into Go values.
 //
 // This function serves as the primary dispatcher within the unmarshalling process, handling both
@@ -130,19 +147,7 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 			useDynamicUnmarshal = false
 			useDynamicDecoder = false
 		}
-		// On a stream, a type with a streaming decoder is streamed when it
-		// is large: its static method reads the whole value into memory, so
-		// it is taken only for a size within StreamBufferLimit. A variable
-		// size is the length of the region, where that is known.
-		if useFastSsz && useDynamicDecoder && !decoder.Seekable() {
-			if targetType.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0 {
-				useFastSsz = targetType.Size <= ssztypes.StreamBufferLimit
-			} else {
-				useFastSsz = decoder.LengthKnown() && decoder.GetLength() <= ssztypes.StreamBufferLimit
-			}
-		}
-
-		if useFastSsz {
+		if useFastSsz && (!useDynamicDecoder || staticFromStream(targetType, decoder)) {
 			if unmarshaller, ok := getPtr(targetValue).Interface().(sszutils.FastsszUnmarshaler); ok {
 				sszBuf, err := delegationBuffer(targetType, decoder)
 				if err != nil {

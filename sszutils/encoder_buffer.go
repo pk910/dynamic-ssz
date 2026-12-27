@@ -7,6 +7,7 @@ package sszutils
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
 )
 
@@ -52,6 +53,11 @@ func (e *BufferEncoder) ensure(n int) {
 // offset writes via EncodeOffsetAt.
 func (e *BufferEncoder) Seekable() bool {
 	return true
+}
+
+// BufferSize returns math.MaxInt: the encoder holds its whole output.
+func (e *BufferEncoder) BufferSize() int {
+	return math.MaxInt
 }
 
 // GetPosition returns the current write position in the buffer.

@@ -530,9 +530,9 @@ type streamChildHolder struct {
 }
 
 // A streaming method reaches a child that has one through it when the child
-// is larger than the buffer limit, so it is never held in memory whole. A
-// fixed size is settled here; for a variable size the generated code takes
-// the static method within the limit and whenever it works on a buffer.
+// is larger than the buffer of the encoder or decoder, so it is never held in
+// memory whole. A fixed size within the default buffer size is settled here;
+// for any other size the generated code compares it with the buffer size.
 func TestGenerateStreamsChildWithStreamingMethod(t *testing.T) {
 	cg := NewCodeGenerator(nil)
 	stream := []CodeGeneratorOption{WithCreateEncoderFn(), WithCreateDecoderFn()}
@@ -548,16 +548,19 @@ func TestGenerateStreamsChildWithStreamingMethod(t *testing.T) {
 		t.Fatalf("generate: %v", err)
 	}
 	code := files["gen_test.go"]
-	// Small takes its static method, Large is streamed, and List takes
-	// either by its size.
+	// Small takes its static method; Large and List take either, by their
+	// size and the buffer size of the encoder or decoder.
 	for call, want := range map[string]int{
-		".MarshalSSZTo(enc.GetBuffer())":                                 2,
-		"if canSeek || t.SizeSSZ() <= 2048 {":                            1,
-		".MarshalSSZEncoder(ds, enc)":                                    2,
-		"sszutils.DecodeDelegateBuffer(dec, 32)":                         1,
-		"sszutils.DecodeDelegateBuffer(dec, -1)":                         1,
-		"if canSeek || (dec.LengthKnown() && dec.GetLength() <= 2048) {": 1,
-		".UnmarshalSSZDecoder(ds, dec)":                                  2,
+		".MarshalSSZTo(enc.GetBuffer())":                                    3,
+		"if canSeek || t.SizeSSZ() <= bufSize {":                            1,
+		".MarshalSSZEncoder(ds, enc)":                                       2,
+		"sszutils.DecodeDelegateBuffer(dec, 32)":                            1,
+		"sszutils.DecodeDelegateBuffer(dec, -1)":                            1,
+		"if canSeek || (dec.LengthKnown() && dec.GetLength() <= bufSize) {": 1,
+		"if 2049 <= bufSize {":                                              2,
+		"bufSize := enc.BufferSize()":                                       1,
+		"bufSize := dec.BufferSize()":                                       1,
+		".UnmarshalSSZDecoder(ds, dec)":                                     2,
 	} {
 		if n := strings.Count(code, call); n != want {
 			t.Errorf("%s emitted %d times, want %d", call, n, want)

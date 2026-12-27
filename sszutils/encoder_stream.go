@@ -63,6 +63,11 @@ func (e *StreamEncoder) Reset(writer io.Writer) {
 	}
 }
 
+// BufferSize returns the size of the internal write buffer.
+func (e *StreamEncoder) BufferSize() int {
+	return len(e.writeBuf)
+}
+
 func (e *StreamEncoder) Seekable() bool {
 	return false
 }

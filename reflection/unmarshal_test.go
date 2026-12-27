@@ -2989,20 +2989,25 @@ func TestPartialViewCustomUnmarshal(t *testing.T) {
 }
 
 // From a stream a child with a streaming method is read through it when its
-// region is larger than the buffer limit, so it is never held in memory
-// whole; a child within the limit takes its static method. From a buffer
+// region is larger than the decoder's buffer, so it is never held in memory
+// whole; a child within the buffer takes its static method. From a buffer
 // every child takes its static method.
 func TestUnmarshalStreamsChildWithStreamingMethod(t *testing.T) {
-	ds := NewDynSsz(nil)
 	for _, tt := range []struct {
 		name   string
+		opts   []DynSszOption
 		list   []byte
 		stream string
 	}{
-		{"list within the limit", []byte{1, 2, 3}, "small:static large:stream list:static"},
-		{"list above the limit", make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:stream list:stream"},
+		{"list within the buffer", nil, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above the buffer", nil, make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:stream list:stream"},
+		{"larger buffer", []DynSszOption{WithStreamReaderBufferSize(4 * ssztypes.StreamBufferLimit)},
+			make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:static list:static"},
+		{"smaller buffer", []DynSszOption{WithStreamReaderBufferSize(16)}, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above a smaller buffer", []DynSszOption{WithStreamReaderBufferSize(16)}, make([]byte, 17), "small:static large:stream list:stream"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			ds := NewDynSsz(nil, tt.opts...)
 			holder := &streamPathHolder{List: streamPathList{D: tt.list}}
 			holder.Small.D[0], holder.Large.D[0] = 4, 5
 			data, err := ds.MarshalSSZ(holder)

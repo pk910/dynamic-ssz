@@ -236,23 +236,7 @@ func (ctx *ReflectionCtx) tryMarshalCompat(sourceType *ssztypes.TypeDescriptor, 
 		useDynamicMarshal = false
 		useDynamicEncoder = false
 	}
-	// On a stream, a type with a streaming encoder is streamed when it is
-	// large: its static method holds the whole value in memory, so it is
-	// taken only for a size within StreamBufferLimit. A variable size is
-	// asked from the value's static sizer.
-	if useFastSsz && useDynamicEncoder && !encoder.Seekable() {
-		switch {
-		case sourceType.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0:
-			useFastSsz = sourceType.Size <= ssztypes.StreamBufferLimit
-		case sourceType.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer == 0:
-			useFastSsz = false
-		default:
-			sizer, ok := getPtr(sourceValue).Interface().(sszutils.FastsszSizer)
-			useFastSsz = ok && sizer.SizeSSZ() <= ssztypes.StreamBufferLimit
-		}
-	}
-
-	if useFastSsz {
+	if useFastSsz && (!useDynamicEncoder || staticOnStream(sourceType, sourceValue, encoder)) {
 		if sourceType.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler != 0 {
 			if marshaller, ok := getPtr(sourceValue).Interface().(sszutils.FastsszBufferMarshaler); ok {
 				newBuf, err := marshaller.MarshalSSZTo(encoder.GetBuffer())
@@ -299,6 +283,26 @@ func (ctx *ReflectionCtx) tryMarshalCompat(sourceType *ssztypes.TypeDescriptor, 
 	}
 
 	return false, nil
+}
+
+// staticOnStream reports whether a value that has a streaming encoder is
+// written through its static method all the same. On a stream such a value is
+// streamed when it is larger than the encoder's buffer, since its static
+// method holds the whole value in memory: a fixed size within the default
+// buffer size takes the static method, and a variable size is asked from the
+// value's static sizer. Into a buffer every value takes its static method.
+func staticOnStream(sourceType *ssztypes.TypeDescriptor, sourceValue reflect.Value, encoder sszutils.Encoder) bool {
+	if encoder.Seekable() {
+		return true
+	}
+	if sourceType.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0 {
+		return sourceType.Size <= ssztypes.StreamBufferLimit || sourceType.Size <= int64(encoder.BufferSize())
+	}
+	if sourceType.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer == 0 {
+		return false
+	}
+	sizer, ok := getPtr(sourceValue).Interface().(sszutils.FastsszSizer)
+	return ok && sizer.SizeSSZ() <= encoder.BufferSize()
 }
 
 // tryMarshalView attempts to marshal using view-specific generated methods.

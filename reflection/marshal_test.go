@@ -2529,20 +2529,25 @@ type streamPathHolder struct {
 }
 
 // On a stream a child with a streaming method is written through it when it
-// is larger than the buffer limit, so it is never held in memory whole; a
-// child within the limit takes its static method. Into a buffer every child
+// is larger than the encoder's buffer, so it is never held in memory whole; a
+// child within the buffer takes its static method. Into a buffer every child
 // takes its static method.
 func TestMarshalStreamsChildWithStreamingMethod(t *testing.T) {
-	ds := NewDynSsz(nil)
 	for _, tt := range []struct {
 		name   string
+		opts   []DynSszOption
 		list   []byte
 		stream string
 	}{
-		{"list within the limit", []byte{1, 2, 3}, "small:static large:stream list:static"},
-		{"list above the limit", make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:stream list:stream"},
+		{"list within the buffer", nil, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above the buffer", nil, make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:stream list:stream"},
+		{"larger buffer", []DynSszOption{WithStreamWriterBufferSize(4 * ssztypes.StreamBufferLimit)},
+			make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:static list:static"},
+		{"smaller buffer", []DynSszOption{WithStreamWriterBufferSize(16)}, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above a smaller buffer", []DynSszOption{WithStreamWriterBufferSize(16)}, make([]byte, 17), "small:static large:stream list:stream"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			ds := NewDynSsz(nil, tt.opts...)
 			holder := &streamPathHolder{List: streamPathList{D: tt.list}}
 			holder.Small.D[0], holder.Large.D[0] = 4, 5
 

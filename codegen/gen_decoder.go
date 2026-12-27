@@ -39,6 +39,7 @@ type decoderContext struct {
 	staticSizeVars     *staticSizeVarGenerator
 	usedDynSpecs       bool
 	useSeekable        bool
+	useBufSize         bool
 	valVarCounter      int
 	startPosVarCounter int
 	offsetSliceCounter int
@@ -127,6 +128,9 @@ func generateDecoder(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 	appendCode(codeBuilder, 1, ctx.staticSizeVars.getCode())
 	if ctx.useSeekable {
 		appendCode(codeBuilder, 1, "canSeek := dec.Seekable()\n")
+	}
+	if ctx.useBufSize {
+		appendCode(codeBuilder, 1, "bufSize := dec.BufferSize()\n")
 	}
 	if ctx.offsetSliceLimit > 0 {
 		appendCode(codeBuilder, 1, "offsetSlices := [%d][]uint32{\n", ctx.offsetSliceLimit)
@@ -293,20 +297,22 @@ func (ctx *decoderContext) unmarshalDelegatedMethod(desc *ssztypes.TypeDescripto
 // its streaming decoder, and reports whether it emitted one. useFastSsz says
 // whether the static method may be called at all.
 //
-// A child with a streaming decoder is streamed when it is large: its static
-// method reads the whole value into memory. A fixed size is compared with
-// StreamBufferLimit here. A variable size is compared by the generated code,
-// which takes the static method for a region of known length within the limit
+// A child with a streaming decoder is streamed when it is larger than the
+// decoder's buffer: its static method reads the whole value into memory. A
+// fixed size within the default buffer size takes the static method. Any
+// other size is compared with the decoder's buffer size by the generated
+// code, which takes the static method for a region of known length within it
 // and whenever it reads from a buffer.
 func (ctx *decoderContext) unmarshalChildMethod(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, useFastSsz bool) (bool, error) {
 	hasDecoder := desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0
 	sizeGate := ""
 	if useFastSsz && hasDecoder {
-		if desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0 {
-			useFastSsz = desc.Size <= ssztypes.StreamBufferLimit
-		} else {
-			sizeGate = fmt.Sprintf("canSeek || (dec.LengthKnown() && dec.GetLength() <= %d)", ssztypes.StreamBufferLimit)
-			ctx.useSeekable = true
+		if desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) != 0 {
+			sizeGate = "canSeek || (dec.LengthKnown() && dec.GetLength() <= bufSize)"
+			ctx.useSeekable, ctx.useBufSize = true, true
+		} else if desc.Size > ssztypes.StreamBufferLimit {
+			sizeGate = fmt.Sprintf("%d <= bufSize", desc.Size)
+			ctx.useBufSize = true
 		}
 	}
 

@@ -33,6 +33,7 @@ type encoderContext struct {
 	staticSizeVars    *staticSizeVarGenerator
 	usedDynSpecs      bool
 	usedSeekable      bool
+	usedBufSize       bool
 	usedContext       bool
 	sizeFnNameMap     map[*ssztypes.TypeDescriptor]int
 	sizeFnSignature   map[string]string
@@ -134,6 +135,9 @@ func generateEncoder(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 
 	if ctx.usedSeekable {
 		appendCode(codeBuilder, 1, "canSeek := enc.Seekable()\n")
+	}
+	if ctx.usedBufSize {
+		appendCode(codeBuilder, 1, "bufSize := enc.BufferSize()\n")
 	}
 	appendCode(codeBuilder, 1, ctx.exprVars.getCode())
 	appendCode(codeBuilder, 1, sizeFnCode)
@@ -319,24 +323,27 @@ func (ctx *encoderContext) generateEncodeContext(indent int) string {
 // streaming encoder, and reports whether it emitted one. useFastSsz says
 // whether the static method may be called at all.
 //
-// A child with a streaming encoder is streamed when it is large: its static
-// method holds the whole value in memory. A fixed size is compared with
-// StreamBufferLimit here. A variable size is compared by the generated code,
-// which takes the static method for a value within the limit and whenever it
-// writes into a buffer.
+// A child with a streaming encoder is streamed when it is larger than the
+// encoder's buffer: its static method holds the whole value in memory. A
+// fixed size within the default buffer size takes the static method. Any
+// other size is compared with the encoder's buffer size by the generated
+// code, which takes the static method whenever it writes into a buffer.
 func (ctx *encoderContext) marshalChildMethod(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, useFastSsz bool) bool {
 	hasEncoder := desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicEncoder != 0
 	sizeGate := ""
 	if useFastSsz && hasEncoder {
 		switch {
 		case desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0:
-			useFastSsz = desc.Size <= ssztypes.StreamBufferLimit
+			if desc.Size > ssztypes.StreamBufferLimit {
+				sizeGate = fmt.Sprintf("%d <= bufSize", desc.Size)
+				ctx.usedBufSize = true
+			}
 		case desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer == 0:
 			useFastSsz = false
 		default:
 			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
-			sizeGate = fmt.Sprintf("canSeek || %s.%s(%s) <= %d", varName, fn, strings.TrimPrefix(arg, ", "), ssztypes.StreamBufferLimit)
-			ctx.usedSeekable = true
+			sizeGate = fmt.Sprintf("canSeek || %s.%s(%s) <= bufSize", varName, fn, strings.TrimPrefix(arg, ", "))
+			ctx.usedSeekable, ctx.usedBufSize = true, true
 		}
 	}
 
