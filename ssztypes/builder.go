@@ -1195,7 +1195,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// to the type's generated methods — they have the annotation's limits baked in.
 	// Process inline instead so the field-level hints are respected.
 	if hasExternalHints && desc.SszType != SszCustomType {
-		desc.SszCompatFlags &^= SszCompatFlagDynamicMarshaler |
+		desc.SszCompatFlags &^= SszCompatFlagDynamicViewMethods |
+			SszCompatFlagDynamicMarshaler |
 			SszCompatFlagDynamicUnmarshaler |
 			SszCompatFlagDynamicSizer |
 			SszCompatFlagDynamicHashRoot |

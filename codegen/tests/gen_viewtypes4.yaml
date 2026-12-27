@@ -73,3 +73,15 @@ types:
     output: gen_viewtypes4.go
   - name: UnknownView_Static
     output: gen_viewtypes4.go
+  - name: ViewHint_List
+    output: gen_viewtypes4.go
+    views:
+      - ViewHint_ListView
+  - name: ViewHint_Vec
+    output: gen_viewtypes4.go
+    views:
+      - ViewHint_VecView
+  - name: ViewHint_Base
+    output: gen_viewtypes4.go
+    views:
+      - ViewHint_View

@@ -1284,6 +1284,103 @@ func TestCodegenViewList(t *testing.T) {
 	}
 }
 
+// TestCodegenViewFieldHints covers a view field that states a limit or a
+// length of its own for a child with view methods: the field follows its own
+// tags, and a field without tags follows the child's, for a generated holder
+// and for one the reflection engine walks.
+func TestCodegenViewFieldHints(t *testing.T) {
+	ds := dynssz.NewDynSsz(nil)
+	ref := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation(), dynssz.WithNoFastSsz())
+
+	wide := ViewHint_List{1, 2, 3, 4, 5, 6}
+	short := ViewHint_Vec{7, 8}
+	plain := ViewHint_List{9, 10, 11}
+
+	for _, tt := range []struct {
+		name    string
+		payload any
+		empty   func() any
+		view    any
+	}{
+		{"generated", &ViewHint_Base{Wide: wide, Short: short, Plain: plain},
+			func() any { return &ViewHint_Base{} }, (*ViewHint_View)(nil)},
+		{"walked", &ViewHint_Walked{Wide: wide, Short: short, Plain: plain},
+			func() any { return &ViewHint_Walked{} }, (*ViewHint_WalkedView)(nil)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opt := dynssz.WithViewDescriptor(tt.view)
+
+			want, err := ref.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection MarshalSSZ failed: %v", err)
+			}
+			// Two offsets, the two-element vector, then six and three list
+			// elements.
+			if len(want) != 8+16+48+24 {
+				t.Fatalf("reflection encoded %d bytes, want %d", len(want), 8+16+48+24)
+			}
+			wantRoot, err := ref.HashTreeRoot(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection HashTreeRoot failed: %v", err)
+			}
+
+			got, err := ds.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("MarshalSSZ failed: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("MarshalSSZ mismatch:\n  got=%x\n  want=%x", got, want)
+			}
+			size, err := ds.SizeSSZ(tt.payload, opt)
+			if err != nil || size != len(want) {
+				t.Fatalf("SizeSSZ = %d, %v, want %d", size, err, len(want))
+			}
+			var stream bytes.Buffer
+			if err = ds.MarshalSSZWriter(tt.payload, &stream, opt); err != nil {
+				t.Fatalf("MarshalSSZWriter failed: %v", err)
+			}
+			if !bytes.Equal(stream.Bytes(), want) {
+				t.Fatalf("MarshalSSZWriter mismatch:\n  got=%x\n  want=%x", stream.Bytes(), want)
+			}
+
+			root, err := ds.HashTreeRoot(tt.payload, opt)
+			if err != nil || root != wantRoot {
+				t.Fatalf("HashTreeRoot = %x, %v, want %x", root, err, wantRoot)
+			}
+			tree, err := ds.GetTree(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("GetTree failed: %v", err)
+			}
+			if treeRoot := tree.Hash(); !bytes.Equal(treeRoot, wantRoot[:]) {
+				t.Fatalf("GetTree root = %x, want %x", treeRoot, wantRoot)
+			}
+
+			decoded := tt.empty()
+			if err = ds.UnmarshalSSZ(decoded, want, opt); err != nil {
+				t.Fatalf("UnmarshalSSZ failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZ decoded %+v, want %+v", decoded, tt.payload)
+			}
+			decoded = tt.empty()
+			if err = ds.UnmarshalSSZReader(decoded, bytes.NewReader(want), len(want), opt); err != nil {
+				t.Fatalf("UnmarshalSSZReader failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZReader decoded %+v, want %+v", decoded, tt.payload)
+			}
+		})
+	}
+
+	// Plain follows the child's limit of four on both engines.
+	over := &ViewHint_Base{Short: short, Plain: ViewHint_List{1, 2, 3, 4, 5}}
+	for name, engine := range map[string]*dynssz.DynSsz{"generated": ds, "reflection": ref} {
+		if _, err := engine.MarshalSSZ(over, dynssz.WithViewDescriptor((*ViewHint_View)(nil))); !errors.Is(err, sszutils.ErrListTooBig) {
+			t.Errorf("%s: err = %v, want the child's limit enforced on a field without tags", name, err)
+		}
+	}
+}
+
 // TestCodegenOptionalViewFields covers children a view frames as optional-list
 // and as optional: the holder frames the pointer and the child's view methods
 // encode the element inside it, absent and present, for a generated holder and

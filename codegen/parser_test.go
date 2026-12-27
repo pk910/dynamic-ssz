@@ -4849,3 +4849,47 @@ func TestOptionalViewDescriptorFramesElement(t *testing.T) {
 		}
 	}
 }
+
+// A view field that states a limit or a length of its own is described with
+// it and without the child's view methods, which bake the child's in. A field
+// without tags keeps them.
+func TestViewFieldHintsDropViewMethods(t *testing.T) {
+	pkg := loadTestsPackage(t)
+	lookup := func(name string) types.Type {
+		obj := pkg.Types.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("%s not found", name)
+		}
+		return obj.Type()
+	}
+
+	p := NewParser()
+	p.AnnotationResolver = func(typ types.Type) string {
+		switch types.TypeString(types.Unalias(typ), (*types.Package).Name) {
+		case "tests.ViewHint_List", "tests.ViewHint_ListView":
+			return `ssz-max:"4"`
+		case "tests.ViewHint_Vec", "tests.ViewHint_VecView":
+			return `ssz-size:"4"`
+		}
+		return ""
+	}
+	if !p.getDynamicViewMarshalerCompatibility(types.NewPointer(lookup("ViewHint_List"))) {
+		t.Skip("generated code not present; ViewHint_List serves no views")
+	}
+	desc, err := p.buildTypeDescriptor(lookup("ViewHint_Walked"), lookup("ViewHint_WalkedView"), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	fields := desc.ContainerDesc.Fields
+	wide, short, plain := fields[0].Type, fields[1].Type, fields[2].Type
+	if wide.Limit != 8 || wide.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods != 0 {
+		t.Errorf("Wide: limit = %d, compat flags = %b, want limit 8 and no view methods", wide.Limit, wide.SszCompatFlags)
+	}
+	if short.Len != 2 || short.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods != 0 {
+		t.Errorf("Short: length = %d, compat flags = %b, want length 2 and no view methods", short.Len, short.SszCompatFlags)
+	}
+	if plain.Limit != 4 || plain.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods == 0 {
+		t.Errorf("Plain: limit = %d, compat flags = %b, want limit 4 and the view methods", plain.Limit, plain.SszCompatFlags)
+	}
+}

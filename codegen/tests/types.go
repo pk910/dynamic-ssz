@@ -844,6 +844,52 @@ var ViewList_Payload = ViewList_Base{
 	Tail: 11,
 }
 
+// ViewHint_List and ViewHint_Vec are a list and a vector type with a view of
+// their own, which declares the same limit and length.
+type ViewHint_List []uint64
+
+type ViewHint_ListView []uint64
+
+type ViewHint_Vec []uint64
+
+type ViewHint_VecView []uint64
+
+var (
+	_ = sszutils.Annotate[ViewHint_List](`ssz-max:"4"`)
+	_ = sszutils.Annotate[ViewHint_ListView](`ssz-max:"4"`)
+	_ = sszutils.Annotate[ViewHint_Vec](`ssz-size:"4"`)
+	_ = sszutils.Annotate[ViewHint_VecView](`ssz-size:"4"`)
+)
+
+// ViewHint_Base holds both children. Its view states a limit and a length of
+// its own for Wide and Short, which the field then follows, and none for
+// Plain, which follows the child's.
+type ViewHint_Base struct {
+	Wide  ViewHint_List
+	Short ViewHint_Vec
+	Plain ViewHint_List
+}
+
+type ViewHint_View struct {
+	Wide  ViewHint_ListView `ssz-max:"8"`
+	Short ViewHint_VecView  `ssz-size:"2"`
+	Plain ViewHint_ListView
+}
+
+// ViewHint_Walked has the layout of ViewHint_Base and no generated code: the
+// reflection engine walks it and meets the generated children.
+type ViewHint_Walked struct {
+	Wide  ViewHint_List
+	Short ViewHint_Vec
+	Plain ViewHint_List
+}
+
+type ViewHint_WalkedView struct {
+	Wide  ViewHint_ListView `ssz-max:"8"`
+	Short ViewHint_VecView  `ssz-size:"2"`
+	Plain ViewHint_ListView
+}
+
 // ViewOptional_Child is a child with a view of its own, generated in the same
 // batch as its holder.
 type ViewOptional_Child struct {
