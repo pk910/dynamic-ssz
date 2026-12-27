@@ -115,6 +115,98 @@ func TestDelegatedStaticSizeViewSizerServesNothing(t *testing.T) {
 	}
 }
 
+// delegatedSpecList and delegatedSpecVector serve every operation through
+// spec-aware methods and declare how they frame themselves, so they are
+// described without their fields.
+type delegatedSpecList struct {
+	D []uint64 `ssz-max:"8" dynssz-max:"DELEGATED_MAX"`
+}
+
+func (*delegatedSpecList) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return buf, nil
+}
+func (*delegatedSpecList) UnmarshalSSZDyn(sszutils.DynamicSpecs, []byte) error { return nil }
+func (*delegatedSpecList) SizeSSZDyn(sszutils.DynamicSpecs) int                { return 4 }
+func (*delegatedSpecList) HashTreeRootWithDyn(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+type delegatedSpecVector struct {
+	V []uint64 `ssz-size:"2" dynssz-size:"DELEGATED_LEN"`
+}
+
+func (*delegatedSpecVector) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return buf, nil
+}
+func (*delegatedSpecVector) UnmarshalSSZDyn(sszutils.DynamicSpecs, []byte) error { return nil }
+func (*delegatedSpecVector) SizeSSZDyn(sszutils.DynamicSpecs) int                { return 16 }
+func (*delegatedSpecVector) HashTreeRootWithDyn(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+var (
+	_ = sszutils.Annotate[delegatedSpecList](`ssz-static:"false"`)
+	_ = sszutils.Annotate[delegatedSpecVector](`ssz-static:"true"`)
+)
+
+// staticHolder holds a child of type C and carries static methods only, which
+// baked in what the tags below it state.
+type staticHolder[C any] struct {
+	X uint64
+	C C
+}
+
+func (*staticHolder[C]) MarshalSSZ() ([]byte, error)                { return nil, nil }
+func (*staticHolder[C]) MarshalSSZTo(buf []byte) ([]byte, error)    { return buf, nil }
+func (*staticHolder[C]) UnmarshalSSZ([]byte) error                  { return nil }
+func (*staticHolder[C]) SizeSSZ() int                               { return 12 }
+func (*staticHolder[C]) HashTreeRoot() ([32]byte, error)            { return [32]byte{}, nil }
+func (*staticHolder[C]) HashTreeRootWith(sszutils.HashWalker) error { return nil }
+
+// A child described without its fields does not show what it takes from the
+// spec, so it counts as depending on it, and a type that holds it is not
+// served by its static methods, which baked in what the tags state. A type
+// that holds only children described by their fields keeps them.
+func TestDelegatedChildGatesStaticHolder(t *testing.T) {
+	const static = SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith
+	const specFlags = SszTypeFlagHasDynamicSize | SszTypeFlagHasDynamicMax
+
+	for _, tt := range []struct {
+		name       string
+		holder     any
+		delegated  bool
+		specFlag   SszTypeFlag
+		keepStatic bool
+	}{
+		{"variable-size child", staticHolder[delegatedSpecList]{}, true, SszTypeFlagHasDynamicMax, false},
+		{"fixed-size child", staticHolder[delegatedSpecVector]{}, true, SszTypeFlagHasDynamicSize, false},
+		{"child described by its fields", staticHolder[struct{ V [2]uint64 }]{}, false, 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			desc, err := NewTypeCache(nil).GetTypeDescriptor(reflect.TypeOf(tt.holder), nil, nil, nil)
+			if err != nil {
+				t.Fatalf("GetTypeDescriptor: %v", err)
+			}
+			child := desc.ContainerDesc.Fields[1].Type
+			if delegated := child.ContainerDesc == nil; delegated != tt.delegated {
+				t.Fatalf("child described without its fields = %v, want %v", delegated, tt.delegated)
+			}
+			if got := child.SszTypeFlags & specFlags; got != tt.specFlag {
+				t.Errorf("child spec flags = %b, want %b", got, tt.specFlag)
+			}
+			if got := desc.SszTypeFlags & specFlags; got != tt.specFlag {
+				t.Errorf("holder spec flags = %b, want %b", got, tt.specFlag)
+			}
+			if kept := desc.SszCompatFlags&static != 0; kept != tt.keepStatic {
+				t.Errorf("static surface kept = %v, want %v (compat flags %b)", kept, tt.keepStatic, desc.SszCompatFlags)
+			}
+			if hasMethod := desc.HashTreeRootWithMethod != nil; hasMethod != tt.keepStatic {
+				t.Errorf("HashTreeRootWithMethod set = %v, want %v", hasMethod, tt.keepStatic)
+			}
+		})
+	}
+}
+
 // A list or bitlist declared empty carries a limit of zero, which the
 // ssz-max:"0" placeholder does not state.
 func TestEmptyMaxDescriptor(t *testing.T) {

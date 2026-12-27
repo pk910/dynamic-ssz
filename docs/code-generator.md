@@ -224,8 +224,9 @@ serves a baked result to a `DynSsz` that resolves them differently. Calling the
 generated methods directly is what makes the distinction visible, and there the
 buffer methods carry the static contract.
 
-Do not use this flag on a type that contains a type generated without it when
-that inner type uses spec expressions. See the known limitation in
+A type generated with this flag that contains a type generated without it is
+not served by its static methods: the `DynSsz` entrypoint walks it by
+reflection and reaches the inner type through its dynamic methods. See
 [Delegation](delegation.md).
 
 A streaming encoder that has to know a child's size before writing it sizes a
