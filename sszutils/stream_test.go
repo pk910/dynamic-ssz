@@ -342,6 +342,14 @@ func TestBufferEncoder_Reset(t *testing.T) {
 	}
 }
 
+// A buffer encoder holds its whole output, so no value is larger than its
+// buffer.
+func TestBufferEncoder_BufferSize(t *testing.T) {
+	if got := NewBufferEncoder(make([]byte, 0, 4)).BufferSize(); got != math.MaxInt {
+		t.Errorf("BufferSize = %d, want math.MaxInt", got)
+	}
+}
+
 func TestBufferDecoder_Reset(t *testing.T) {
 	dec := NewBufferDecoder([]byte{1, 2})
 	dec.PushLimit(1)

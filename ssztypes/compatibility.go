@@ -216,16 +216,15 @@ func methodIsPromotedWrapper(method *reflect.Method) bool {
 	return file == "" || strings.HasPrefix(file, "<")
 }
 
-// getFastsszCompatibility evaluates the compatibility of a given type with fastssz, determining whether the type and its nested
+// getFastsszCompatFlags evaluates the compatibility of a given type with fastssz, determining whether the type and its nested
 // structures can be efficiently encoded/decoded using fastssz's static code generation approach.
 //
 // Parameters:
-// - targetType: The reflect.Type of the value being assessed for fastssz compatibility. This type, along with its nested
-//   or referenced types, is evaluated to ensure it aligns with fastssz's requirements for static encoding and decoding.
+//   - targetType: The reflect.Type of the value being assessed for fastssz compatibility. This type, along with its nested
+//     or referenced types, is evaluated to ensure it aligns with fastssz's requirements for static encoding and decoding.
 //
 // Returns:
 // - The flag set naming each fastssz-style method the type provides.
-
 func getFastsszCompatFlags(targetType reflect.Type) SszCompatFlag {
 	targetPtrType := reflect.New(targetType).Type()
 
@@ -250,12 +249,11 @@ func getFastsszCompatFlags(targetType reflect.Type) SszCompatFlag {
 // the type can efficiently compute its hash tree root using fastssz's static code generation approach.
 //
 // Parameters:
-// - targetType: The reflect.Type of the value being assessed for fastssz hash compatibility. This type, along with its nested
-//   or referenced types, is evaluated to ensure it aligns with fastssz's requirements for static hash tree root computation.
+//   - targetType: The reflect.Type of the value being assessed for fastssz hash compatibility. This type, along with its nested
+//     or referenced types, is evaluated to ensure it aligns with fastssz's requirements for static hash tree root computation.
 //
 // Returns:
 // - A boolean indicating whether the type is compatible with fastssz's static hash tree root computation.
-
 func getFastsszHashCompatibility(targetType reflect.Type) bool {
 	targetPtrType := reflect.New(targetType).Type()
 	return targetPtrType.Implements(sszHashRootType)

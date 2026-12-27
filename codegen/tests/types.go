@@ -6634,10 +6634,6 @@ type SpecViewIsolation_ViewB struct {
 	V []uint16 `dynssz-size:"ONLY_B"`
 }
 
-// SpecViewShared_View is served by two data types: SpecViewShared_T1 holds a
-// child the view's methods inline, SpecViewShared_T2 a generated child they
-// delegate to, so the two builders of the view number its expressions in
-// opposite order and must not share a cached set.
 type SpecViewShared_ChildView struct {
 	W []uint16 `ssz-size:"2" dynssz-size:"SHARED_W"`
 }
@@ -6650,6 +6646,10 @@ type SpecViewShared_ChildGen struct {
 	W []uint16 `ssz-size:"2"`
 }
 
+// SpecViewShared_View is served by two data types: SpecViewShared_T1 holds a
+// child the view's methods inline, SpecViewShared_T2 a generated child they
+// delegate to, so the two builders of the view number its expressions in
+// opposite order and must not share a cached set.
 type SpecViewShared_View struct {
 	Child *SpecViewShared_ChildView
 	V     []uint16 `ssz-size:"4" dynssz-size:"SHARED_V"`

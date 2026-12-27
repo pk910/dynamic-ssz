@@ -15,7 +15,7 @@ import (
 	codegen_views "github.com/pk910/dynamic-ssz/spectests/codegen-views"
 )
 
-// TestConsensusSpec tests the types against the Ethereum consensus spec tests.
+// TestConsensusSpecCapella tests the types against the Ethereum consensus spec tests.
 func TestConsensusSpecCapella(t *testing.T) {
 	if os.Getenv("CONSENSUS_SPEC_TESTS_DIR") == "" {
 		t.Skip("CONSENSUS_SPEC_TESTS_DIR not supplied, not running spec tests")
