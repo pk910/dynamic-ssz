@@ -3,7 +3,7 @@ module keccak320-example
 go 1.25.8
 
 require (
-	github.com/pk910/dynamic-ssz v1.4.0
+	github.com/pk910/dynamic-ssz v1.5.0
 	github.com/pk910/keccaktree v0.0.4
 )
 

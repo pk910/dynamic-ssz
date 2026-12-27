@@ -4,7 +4,7 @@ go 1.25.8
 
 require (
 	github.com/attestantio/go-eth2-client v0.30.4
-	github.com/pk910/dynamic-ssz v1.4.0
+	github.com/pk910/dynamic-ssz v1.5.0
 )
 
 require (
