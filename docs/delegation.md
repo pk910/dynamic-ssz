@@ -71,18 +71,22 @@ These combinations work with any spec values:
 |---|---|
 | dynamic buffer marshal and unmarshal | static, then dynamic, then streaming through a buffer encoder or decoder |
 | dynamic buffer size and hash | static, then dynamic |
-| streaming marshal and unmarshal | streaming, or static through the buffer for a small fixed-size child; without a streaming method static through the buffer, then dynamic through the buffer |
+| streaming marshal and unmarshal | static through the buffer for a small child, streaming for a larger one; without a streaming method static through the buffer, then dynamic through the buffer |
 | static buffer methods | static, otherwise the child is inlined |
-| static build's streaming methods | streaming, or static through the buffer for a small fixed-size child; without a streaming method static through the buffer, otherwise the child is inlined |
+| static build's streaming methods | static through the buffer for a small child, streaming for a larger one; without a streaming method static through the buffer, otherwise the child is inlined |
 | view | the child's view method; a missing one is `ErrNotImplemented` in generated code and a reflection walk of the view schema in the engine |
 
 "Through the buffer" means the child's whole region is read from the stream
 into the decoder buffer, or written to the encoder's scratch buffer, and the
 child's buffer method runs on it. That holds the child in memory whole, so a
-child with a streaming method takes it only when its size is fixed and at most
-`ssztypes.StreamBufferLimit` (1024 bytes); a larger or variable-size child is
-streamed. The reflection engine applies the same order when it writes to or
-reads from a stream, and the dynamic buffer order when it works on a buffer.
+child with a streaming method takes the buffer method only when it is small:
+at most `ssztypes.StreamBufferLimit` (1024 bytes). A fixed size is settled
+when the code is generated. A variable size is compared when the code runs:
+the encoder asks the child's static sizer, the decoder reads the length of
+the child's region, and a region of unknown length is streamed. A streaming
+method that works on a buffer takes the static method whatever the size. The
+reflection engine applies the same order when it writes to or reads from a
+stream, and the dynamic buffer order when it works on a buffer.
 
 Generated hash code takes the static surface of a child through
 `HashTreeRootWith(hh)`, which hashes into the walker. A method over a walker

@@ -2447,7 +2447,8 @@ var streamPathCalls []string
 
 // streamPathSmall, streamPathLarge and streamPathList each carry a static
 // buffer method and a streaming method: a fixed size within
-// ssztypes.StreamBufferLimit, a fixed size above it, and a variable size.
+// ssztypes.StreamBufferLimit, a fixed size above it, and a variable size that
+// is within the limit or above it by value.
 type streamPathSmall struct{ D [32]byte }
 
 func (v *streamPathSmall) SizeSSZ() int { return len(v.D) }
@@ -2497,7 +2498,7 @@ func (v *streamPathLarge) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszut
 }
 
 type streamPathList struct {
-	D []byte `ssz-max:"64"`
+	D []byte `ssz-max:"4096"`
 }
 
 func (v *streamPathList) SizeSSZ() int { return len(v.D) }
@@ -2527,32 +2528,44 @@ type streamPathHolder struct {
 	List  streamPathList
 }
 
-// On a stream a child with a streaming method is written through it, so it
-// is never held in memory whole; only a fixed size within the buffer limit
-// takes the static method. Into a buffer every child takes its static method.
+// On a stream a child with a streaming method is written through it when it
+// is larger than the buffer limit, so it is never held in memory whole; a
+// child within the limit takes its static method. Into a buffer every child
+// takes its static method.
 func TestMarshalStreamsChildWithStreamingMethod(t *testing.T) {
 	ds := NewDynSsz(nil)
-	holder := &streamPathHolder{List: streamPathList{D: []byte{1, 2, 3}}}
-	holder.Small.D[0], holder.Large.D[0] = 4, 5
+	for _, tt := range []struct {
+		name   string
+		list   []byte
+		stream string
+	}{
+		{"list within the limit", []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above the limit", make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:stream list:stream"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			holder := &streamPathHolder{List: streamPathList{D: tt.list}}
+			holder.Small.D[0], holder.Large.D[0] = 4, 5
 
-	streamPathCalls = nil
-	want, err := ds.MarshalSSZ(holder)
-	if err != nil {
-		t.Fatalf("MarshalSSZ failed: %v", err)
-	}
-	if got := strings.Join(streamPathCalls, " "); got != "small:static large:static list:static" {
-		t.Errorf("buffer calls = %q, want every static method", got)
-	}
+			streamPathCalls = nil
+			want, err := ds.MarshalSSZ(holder)
+			if err != nil {
+				t.Fatalf("MarshalSSZ failed: %v", err)
+			}
+			if got := strings.Join(streamPathCalls, " "); got != "small:static large:static list:static" {
+				t.Errorf("buffer calls = %q, want every static method", got)
+			}
 
-	streamPathCalls = nil
-	var stream bytes.Buffer
-	if err = ds.MarshalSSZWriter(holder, &stream); err != nil {
-		t.Fatalf("MarshalSSZWriter failed: %v", err)
-	}
-	if got := strings.Join(streamPathCalls, " "); got != "small:static large:stream list:stream" {
-		t.Errorf("stream calls = %q, want the large and the variable-size child streamed", got)
-	}
-	if !bytes.Equal(stream.Bytes(), want) {
-		t.Errorf("stream bytes differ from buffer bytes:\n  stream=%x\n  buffer=%x", stream.Bytes(), want)
+			streamPathCalls = nil
+			var stream bytes.Buffer
+			if err = ds.MarshalSSZWriter(holder, &stream); err != nil {
+				t.Fatalf("MarshalSSZWriter failed: %v", err)
+			}
+			if got := strings.Join(streamPathCalls, " "); got != tt.stream {
+				t.Errorf("stream calls = %q, want %q", got, tt.stream)
+			}
+			if !bytes.Equal(stream.Bytes(), want) {
+				t.Errorf("stream bytes differ from buffer bytes:\n  stream=%x\n  buffer=%x", stream.Bytes(), want)
+			}
+		})
 	}
 }

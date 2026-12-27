@@ -423,9 +423,9 @@ func (b *BeaconBlock) HashTreeRootWithDyn(ds sszutils.DynamicSpecs, hh sszutils.
 A generated method reaches a nested type that has SSZ methods of its own
 through them. A buffer method reaches a child with a registered static surface
 and no spec expressions through its static method, and any other child through
-its `*Dyn` method. A streaming method calls the child's streaming method, and
-takes the static method only for a child without one or for a fixed size of at
-most 1024 bytes. Code generated with `-without-dynamic-expressions` reaches
+its `*Dyn` method. A streaming method calls the child's streaming method for
+a child larger than 1024 bytes, and takes the static method for a smaller
+child and for a child without a streaming method. Code generated with `-without-dynamic-expressions` reaches
 every child through its static methods only. The full order and the effect of
 the options are in [Method Delegation](delegation.md).
 
