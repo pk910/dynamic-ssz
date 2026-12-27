@@ -348,7 +348,14 @@ jobs:
     - name: Download dependencies
       run: go mod download
 
+    - name: Vet and test the fuzz harness
+      working-directory: tests/fuzz
+      run: |
+        go vet ./...
+        go test ./...
+
     - name: Run multi-corpus fuzz campaign
+      working-directory: tests/fuzz
       env:
         GOMEMLIMIT: 4GiB
       run: |
@@ -380,8 +387,8 @@ jobs:
             "${ROUND}" "${SEED}" "${NUM_TYPES}" "${MAX_DEPTH}" "${MAX_FIELDS}" \
             "${MAX_ARRAY}" "${MAX_LIST}" "${EXTENDED}" | tee "${ROUND_REPORT}/config.txt"
 
-          rm -f tests/fuzz/corpus/*_gen.go
-          go run ./tests/fuzz/cmd/generate \
+          rm -f corpus/*_gen.go
+          go run ./cmd/generate \
             -num-types "${NUM_TYPES}" \
             -max-fields "${MAX_FIELDS}" \
             -max-depth "${MAX_DEPTH}" \
@@ -389,9 +396,9 @@ jobs:
             -max-list-limit "${MAX_LIST}" \
             -seed "${SEED}" \
             -extended="${EXTENDED}"
-          cp tests/fuzz/corpus/types_gen.go "${ROUND_REPORT}/types_gen.go"
+          cp corpus/types_gen.go "${ROUND_REPORT}/types_gen.go"
 
-          go run ./tests/fuzz/cmd/fuzz \
+          go run ./cmd/fuzz \
             -duration 30s \
             -report-dir "${ROUND_REPORT}" \
             -seed "${SEED}" \

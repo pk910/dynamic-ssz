@@ -146,6 +146,9 @@ func getVersionString() string {
 	return v
 }
 
+// fatal reports an error that ends the command.
+var fatal = log.Fatal
+
 func main() {
 	var (
 		configPath                = flag.String("config", "", "Path to YAML config file")
@@ -260,18 +263,18 @@ func main() {
 		cliProvided := providedFlagSet()
 		fc, err := LoadConfig(*configPath)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 		baseDir := filepath.Dir(*configPath)
 		specs, err := fc.applyToConfig(&config, cliProvided, baseDir)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 		config.TypeSpecs = specs
 	}
 
 	if err := run(&config); err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 }
 

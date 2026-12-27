@@ -13,7 +13,6 @@ import (
 	"go/token"
 	"go/types"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -572,19 +571,40 @@ func TestMain_NoArgs(_ *testing.T) {
 	main()
 }
 
-func TestMain_RunError(t *testing.T) {
-	if os.Getenv("TEST_DYNSSZ_MAIN_RUN_ERROR") == "1" {
-		flag.CommandLine = flag.NewFlagSet("dynssz-gen", flag.ContinueOnError)
-		os.Args = []string{"dynssz-gen", "-package", "nonexistent/bad/pkg", "-types", "Foo", "-output", "out.go"}
-		main() // calls log.Fatal → os.Exit(1)
-		return
-	}
+// mainEndsFatal runs main with args and reports whether it ended by
+// reporting a fatal error.
+func mainEndsFatal(t *testing.T, args ...string) (ended bool) {
+	t.Helper()
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestMain_RunError$") //nolint:gosec // G204: test helper with controlled input
-	cmd.Env = append(os.Environ(), "TEST_DYNSSZ_MAIN_RUN_ERROR=1")
-	err := cmd.Run()
-	if err == nil {
-		t.Fatal("expected non-zero exit code from main() with bad package")
+	oldArgs, oldCommandLine, oldFatal := os.Args, flag.CommandLine, fatal
+	defer func() {
+		os.Args, flag.CommandLine, fatal = oldArgs, oldCommandLine, oldFatal
+	}()
+
+	type fatalCall struct{}
+
+	fatal = func(...any) { panic(fatalCall{}) }
+	flag.CommandLine = flag.NewFlagSet("dynssz-gen", flag.ContinueOnError)
+	os.Args = append([]string{"dynssz-gen"}, args...)
+
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(fatalCall); !ok {
+				panic(r)
+			}
+
+			ended = true
+		}
+	}()
+
+	main()
+
+	return false
+}
+
+func TestMain_RunError(t *testing.T) {
+	if !mainEndsFatal(t, "-package", "nonexistent/bad/pkg", "-types", "Foo", "-output", "out.go") {
+		t.Fatal("expected a fatal error from main() with bad package")
 	}
 }
 

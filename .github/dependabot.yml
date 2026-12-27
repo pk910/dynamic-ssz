@@ -32,6 +32,7 @@ updates:
       - "/tests/spectests"
       - "/tests/spectests/consensus-spec-tests"
       - "/tests/perftests"
+      - "/tests/fuzz"
       - "/examples/basic"
       - "/examples/chain-specs"
       - "/examples/codegen"

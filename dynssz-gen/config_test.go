@@ -7,7 +7,6 @@ package main
 import (
 	"flag"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -866,43 +865,21 @@ types:
 	}
 }
 
-// End-to-end: config with an unknown field causes main() to log.Fatal.
-// Uses the subprocess technique used elsewhere in this package (the child
-// re-runs itself with TEST_* env set and exits non-zero from log.Fatal).
+// End-to-end: config with an unknown field ends main() with a fatal error.
 func TestMain_ConfigFlag_LoadError(t *testing.T) {
-	if os.Getenv("TEST_DYNSSZ_MAIN_CFG_LOAD_ERR") == "1" {
-		cfgPath := os.Getenv("TEST_DYNSSZ_CFG_PATH")
-		flag.CommandLine = flag.NewFlagSet("dynssz-gen", flag.ContinueOnError)
-		os.Args = []string{"dynssz-gen", "-config", cfgPath}
-		main() // log.Fatal → os.Exit(1)
-		return
-	}
-
-	tmpDir := t.TempDir()
-	cfgPath := filepath.Join(tmpDir, "bad.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
 	if err := os.WriteFile(cfgPath, []byte("unknown-field: 123\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestMain_ConfigFlag_LoadError$") //nolint:gosec // G204: test binary path, controlled input
-	cmd.Env = append(os.Environ(), "TEST_DYNSSZ_MAIN_CFG_LOAD_ERR=1", "TEST_DYNSSZ_CFG_PATH="+cfgPath)
-	if err := cmd.Run(); err == nil {
-		t.Fatal("expected non-zero exit from main() with bad config")
+	if !mainEndsFatal(t, "-config", cfgPath) {
+		t.Fatal("expected a fatal error from main() with bad config")
 	}
 }
 
 // End-to-end: valid YAML but applyToConfig fails (missing type name).
 func TestMain_ConfigFlag_ApplyError(t *testing.T) {
-	if os.Getenv("TEST_DYNSSZ_MAIN_CFG_APPLY_ERR") == "1" {
-		cfgPath := os.Getenv("TEST_DYNSSZ_CFG_PATH")
-		flag.CommandLine = flag.NewFlagSet("dynssz-gen", flag.ContinueOnError)
-		os.Args = []string{"dynssz-gen", "-config", cfgPath}
-		main()
-		return
-	}
-
-	tmpDir := t.TempDir()
-	cfgPath := filepath.Join(tmpDir, "bad.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
 	content := `package: fmt
 output: out.go
 types:
@@ -912,10 +889,8 @@ types:
 		t.Fatalf("write config: %v", err)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestMain_ConfigFlag_ApplyError$") //nolint:gosec // G204: test binary path, controlled input
-	cmd.Env = append(os.Environ(), "TEST_DYNSSZ_MAIN_CFG_APPLY_ERR=1", "TEST_DYNSSZ_CFG_PATH="+cfgPath)
-	if err := cmd.Run(); err == nil {
-		t.Fatal("expected non-zero exit from main() with bad config apply")
+	if !mainEndsFatal(t, "-config", cfgPath) {
+		t.Fatal("expected a fatal error from main() with bad config apply")
 	}
 }
 

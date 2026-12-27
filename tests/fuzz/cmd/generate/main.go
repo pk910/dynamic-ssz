@@ -22,12 +22,12 @@ func main() {
 		maxListLimit = flag.Int("max-list-limit", 32, "Maximum list ssz-max")
 		extended     = flag.Bool("extended", false, "Include extended types")
 		seed         = flag.Int64("seed", 0, "Random seed (0 = time-based)")
-		corpusDir    = flag.String("corpus-dir", "", "Corpus output directory (default: ./fuzz/corpus)")
+		corpusDir    = flag.String("corpus-dir", "", "Corpus output directory (default: ./corpus in the module root)")
 	)
 	flag.Parse()
 
 	if *corpusDir == "" {
-		// Find project root relative to this command
+		// Find the module root from the working directory
 		*corpusDir = findCorpusDir()
 	}
 
@@ -105,11 +105,11 @@ func findCorpusDir() string {
 	}
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return filepath.Join(dir, "tests", "fuzz", "corpus")
+			return filepath.Join(dir, "corpus")
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			log.Fatal("Could not find project root (go.mod)")
+			log.Fatal("Could not find module root (go.mod)")
 		}
 		dir = parent
 	}
@@ -128,12 +128,9 @@ func cleanGeneratedFiles(dir string) {
 }
 
 func runCodegen(corpusDir string, typeNames []string, outputFile string, extended bool) error {
-	// Find project root for dynssz-gen (corpusDir is tests/fuzz/corpus)
-	projectRoot := filepath.Dir(filepath.Dir(filepath.Dir(corpusDir)))
-
 	args := []string{
-		"run", filepath.Join(projectRoot, "dynssz-gen"),
-		"-package", "./tests/fuzz/corpus",
+		"tool", "dynssz-gen",
+		"-package", "./corpus",
 		"-package-name", "corpus",
 		"-types", strings.Join(typeNames, ","),
 		"-output", outputFile,
@@ -146,8 +143,9 @@ func runCodegen(corpusDir string, typeNames []string, outputFile string, extende
 		args = append(args, "-with-extended-types")
 	}
 
+	// The corpus directory sits directly below the module root.
 	cmd := exec.Command("go", args...)
-	cmd.Dir = projectRoot
+	cmd.Dir = filepath.Dir(corpusDir)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -155,10 +153,8 @@ func runCodegen(corpusDir string, typeNames []string, outputFile string, extende
 }
 
 func verifyCompilation(corpusDir string) error {
-	projectRoot := filepath.Dir(filepath.Dir(filepath.Dir(corpusDir)))
-
-	cmd := exec.Command("go", "build", "./tests/fuzz/corpus/...")
-	cmd.Dir = projectRoot
+	cmd := exec.Command("go", "build", "./corpus/...")
+	cmd.Dir = filepath.Dir(corpusDir)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
