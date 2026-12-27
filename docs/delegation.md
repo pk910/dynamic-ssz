@@ -80,7 +80,8 @@ These combinations work with any spec values:
 into the decoder buffer, or written to the encoder's scratch buffer, and the
 child's buffer method runs on it. That holds the child in memory whole, so a
 child with a streaming method takes the buffer method only when it is small:
-at most `ssztypes.StreamBufferLimit` (1024 bytes). A fixed size is settled
+at most `ssztypes.StreamBufferLimit` (2048 bytes, the size of the stream
+encoder's and decoder's own buffer). A fixed size is settled
 when the code is generated. A variable size is compared when the code runs:
 the encoder asks the child's static sizer, the decoder reads the length of
 the child's region, and a region of unknown length is streamed. A streaming

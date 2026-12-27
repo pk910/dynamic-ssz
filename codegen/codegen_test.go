@@ -552,11 +552,11 @@ func TestGenerateStreamsChildWithStreamingMethod(t *testing.T) {
 	// either by its size.
 	for call, want := range map[string]int{
 		".MarshalSSZTo(enc.GetBuffer())":                                 2,
-		"if canSeek || t.SizeSSZ() <= 1024 {":                            1,
+		"if canSeek || t.SizeSSZ() <= 2048 {":                            1,
 		".MarshalSSZEncoder(ds, enc)":                                    2,
 		"sszutils.DecodeDelegateBuffer(dec, 32)":                         1,
 		"sszutils.DecodeDelegateBuffer(dec, -1)":                         1,
-		"if canSeek || (dec.LengthKnown() && dec.GetLength() <= 1024) {": 1,
+		"if canSeek || (dec.LengthKnown() && dec.GetLength() <= 2048) {": 1,
 		".UnmarshalSSZDecoder(ds, dec)":                                  2,
 	} {
 		if n := strings.Count(code, call); n != want {

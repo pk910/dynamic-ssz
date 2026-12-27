@@ -97,8 +97,9 @@ const SszCompatFlagDynamicViewMethods = SszCompatFlagDynamicViewMarshaler | SszC
 // StreamBufferLimit is the largest size, in bytes, that a streaming operation
 // handles through a type's static buffer method when the type also has a
 // streaming method. A larger value is streamed, so it is never held in memory
-// whole.
-const StreamBufferLimit = 1024
+// whole. It is the size of the buffer a stream encoder or decoder keeps
+// anyway, so a value within it costs no memory beyond that buffer.
+const StreamBufferLimit = sszutils.DefaultStreamEncoderBufSize
 
 // GoTypeFlag is a bitmask indicating Go-specific type properties that affect
 // SSZ encoding behavior.
