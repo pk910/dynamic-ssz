@@ -2713,9 +2713,6 @@ func TestCodegenStreamTruncatedUnionRegion(t *testing.T) {
 	}
 }
 
-// Delegated static fields around a dynamic field must each be sized from
-// their own type; two shallow delegated descriptors previously shared one
-// size variable, making the decoder reject its own marshal output.
 // A type generated without dynamic expressions baked in what the tags below
 // it state, also for a child generated in default mode. It is encoded,
 // decoded, sized and hashed as the spec states, also where the spec resolves
@@ -2762,6 +2759,9 @@ func TestCodegenStaticHolderOfSpecChild(t *testing.T) {
 	}
 }
 
+// Delegated static fields around a dynamic field must each be sized from
+// their own type; two shallow delegated descriptors previously shared one
+// size variable, making the decoder reject its own marshal output.
 func TestCodegenMixedDelegatedContainer(t *testing.T) {
 	assertRequiresDelegation(t, MixedDelegatedContainer_Payload)
 
