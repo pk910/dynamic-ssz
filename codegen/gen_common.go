@@ -1112,15 +1112,44 @@ func appendElemPaddingCheck(appendCode func(int, string, ...any), indent int, el
 	}
 }
 
+// customLacksSizer reports whether desc is a variable-size custom type held
+// by the type being generated and has no sizer. Marshaling such a type takes
+// its sizer as well as its marshaler: the reflection engine sizes a value
+// before it marshals it, and both engines serve the same types.
+func customLacksSizer(desc *ssztypes.TypeDescriptor, isRoot bool) bool {
+	if isRoot || desc.SszType != ssztypes.SszCustomType || desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 {
+		return false
+	}
+	sizer := ssztypes.SszCompatFlagFastsszSizer | ssztypes.SszCompatFlagDynamicSizer
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
+		sizer = ssztypes.SszCompatFlagDynamicViewSizer
+	}
+	return desc.SszCompatFlags&sizer == 0
+}
+
+// customSkipOptions names, per generated operation, the option that leaves the
+// operation out of a type.
+var customSkipOptions = map[string]string{
+	"marshaler":      "skip-marshal",
+	"unmarshaler":    "skip-unmarshal",
+	"sizer":          "skip-size",
+	"encoder":        "skip-encoder",
+	"decoder":        "skip-decoder",
+	"hash tree root": "skip-hashtreeroot",
+}
+
 // errCustomMethod is the refusal for a custom type that no method serves in
 // the operation being generated. A custom type has no structure to inline, so
 // generated code reaches it through its own methods only: its view methods
-// under a view, its static or spec-aware ones otherwise.
+// under a view, its static or spec-aware ones otherwise. The refusal names
+// the option that generates the holding type without the operation.
 func errCustomMethod(typePrinter *TypePrinter, desc *ssztypes.TypeDescriptor, operation, method string) error {
+	kind := "fastssz or dynssz"
 	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 {
-		return fmt.Errorf("cannot generate %s: custom type %s has no view %s", operation, typePrinter.TypeString(desc), method)
+		kind = "view"
 	}
-	return fmt.Errorf("cannot generate %s: custom type %s has no fastssz or dynssz %s", operation, typePrinter.TypeString(desc), method)
+	return fmt.Errorf("cannot generate %s: custom type %s has no %s %s (generate the type that holds it with %s)",
+		operation, typePrinter.TypeString(desc), kind, method, customSkipOptions[operation])
 }
 
 // appendCustomStaticGuard emits, ahead of the call to a custom type's static

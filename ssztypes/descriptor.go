@@ -94,6 +94,15 @@ const SszCompatFlagDelegateMethods = SszCompatFlagFastsszSurface | SszCompatFlag
 const SszCompatFlagDynamicViewMethods = SszCompatFlagDynamicViewMarshaler | SszCompatFlagDynamicViewUnmarshaler |
 	SszCompatFlagDynamicViewSizer | SszCompatFlagDynamicViewHashRoot | SszCompatFlagDynamicViewEncoder | SszCompatFlagDynamicViewDecoder
 
+// StreamBufferLimit is the default size of the buffer a stream encoder or
+// decoder keeps. A streaming operation handles a value within the buffer of
+// its encoder or decoder through the type's static buffer method when the
+// type also has a streaming method, since that costs no memory beyond the
+// buffer; a larger value is streamed, so it is never held in memory whole. A
+// fixed size within this default is settled without asking for the buffer
+// size.
+const StreamBufferLimit = sszutils.DefaultStreamEncoderBufSize
+
 // GoTypeFlag is a bitmask indicating Go-specific type properties that affect
 // SSZ encoding behavior.
 type GoTypeFlag uint8

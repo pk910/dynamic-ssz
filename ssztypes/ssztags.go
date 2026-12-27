@@ -472,19 +472,17 @@ func getSszSizeTag(ds sszutils.DynamicSpecs, field *reflect.StructField) ([]SszS
 	return sszSizes, nil
 }
 
-// SszMaxSizeHint encapsulates max size information for SSZ encoding and decoding, derived from 'ssz-max'/'ssz-bitmax' and 'dynssz-max'/'dynssz-bitmax' tag annotations.
-// It provides detailed insights into the max size attributes of fields or types, particularly noting whether max sizes are fixed or dynamic,
-// and if special specification values are applied, differing from default assumptions.
+// SszMaxSizeHint is the limit one dimension of a type states through the
+// 'ssz-max' and 'dynssz-max' tag annotations.
 //
 // Fields:
-//   - size: A uint64 value indicating the statically annotated max size of the type or field, as specified by 'ssz-max'/'ssz-bitmax' tag annotations.
-//     For dynamic fields, where the max size may vary depending on the instance of the data, this field is set to 0, and the dynamic flag
-//     is used to indicate its dynamic nature.
-//   - dynamic: A boolean flag indicating whether the field's max size is dynamic, set to true for fields whose max size can change or is not fixed
-//     at compile time. This determination is based on the presence of 'dynssz-max'/'dynssz-bitmax' annotations or the inherent variability of the type.
-//   - custom: A boolean indicating whether a non-default specification value has been applied to the type or field, typically through
-//     'dynssz-max'/'dynssz-bitmax' annotations, suggesting a deviation from standard max size expectations that might influence the encoding or decoding process.
-//   - expr: The dynamic expression used to calculate the max size of the field, typically through 'dynssz-max'/'dynssz-bitmax' annotations.
+//   - Size: the limit, from 'ssz-max' or from the spec value a 'dynssz-max'
+//     expression resolves to.
+//   - NoValue: the dimension states no limit ('ssz-max:"?"').
+//   - Custom: a 'dynssz-max' expression resolved to a value the 'ssz-max' tag
+//     does not state.
+//   - Expr: the 'dynssz-max' expression of the dimension, if any.
+//   - Empty: the dimension states a limit of zero ('ssz-max:"empty"').
 type SszMaxSizeHint struct {
 	Size    uint64
 	NoValue bool
@@ -553,14 +551,14 @@ func ValidateEmptyMax(typ SszType, sizeHints []SszSizeHint, maxSizeHints []SszMa
 	return nil
 }
 
-// getSszMaxSizeTag parses the 'ssz-max'/'ssz-bitmax' and 'dynssz-max'/'dynssz-bitmax' tag annotations from a struct field and returns
+// getSszMaxSizeTag parses the 'ssz-max' and 'dynssz-max' tag annotations from a struct field and returns
 // max size hints based on these annotations. This function is integral for understanding the expected max size constraints of fields,
 // particularly when dealing with slices or arrays that may have fixed or dynamic lengths specified through these tags.
 //
 // Parameters:
 //   - ds: The dynamic specs to use for resolving spec values.
-//   - field: A pointer to the reflect.StructField being examined. The field's tags are inspected to extract 'ssz-max'/'ssz-bitmax'
-//     and 'dynssz-max'/'dynssz-bitmax' annotations, which provide crucial max size information for encoding or decoding processes.
+//   - field: A pointer to the reflect.StructField being examined. The field's tags are inspected to extract 'ssz-max'
+//     and 'dynssz-max' annotations, which provide crucial max size information for encoding or decoding processes.
 //
 // Returns:
 //   - A slice of SszMaxSizeHint, which are derived from the parsed tag annotations. These hints inform the marshalling

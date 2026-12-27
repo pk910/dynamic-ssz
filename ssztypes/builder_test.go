@@ -177,3 +177,96 @@ func TestEmptyMaxConflictingTags(t *testing.T) {
 		}
 	}
 }
+
+// optionalViewChild serves a view through its view methods.
+type optionalViewChild struct{ A uint64 }
+
+func (*optionalViewChild) MarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) ([]byte, error) {
+	return nil
+}
+func (*optionalViewChild) UnmarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) error {
+	return nil
+}
+func (*optionalViewChild) SizeSSZDynView(any) func(sszutils.DynamicSpecs) int { return nil }
+func (*optionalViewChild) HashTreeRootWithDynView(any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+type optionalViewChildView struct{ A uint64 }
+
+// An optional or optional-list frames its element, so its descriptor carries
+// none of the element type's view methods: the element's descriptor does.
+func TestOptionalViewDescriptorFramesElement(t *testing.T) {
+	type holder struct {
+		List *optionalViewChild
+		Opt  *optionalViewChild
+	}
+	type view struct {
+		List *optionalViewChildView `ssz-type:"optional-list"`
+		Opt  *optionalViewChildView `ssz-type:"optional"`
+	}
+
+	tc := NewTypeCache(nil)
+	tc.ExtendedTypes = true
+	desc, err := tc.GetTypeDescriptorWithSchema(reflect.TypeOf(holder{}), reflect.TypeOf(view{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	for i, want := range []SszType{SszOptionalListType, SszOptionalType} {
+		field := desc.ContainerDesc.Fields[i]
+		if field.Type.SszType != want {
+			t.Fatalf("%s: ssz type = %v, want %v", field.Name, field.Type.SszType, want)
+		}
+		if flags := field.Type.SszCompatFlags & SszCompatFlagDynamicViewMethods; flags != 0 {
+			t.Errorf("%s: descriptor carries view methods %b", field.Name, flags)
+		}
+		elem := field.Type.ElemDesc
+		if elem.GoTypeFlags&GoTypeFlagIsView == 0 || elem.SszCompatFlags&SszCompatFlagDynamicViewMethods == 0 {
+			t.Errorf("%s: element go flags = %b, compat flags = %b, want a view with its view methods", field.Name, elem.GoTypeFlags, elem.SszCompatFlags)
+		}
+	}
+}
+
+// hintedViewList serves a view through its view methods.
+type hintedViewList []uint64
+
+func (*hintedViewList) MarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) ([]byte, error) {
+	return nil
+}
+func (*hintedViewList) UnmarshalSSZDynView(any) func(sszutils.DynamicSpecs, []byte) error {
+	return nil
+}
+func (*hintedViewList) SizeSSZDynView(any) func(sszutils.DynamicSpecs) int { return nil }
+func (*hintedViewList) HashTreeRootWithDynView(any) func(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
+type hintedViewListView []uint64
+
+// A view field that states a limit of its own is described with that limit
+// and without the child's view methods, which bake the child's limit in. A
+// field without tags keeps them.
+func TestViewFieldHintsDropViewMethods(t *testing.T) {
+	type holder struct {
+		Wide  hintedViewList
+		Plain hintedViewList
+	}
+	type view struct {
+		Wide  hintedViewListView `ssz-max:"8"`
+		Plain hintedViewListView
+	}
+
+	desc, err := NewTypeCache(nil).GetTypeDescriptorWithSchema(reflect.TypeOf(holder{}), reflect.TypeOf(view{}), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	wide, plain := desc.ContainerDesc.Fields[0].Type, desc.ContainerDesc.Fields[1].Type
+	if wide.Limit != 8 || wide.SszCompatFlags&SszCompatFlagDynamicViewMethods != 0 {
+		t.Errorf("tagged field: limit = %d, compat flags = %b, want limit 8 and no view methods", wide.Limit, wide.SszCompatFlags)
+	}
+	if plain.GoTypeFlags&GoTypeFlagIsView == 0 || plain.SszCompatFlags&SszCompatFlagDynamicViewMethods == 0 {
+		t.Errorf("untagged field: go flags = %b, compat flags = %b, want a view with its view methods", plain.GoTypeFlags, plain.SszCompatFlags)
+	}
+}

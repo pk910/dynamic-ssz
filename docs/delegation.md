@@ -71,14 +71,25 @@ These combinations work with any spec values:
 |---|---|
 | dynamic buffer marshal and unmarshal | static, then dynamic, then streaming through a buffer encoder or decoder |
 | dynamic buffer size and hash | static, then dynamic |
-| streaming marshal and unmarshal | static through the buffer, then streaming, then dynamic through the buffer |
+| streaming marshal and unmarshal | static through the buffer for a small child, streaming for a larger one; without a streaming method static through the buffer, then dynamic through the buffer |
 | static buffer methods | static, otherwise the child is inlined |
-| static build's streaming methods | static through the buffer, then streaming, otherwise the child is inlined |
+| static build's streaming methods | static through the buffer for a small child, streaming for a larger one; without a streaming method static through the buffer, otherwise the child is inlined |
 | view | the child's view method; a missing one is `ErrNotImplemented` in generated code and a reflection walk of the view schema in the engine |
 
 "Through the buffer" means the child's whole region is read from the stream
 into the decoder buffer, or written to the encoder's scratch buffer, and the
-child's buffer method runs on it.
+child's buffer method runs on it. That holds the child in memory whole, so a
+child with a streaming method takes the buffer method only when it fits the
+buffer the stream encoder or decoder keeps anyway: 2048 bytes by default
+(`ssztypes.StreamBufferLimit`), or the size set with
+`WithStreamWriterBufferSize` and `WithStreamReaderBufferSize`. A fixed size
+within the default is settled when the code is generated. Any other size is
+compared with the buffer size when the code runs: the encoder asks the
+child's static sizer, the decoder reads the length of the child's region,
+and a region of unknown length is streamed. A streaming method that works on
+a buffer takes the static method whatever the size. The reflection engine
+applies the same order when it writes to or reads from a stream, and the
+dynamic buffer order when it works on a buffer.
 
 Generated hash code takes the static surface of a child through
 `HashTreeRootWith(hh)`, which hashes into the walker. A method over a walker
@@ -149,10 +160,11 @@ for fails with `ErrMissingInterface` where it reaches the value, and the
 generator refuses to generate a method that would reach it there. A type that
 is only ever hashed carries a hasher alone, and the types that hold it are
 generated with `skip-marshal`, `skip-unmarshal` and `skip-size`, and with
-`skip-encoder` and `skip-decoder` where streaming is on. The reflection
-engine sizes a variable-size value before it marshals it, so marshaling takes
-the sizer as well as the marshaler. A custom type with no method for any
-operation is refused when it is described.
+`skip-encoder` and `skip-decoder` where streaming is on. Marshaling a
+variable-size custom type takes its sizer as well as its marshaler: the
+reflection engine sizes a value before it marshals it, and the generator
+refuses a marshaler that would reach such a type without a sizer. A custom
+type with no method for any operation is refused when it is described.
 
 Under a view whose schema declares another type for it, a custom type is
 reached through its view methods only, whatever it serves without a view, and

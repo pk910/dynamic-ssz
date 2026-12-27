@@ -39,6 +39,7 @@ type decoderContext struct {
 	staticSizeVars     *staticSizeVarGenerator
 	usedDynSpecs       bool
 	useSeekable        bool
+	useBufSize         bool
 	valVarCounter      int
 	startPosVarCounter int
 	offsetSliceCounter int
@@ -127,6 +128,9 @@ func generateDecoder(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 	appendCode(codeBuilder, 1, ctx.staticSizeVars.getCode())
 	if ctx.useSeekable {
 		appendCode(codeBuilder, 1, "canSeek := dec.Seekable()\n")
+	}
+	if ctx.useBufSize {
+		appendCode(codeBuilder, 1, "bufSize := dec.BufferSize()\n")
 	}
 	if ctx.offsetSliceLimit > 0 {
 		appendCode(codeBuilder, 1, "offsetSlices := [%d][]uint32{\n", ctx.offsetSliceLimit)
@@ -289,6 +293,76 @@ func (ctx *decoderContext) unmarshalDelegatedMethod(desc *ssztypes.TypeDescripto
 	return false, nil
 }
 
+// unmarshalChildMethod emits the call of a child's static buffer method or of
+// its streaming decoder, and reports whether it emitted one. useFastSsz says
+// whether the static method may be called at all.
+//
+// A child with a streaming decoder is streamed when it is larger than the
+// decoder's buffer: its static method reads the whole value into memory. A
+// fixed size within the default buffer size takes the static method. Any
+// other size is compared with the decoder's buffer size by the generated
+// code, which takes the static method for a region of known length within it
+// and whenever it reads from a buffer.
+func (ctx *decoderContext) unmarshalChildMethod(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, useFastSsz bool) (bool, error) {
+	hasDecoder := desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0
+	sizeGate := ""
+	if useFastSsz && hasDecoder {
+		if desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) != 0 {
+			sizeGate = "canSeek || (dec.LengthKnown() && dec.GetLength() <= bufSize)"
+			ctx.useSeekable, ctx.useBufSize = true, true
+		} else if desc.Size > ssztypes.StreamBufferLimit {
+			sizeGate = fmt.Sprintf("%d <= bufSize", desc.Size)
+			ctx.useBufSize = true
+		}
+	}
+
+	callIndent := indent
+	if useFastSsz {
+		if sizeGate != "" {
+			ctx.appendCode(indent, "if %s {\n", sizeGate)
+			callIndent++
+		}
+		appendCustomStaticGuard(ctx.appendCode, callIndent, desc, ctx.exprVars, "unmarshaler", func(errExpr string) string {
+			return "return " + typePath.getErrorWith(errExpr)
+		})
+		sizeStr := "-1"
+		switch {
+		case desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 &&
+			desc.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0 && !ctx.options.WithoutDynamicExpressions:
+			// A fixed-size delegate whose width is read at run time is framed
+			// at that width, as the spec-aware branch frames it.
+			sizeVar, verr := ctx.staticSizeVars.getStaticSizeVar(desc)
+			if verr != nil {
+				return false, verr
+			}
+			sizeStr = fmt.Sprintf("int(%s)", sizeVar)
+		case desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0:
+			sizeStr = intLitStr(fmt.Sprintf("%d", desc.Size))
+		}
+		ctx.appendCode(callIndent, "if buf, err := sszutils.DecodeDelegateBuffer(dec, %s); err != nil {\n", sizeStr)
+		ctx.appendCode(callIndent+1, "return %s\n", typePath.getErrorWith("err"))
+		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZ")
+		ctx.appendCode(callIndent, "} else if err = %s.%s(buf%s); err != nil {\n", varName, fn, arg)
+		ctx.appendCode(callIndent+1, "return %s\n", typePath.getErrorWith("err"))
+		ctx.appendCode(callIndent, "}\n")
+		if sizeGate == "" {
+			return true, nil
+		}
+		ctx.appendCode(indent, "} else {\n")
+	}
+
+	if !hasDecoder {
+		return false, nil
+	}
+	fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDecoder")
+	ctx.appendCode(callIndent, "if err = %s.%s(ds, dec%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
+	if sizeGate != "" {
+		ctx.appendCode(indent, "}\n")
+	}
+	ctx.usedDynSpecs = true
+	return true, nil
+}
+
 // unmarshalType generates unmarshal code for any SSZ type, delegating to specific unmarshalers.
 func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, isRoot, noBufCheck bool) error {
 	if indent > maxEmitNesting {
@@ -347,39 +421,11 @@ func (ctx *decoderContext) unmarshalType(desc *ssztypes.TypeDescriptor, varName 
 		// only when it has none.
 		useFastSsz = isFastsszUnmarshaler && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicUnmarshaler|ssztypes.SszCompatFlagDynamicDecoder) == 0
 	}
-
-	if useFastSsz && !isRoot && !isView {
-		appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "unmarshaler", func(errExpr string) string {
-			return "return " + typePath.getErrorWith(errExpr)
-		})
-		sizeStr := "-1"
-		switch {
-		case desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 &&
-			desc.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0 && !ctx.options.WithoutDynamicExpressions:
-			// A fixed-size delegate whose width is read at run time is framed
-			// at that width, as the spec-aware branch below frames it.
-			sizeVar, verr := ctx.staticSizeVars.getStaticSizeVar(desc)
-			if verr != nil {
-				return verr
-			}
-			sizeStr = fmt.Sprintf("int(%s)", sizeVar)
-		case desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0:
-			sizeStr = intLitStr(fmt.Sprintf("%d", desc.Size))
+	if !isRoot && !isView {
+		done, err := ctx.unmarshalChildMethod(desc, varName, typePath, indent, useFastSsz)
+		if err != nil || done {
+			return err
 		}
-		ctx.appendCode(indent, "if buf, err := sszutils.DecodeDelegateBuffer(dec, %s); err != nil {\n", sizeStr)
-		ctx.appendCode(indent+1, "return %s\n", typePath.getErrorWith("err"))
-		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZ")
-		ctx.appendCode(indent, "} else if err = %s.%s(buf%s); err != nil {\n", varName, fn, arg)
-		ctx.appendCode(indent+1, "return %s\n", typePath.getErrorWith("err"))
-		ctx.appendCode(indent, "}\n")
-		return nil
-	}
-
-	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0 && !isRoot && !isView {
-		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "UnmarshalSSZDecoder")
-		ctx.appendCode(indent, "if err = %s.%s(ds, dec%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
-		ctx.usedDynSpecs = true
-		return nil
 	}
 
 	if !isRoot && !isView {

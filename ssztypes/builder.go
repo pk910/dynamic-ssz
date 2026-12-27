@@ -1195,7 +1195,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// to the type's generated methods — they have the annotation's limits baked in.
 	// Process inline instead so the field-level hints are respected.
 	if hasExternalHints && desc.SszType != SszCustomType {
-		desc.SszCompatFlags &^= SszCompatFlagDynamicMarshaler |
+		desc.SszCompatFlags &^= SszCompatFlagDynamicViewMethods |
+			SszCompatFlagDynamicMarshaler |
 			SszCompatFlagDynamicUnmarshaler |
 			SszCompatFlagDynamicSizer |
 			SszCompatFlagDynamicHashRoot |
@@ -1212,7 +1213,8 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// must not be invoked at this level — they would skip the framing and
 	// emit the inner value as if it were the canonical encoding.
 	if desc.SszType == SszOptionalType || desc.SszType == SszOptionalListType {
-		desc.SszCompatFlags &^= SszCompatFlagDynamicMarshaler |
+		desc.SszCompatFlags &^= SszCompatFlagDynamicViewMethods |
+			SszCompatFlagDynamicMarshaler |
 			SszCompatFlagDynamicUnmarshaler |
 			SszCompatFlagDynamicSizer |
 			SszCompatFlagDynamicHashRoot |

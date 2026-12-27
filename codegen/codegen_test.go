@@ -510,6 +510,64 @@ func TestGenerateStaticChildrenInOneRun(t *testing.T) {
 	}
 }
 
+// streamChildSmall, streamChildLarge and streamChildList are children of a
+// fixed size within ssztypes.StreamBufferLimit, a fixed size above it, and a
+// variable size.
+type streamChildSmall struct{ D [32]byte }
+
+type streamChildLarge struct {
+	D [ssztypes.StreamBufferLimit + 1]byte
+}
+
+type streamChildList struct {
+	D []byte `ssz-max:"64"`
+}
+
+type streamChildHolder struct {
+	Small streamChildSmall
+	Large streamChildLarge
+	List  streamChildList
+}
+
+// A streaming method reaches a child that has one through it when the child
+// is larger than the buffer of the encoder or decoder, so it is never held in
+// memory whole. A fixed size within the default buffer size is settled here;
+// for any other size the generated code compares it with the buffer size.
+func TestGenerateStreamsChildWithStreamingMethod(t *testing.T) {
+	cg := NewCodeGenerator(nil)
+	stream := []CodeGeneratorOption{WithCreateEncoderFn(), WithCreateDecoderFn()}
+	cg.BuildFile("gen_test.go",
+		WithReflectType(reflect.TypeFor[streamChildSmall](), stream...),
+		WithReflectType(reflect.TypeFor[streamChildLarge](), stream...),
+		WithReflectType(reflect.TypeFor[streamChildList](), stream...),
+		WithReflectType(reflect.TypeFor[streamChildHolder](), stream...),
+	)
+
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	code := files["gen_test.go"]
+	// Small takes its static method; Large and List take either, by their
+	// size and the buffer size of the encoder or decoder.
+	for call, want := range map[string]int{
+		".MarshalSSZTo(enc.GetBuffer())":                                    3,
+		"if canSeek || t.SizeSSZ() <= bufSize {":                            1,
+		".MarshalSSZEncoder(ds, enc)":                                       2,
+		"sszutils.DecodeDelegateBuffer(dec, 32)":                            1,
+		"sszutils.DecodeDelegateBuffer(dec, -1)":                            1,
+		"if canSeek || (dec.LengthKnown() && dec.GetLength() <= bufSize) {": 1,
+		"if 2049 <= bufSize {":                                              2,
+		"bufSize := enc.BufferSize()":                                       1,
+		"bufSize := dec.BufferSize()":                                       1,
+		".UnmarshalSSZDecoder(ds, dec)":                                     2,
+	} {
+		if n := strings.Count(code, call); n != want {
+			t.Errorf("%s emitted %d times, want %d", call, n, want)
+		}
+	}
+}
+
 func TestGenerateLimitlessListRoot(t *testing.T) {
 	t.Run("HashRefused", func(t *testing.T) {
 		cg := NewCodeGenerator(nil)
@@ -4816,8 +4874,8 @@ type partialCodecHolder struct {
 	N uint64
 }
 
-// partialMarshalCustom is a variable-size custom type that serves marshaling
-// only: it has no sizer.
+// partialMarshalCustom is a variable-size custom type with a marshaler and no
+// sizer, which marshaling takes as well.
 type partialMarshalCustom struct{ V uint64 }
 
 func (c *partialMarshalCustom) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
@@ -4879,12 +4937,13 @@ func TestGeneratePartialCustomTypes(t *testing.T) {
 		{"sizer", reflect.TypeFor[partialHashHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ()}, "cannot generate sizer: custom type"},
 		{"encoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
 		{"decoder", reflect.TypeFor[partialHashHolder](), with(noCodec, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
-		{"encoder sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot(), WithCreateEncoderFn()}, "cannot generate encoder: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
-		{"hasher", reflect.TypeFor[partialCodecHolder](), nil, "cannot generate hash tree root: custom type"},
+		{"marshaler sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot()}, "cannot generate marshaler: custom type partialMarshalCustom has no fastssz or dynssz sizer (generate the type that holds it with skip-marshal)"},
+		{"encoder sizing", reflect.TypeFor[partialMarshalHolder](), []CodeGeneratorOption{WithNoMarshalSSZ(), WithNoUnmarshalSSZ(), WithNoSizeSSZ(), WithNoHashTreeRoot(), WithCreateEncoderFn()}, "cannot generate encoder: custom type partialMarshalCustom has no fastssz or dynssz sizer"},
+		{"hasher", reflect.TypeFor[partialCodecHolder](), nil, "cannot generate hash tree root: custom type partialCodecCustom has no fastssz or dynssz hasher (generate the type that holds it with skip-hashtreeroot)"},
 		{"view marshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly}, "cannot generate marshaler: custom type"},
 		{"view unmarshaler", reflect.TypeFor[partialViewHolder](), []CodeGeneratorOption{viewOnly, WithNoMarshalSSZ()}, "cannot generate unmarshaler: custom type"},
 		{"view encoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateEncoderFn()), "cannot generate encoder: custom type"},
-		{"view decoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateDecoderFn()), "cannot generate decoder: custom type"},
+		{"view decoder", reflect.TypeFor[partialViewHolder](), with(noCodec, viewOnly, WithCreateDecoderFn()), "has no view unmarshaler (generate the type that holds it with skip-decoder)"},
 	} {
 		cg := NewCodeGenerator(nil)
 		cg.BuildFile("gen.go", WithReflectType(tc.typ, tc.opts...))

@@ -25,3 +25,9 @@ types:
   - ZeroSizeShellOptional
   - ZeroWidthOptional
   - OptionalVectorPadding
+  - name: ViewOptional_Child
+    views:
+      - ViewOptional_ChildView
+  - name: ViewOptional_Base
+    views:
+      - ViewOptional_View

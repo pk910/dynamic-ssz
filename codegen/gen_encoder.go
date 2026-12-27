@@ -33,6 +33,7 @@ type encoderContext struct {
 	staticSizeVars    *staticSizeVarGenerator
 	usedDynSpecs      bool
 	usedSeekable      bool
+	usedBufSize       bool
 	usedContext       bool
 	sizeFnNameMap     map[*ssztypes.TypeDescriptor]int
 	sizeFnSignature   map[string]string
@@ -134,6 +135,9 @@ func generateEncoder(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings
 
 	if ctx.usedSeekable {
 		appendCode(codeBuilder, 1, "canSeek := enc.Seekable()\n")
+	}
+	if ctx.usedBufSize {
+		appendCode(codeBuilder, 1, "bufSize := enc.BufferSize()\n")
 	}
 	appendCode(codeBuilder, 1, ctx.exprVars.getCode())
 	appendCode(codeBuilder, 1, sizeFnCode)
@@ -315,6 +319,69 @@ func (ctx *encoderContext) generateEncodeContext(indent int) string {
 	return codeBuf.String()
 }
 
+// marshalChildMethod emits the call of a child's static buffer method or of its
+// streaming encoder, and reports whether it emitted one. useFastSsz says
+// whether the static method may be called at all.
+//
+// A child with a streaming encoder is streamed when it is larger than the
+// encoder's buffer: its static method holds the whole value in memory. A
+// fixed size within the default buffer size takes the static method. Any
+// other size is compared with the encoder's buffer size by the generated
+// code, which takes the static method whenever it writes into a buffer.
+func (ctx *encoderContext) marshalChildMethod(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, useFastSsz bool) bool {
+	hasEncoder := desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicEncoder != 0
+	sizeGate := ""
+	if useFastSsz && hasEncoder {
+		switch {
+		case desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0:
+			if desc.Size > ssztypes.StreamBufferLimit {
+				sizeGate = fmt.Sprintf("%d <= bufSize", desc.Size)
+				ctx.usedBufSize = true
+			}
+		case desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer == 0:
+			useFastSsz = false
+		default:
+			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
+			sizeGate = fmt.Sprintf("canSeek || %s.%s(%s) <= bufSize", varName, fn, strings.TrimPrefix(arg, ", "))
+			ctx.usedSeekable, ctx.usedBufSize = true, true
+		}
+	}
+
+	callIndent := indent
+	if useFastSsz {
+		if sizeGate != "" {
+			ctx.appendCode(indent, "if %s {\n", sizeGate)
+			callIndent++
+		}
+		appendCustomStaticGuard(ctx.appendCode, callIndent, desc, ctx.exprVars, "marshaler", func(errExpr string) string {
+			return "return " + typePath.getErrorWith(errExpr)
+		})
+		if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
+			// A type that only marshals into a buffer of its own is appended to
+			// the encoder's, which costs an allocation and a copy.
+			ctx.appendCode(callIndent, "if data, err := %s.MarshalSSZ(); err != nil {\n\treturn %s\n} else {\n\tenc.SetBuffer(append(enc.GetBuffer(), data...))\n}\n", varName, typePath.getErrorWith("err"))
+		} else {
+			fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZTo")
+			ctx.appendCode(callIndent, "if buf, err := %s.%s(enc.GetBuffer()%s); err != nil {\n\treturn %s\n} else {\n\tenc.SetBuffer(buf)\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
+		}
+		if sizeGate == "" {
+			return true
+		}
+		ctx.appendCode(indent, "} else {\n")
+	}
+
+	if !hasEncoder {
+		return false
+	}
+	fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZEncoder")
+	ctx.appendCode(callIndent, "if err = %s.%s(ds, enc%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
+	if sizeGate != "" {
+		ctx.appendCode(indent, "}\n")
+	}
+	ctx.usedDynSpecs = true
+	return true
+}
+
 // marshalType generates marshal code for any SSZ type, delegating to specific marshalers.
 func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName string, typePath typePathList, indent int, isRoot bool) error {
 	if indent > maxEmitNesting {
@@ -369,26 +436,7 @@ func (ctx *encoderContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		// only when it has none.
 		useFastSsz = isFastsszMarshaler && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0
 	}
-
-	if useFastSsz && !isRoot && !isView {
-		appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "marshaler", func(errExpr string) string {
-			return "return " + typePath.getErrorWith(errExpr)
-		})
-		if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
-			// A type that only marshals into a buffer of its own is appended to
-			// the encoder's, which costs an allocation and a copy.
-			ctx.appendCode(indent, "if data, err := %s.MarshalSSZ(); err != nil {\n\treturn %s\n} else {\n\tenc.SetBuffer(append(enc.GetBuffer(), data...))\n}\n", varName, typePath.getErrorWith("err"))
-			return nil
-		}
-		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZTo")
-		ctx.appendCode(indent, "if buf, err := %s.%s(enc.GetBuffer()%s); err != nil {\n\treturn %s\n} else {\n\tenc.SetBuffer(buf)\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
-		return nil
-	}
-
-	if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicEncoder != 0 && !isRoot && !isView {
-		fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZEncoder")
-		ctx.appendCode(indent, "if err = %s.%s(ds, enc%s); err != nil {\n\treturn %s\n}\n", varName, fn, arg, typePath.getErrorWith("err"))
-		ctx.usedDynSpecs = true
+	if !isRoot && !isView && ctx.marshalChildMethod(desc, varName, typePath, indent, useFastSsz) {
 		return nil
 	}
 

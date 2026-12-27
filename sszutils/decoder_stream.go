@@ -66,6 +66,9 @@ type StreamDecoder struct {
 	lastOpen  bool
 	streamLen int
 	position  int
+	// bufSize is the configured read buffer size; the buffer itself is
+	// smaller for a stream shorter than it.
+	bufSize int
 
 	// maxSize bounds an unknown-length stream. It is always positive.
 	maxSize int
@@ -184,6 +187,7 @@ func (e *StreamDecoder) reset(reader io.Reader, totalLen, maxBufSize, maxStreamS
 	}
 
 	e.reader = reader
+	e.bufSize = maxBufSize
 	e.limits = e.limits[:0]
 	e.lastLimit = rootLimit
 	e.lastOpen = rootOpen
@@ -194,6 +198,11 @@ func (e *StreamDecoder) reset(reader io.Reader, totalLen, maxBufSize, maxStreamS
 	e.truncated = false
 	e.bufferPos = 0
 	e.bufferLen = 0
+}
+
+// BufferSize returns the configured size of the internal read buffer.
+func (e *StreamDecoder) BufferSize() int {
+	return e.bufSize
 }
 
 func (e *StreamDecoder) Seekable() bool {

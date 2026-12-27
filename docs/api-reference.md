@@ -877,7 +877,7 @@ var (
     // A hash walk was given something it cannot reduce
     ErrChunkLimitExceeded  = fmt.Errorf("merkleized more chunks than the limit holds")
     ErrScopeShapeMismatch  = fmt.Errorf("scope reduced in a shape it was not opened for")
-    ErrHashAlgorithmMismatch = fmt.Errorf("hash walker compresses with another hash algorithm")
+    ErrHashAlgorithmMismatch = fmt.Errorf("hash algorithm mismatch")
     ErrChunkSizeMismatch   = fmt.Errorf("walk does not fit the chunk size of the hash walker")
 
     // The input exceeds a bound the caller set

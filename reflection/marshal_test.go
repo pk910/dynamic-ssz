@@ -2273,6 +2273,19 @@ type partialSizerHolder struct {
 // partialCodecSSZ is partialCodecHolder{N: 1, C: {V: 2}} serialized.
 var partialCodecSSZ = fromHex("0x01000000000000000c0000000200000000000000")
 
+// partialMarshalCustom is a variable-size custom type with a marshaler and no
+// sizer, which marshaling takes as well.
+type partialMarshalCustom struct{ V uint64 }
+
+func (c *partialMarshalCustom) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(buf, c.V), nil
+}
+
+type partialMarshalHolder struct {
+	N uint64
+	C partialMarshalCustom `ssz-type:"custom"`
+}
+
 // A custom type is marshaled through its marshaler, and one without a
 // marshaler fails the marshal that reaches it.
 func TestPartialCustomMarshal(t *testing.T) {
@@ -2286,6 +2299,22 @@ func TestPartialCustomMarshal(t *testing.T) {
 	err = ds.MarshalSSZWriter(&partialCodecHolder{N: 1, C: partialCodecCustom{V: 2}}, &stream)
 	if err != nil || !bytes.Equal(stream.Bytes(), partialCodecSSZ) {
 		t.Fatalf("custom type with a marshaler, streamed: %x, %v", stream.Bytes(), err)
+	}
+
+	// Marshaling takes the sizer as well: the value is sized before it is
+	// marshaled, into a buffer and to a stream.
+	unsized := &partialMarshalHolder{N: 1, C: partialMarshalCustom{V: 2}}
+	_, err = ds.MarshalSSZ(unsized)
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialMarshalCustom has no fastssz or dynssz sizer") {
+		t.Errorf("custom type without a sizer: err = %v", err)
+	}
+	_, err = ds.MarshalSSZTo(unsized, nil)
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialMarshalCustom has no fastssz or dynssz sizer") {
+		t.Errorf("custom type without a sizer, appended: err = %v", err)
+	}
+	err = ds.MarshalSSZWriter(unsized, &bytes.Buffer{})
+	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialMarshalCustom has no fastssz or dynssz sizer") {
+		t.Errorf("custom type without a sizer, streamed: err = %v", err)
 	}
 
 	_, err = ds.MarshalSSZ(&partialSizerHolder{})
@@ -2410,5 +2439,138 @@ func TestPartialCustomStaticMethodsUnderSpec(t *testing.T) {
 	err = ds.UnmarshalSSZ(&partialBakedHolder{}, partialCodecSSZ)
 	if !errors.Is(err, sszutils.ErrMissingInterface) || !strings.Contains(err.Error(), "partialBakedCustom has no fastssz or dynssz unmarshaler (a static method is left out") {
 		t.Errorf("static unmarshaler under a differing spec value: err = %v", err)
+	}
+}
+
+// streamPathCalls records which method served a value of the streamPath types.
+var streamPathCalls []string
+
+// streamPathSmall, streamPathLarge and streamPathList each carry a static
+// buffer method and a streaming method: a fixed size within
+// ssztypes.StreamBufferLimit, a fixed size above it, and a variable size that
+// is within the limit or above it by value.
+type streamPathSmall struct{ D [32]byte }
+
+func (v *streamPathSmall) SizeSSZ() int { return len(v.D) }
+func (v *streamPathSmall) MarshalSSZTo(buf []byte) ([]byte, error) {
+	streamPathCalls = append(streamPathCalls, "small:static")
+	return append(buf, v.D[:]...), nil
+}
+func (v *streamPathSmall) UnmarshalSSZ(buf []byte) error {
+	streamPathCalls = append(streamPathCalls, "small:static")
+	copy(v.D[:], buf)
+	return nil
+}
+func (v *streamPathSmall) MarshalSSZEncoder(_ sszutils.DynamicSpecs, enc sszutils.Encoder) error {
+	streamPathCalls = append(streamPathCalls, "small:stream")
+	enc.EncodeBytes(v.D[:])
+	return nil
+}
+func (v *streamPathSmall) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszutils.Decoder) error {
+	streamPathCalls = append(streamPathCalls, "small:stream")
+	_, err := dec.DecodeBytes(v.D[:])
+	return err
+}
+
+type streamPathLarge struct {
+	D [ssztypes.StreamBufferLimit + 1]byte
+}
+
+func (v *streamPathLarge) SizeSSZ() int { return len(v.D) }
+func (v *streamPathLarge) MarshalSSZTo(buf []byte) ([]byte, error) {
+	streamPathCalls = append(streamPathCalls, "large:static")
+	return append(buf, v.D[:]...), nil
+}
+func (v *streamPathLarge) UnmarshalSSZ(buf []byte) error {
+	streamPathCalls = append(streamPathCalls, "large:static")
+	copy(v.D[:], buf)
+	return nil
+}
+func (v *streamPathLarge) MarshalSSZEncoder(_ sszutils.DynamicSpecs, enc sszutils.Encoder) error {
+	streamPathCalls = append(streamPathCalls, "large:stream")
+	enc.EncodeBytes(v.D[:])
+	return nil
+}
+func (v *streamPathLarge) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszutils.Decoder) error {
+	streamPathCalls = append(streamPathCalls, "large:stream")
+	_, err := dec.DecodeBytes(v.D[:])
+	return err
+}
+
+type streamPathList struct {
+	D []byte `ssz-max:"4096"`
+}
+
+func (v *streamPathList) SizeSSZ() int { return len(v.D) }
+func (v *streamPathList) MarshalSSZTo(buf []byte) ([]byte, error) {
+	streamPathCalls = append(streamPathCalls, "list:static")
+	return append(buf, v.D...), nil
+}
+func (v *streamPathList) UnmarshalSSZ(buf []byte) error {
+	streamPathCalls = append(streamPathCalls, "list:static")
+	v.D = append([]byte(nil), buf...)
+	return nil
+}
+func (v *streamPathList) MarshalSSZEncoder(_ sszutils.DynamicSpecs, enc sszutils.Encoder) error {
+	streamPathCalls = append(streamPathCalls, "list:stream")
+	enc.EncodeBytes(v.D)
+	return nil
+}
+func (v *streamPathList) UnmarshalSSZDecoder(_ sszutils.DynamicSpecs, dec sszutils.Decoder) (err error) {
+	streamPathCalls = append(streamPathCalls, "list:stream")
+	v.D, err = dec.DecodeBytesBuf(dec.GetLength())
+	return err
+}
+
+type streamPathHolder struct {
+	Small streamPathSmall
+	Large streamPathLarge
+	List  streamPathList
+}
+
+// On a stream a child with a streaming method is written through it when it
+// is larger than the encoder's buffer, so it is never held in memory whole; a
+// child within the buffer takes its static method. Into a buffer every child
+// takes its static method.
+func TestMarshalStreamsChildWithStreamingMethod(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		opts   []DynSszOption
+		list   []byte
+		stream string
+	}{
+		{"list within the buffer", nil, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above the buffer", nil, make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:stream list:stream"},
+		{"larger buffer", []DynSszOption{WithStreamWriterBufferSize(4 * ssztypes.StreamBufferLimit)},
+			make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:static list:static"},
+		{"smaller buffer", []DynSszOption{WithStreamWriterBufferSize(16)}, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above a smaller buffer", []DynSszOption{WithStreamWriterBufferSize(16)}, make([]byte, 17), "small:static large:stream list:stream"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ds := NewDynSsz(nil, tt.opts...)
+			holder := &streamPathHolder{List: streamPathList{D: tt.list}}
+			holder.Small.D[0], holder.Large.D[0] = 4, 5
+
+			streamPathCalls = nil
+			want, err := ds.MarshalSSZ(holder)
+			if err != nil {
+				t.Fatalf("MarshalSSZ failed: %v", err)
+			}
+			if got := strings.Join(streamPathCalls, " "); got != "small:static large:static list:static" {
+				t.Errorf("buffer calls = %q, want every static method", got)
+			}
+
+			streamPathCalls = nil
+			var stream bytes.Buffer
+			if err = ds.MarshalSSZWriter(holder, &stream); err != nil {
+				t.Fatalf("MarshalSSZWriter failed: %v", err)
+			}
+			if got := strings.Join(streamPathCalls, " "); got != tt.stream {
+				t.Errorf("stream calls = %q, want %q", got, tt.stream)
+			}
+			if !bytes.Equal(stream.Bytes(), want) {
+				t.Errorf("stream bytes differ from buffer bytes:\n  stream=%x\n  buffer=%x", stream.Bytes(), want)
+			}
+		})
 	}
 }

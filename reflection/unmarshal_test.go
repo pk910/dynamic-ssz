@@ -2987,3 +2987,57 @@ func TestPartialViewCustomUnmarshal(t *testing.T) {
 		}
 	}
 }
+
+// From a stream a child with a streaming method is read through it when its
+// region is larger than the decoder's buffer, so it is never held in memory
+// whole; a child within the buffer takes its static method. From a buffer
+// every child takes its static method.
+func TestUnmarshalStreamsChildWithStreamingMethod(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		opts   []DynSszOption
+		list   []byte
+		stream string
+	}{
+		{"list within the buffer", nil, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above the buffer", nil, make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:stream list:stream"},
+		{"larger buffer", []DynSszOption{WithStreamReaderBufferSize(4 * ssztypes.StreamBufferLimit)},
+			make([]byte, ssztypes.StreamBufferLimit+1), "small:static large:static list:static"},
+		{"smaller buffer", []DynSszOption{WithStreamReaderBufferSize(16)}, []byte{1, 2, 3}, "small:static large:stream list:static"},
+		{"list above a smaller buffer", []DynSszOption{WithStreamReaderBufferSize(16)}, make([]byte, 17), "small:static large:stream list:stream"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ds := NewDynSsz(nil, tt.opts...)
+			holder := &streamPathHolder{List: streamPathList{D: tt.list}}
+			holder.Small.D[0], holder.Large.D[0] = 4, 5
+			data, err := ds.MarshalSSZ(holder)
+			if err != nil {
+				t.Fatalf("MarshalSSZ failed: %v", err)
+			}
+
+			streamPathCalls = nil
+			decoded := &streamPathHolder{}
+			if err = ds.UnmarshalSSZ(decoded, data); err != nil {
+				t.Fatalf("UnmarshalSSZ failed: %v", err)
+			}
+			if got := strings.Join(streamPathCalls, " "); got != "small:static large:static list:static" {
+				t.Errorf("buffer calls = %q, want every static method", got)
+			}
+			if !reflect.DeepEqual(decoded, holder) {
+				t.Errorf("UnmarshalSSZ decoded a different value")
+			}
+
+			streamPathCalls = nil
+			decoded = &streamPathHolder{}
+			if err = ds.UnmarshalSSZReader(decoded, bytes.NewReader(data), len(data)); err != nil {
+				t.Fatalf("UnmarshalSSZReader failed: %v", err)
+			}
+			if got := strings.Join(streamPathCalls, " "); got != tt.stream {
+				t.Errorf("stream calls = %q, want %q", got, tt.stream)
+			}
+			if !reflect.DeepEqual(decoded, holder) {
+				t.Errorf("UnmarshalSSZReader decoded a different value")
+			}
+		})
+	}
+}
