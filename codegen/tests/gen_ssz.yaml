@@ -148,6 +148,14 @@ types:
       - ViewTypes1_View1
       - ViewTypes1_View2
       - github.com/pk910/dynamic-ssz/codegen/tests/views.ViewTypes1_View3
+  - name: ViewLimit_List
+    output: gen_views.go
+    views:
+      - ViewLimit_ListView
+  - name: ViewLimit_Vec
+    output: gen_views.go
+    views:
+      - ViewLimit_VecView
   - name: ViewTypes2_Base
     output: gen_views.go
     views:

@@ -7061,3 +7061,19 @@ var HashAnnotated_Payload = HashAnnotated{
 	B:     []uint16{1, 2, 3},
 	Inner: HashAnnotatedInner{X: 9, Y: [48]byte{1, 2, 3}},
 }
+
+// ViewLimit_List and ViewLimit_Vec are viewed through types that declare
+// another limit or length.
+type (
+	ViewLimit_List     []uint64
+	ViewLimit_ListView []uint64
+	ViewLimit_Vec      []uint64
+	ViewLimit_VecView  []uint64
+)
+
+var (
+	_ = sszutils.Annotate[ViewLimit_List](`ssz-max:"8"`)
+	_ = sszutils.Annotate[ViewLimit_ListView](`ssz-max:"4"`)
+	_ = sszutils.Annotate[ViewLimit_Vec](`ssz-size:"2"`)
+	_ = sszutils.Annotate[ViewLimit_VecView](`ssz-size:"1"`)
+)

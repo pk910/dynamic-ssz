@@ -634,8 +634,10 @@ func runGeneration(config *Config, typeSpecs []typeSpec) error {
 			// Build type-specific options
 			var typeSpecificOpts []codegen.CodeGeneratorOption
 
-			// Parse SSZ annotations from sszutils.Annotate[T]() calls in source
-			if tag := annotations.resolve(goType); tag != "" {
+			// Parse SSZ annotations from sszutils.Annotate[T]() calls in source.
+			// Options apply to the views of a type too, and a view takes its limits
+			// from its own annotation, so a type with views leaves this to the parser.
+			if tag := annotations.resolve(goType); tag != "" && len(spec.resolvedViewTypes) == 0 {
 				annotateOpts, parseErr := parseAnnotateTag(tag)
 				if parseErr != nil {
 					return fmt.Errorf("failed to parse Annotate tag for type %s: %v", spec.TypeName, parseErr)

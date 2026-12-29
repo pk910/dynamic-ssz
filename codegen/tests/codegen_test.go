@@ -8136,3 +8136,33 @@ func TestEmptyMaxNestedLists(t *testing.T) {
 		})
 	}
 }
+
+// A view of a named list or vector takes its limit or length from the
+// annotation of the view type, not from the one of the data type.
+func TestViewDeclaresLimit(t *testing.T) {
+	generated := dynssz.NewDynSsz(nil)
+	reflection := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation())
+	if _, ok := any(new(ViewLimit_List)).(sszutils.DynamicViewHashRoot); !ok {
+		t.Skip("no generated code present")
+	}
+
+	list, listView := &ViewLimit_List{1, 2}, &ViewLimit_ListView{1, 2}
+	want, err := reflection.HashTreeRoot(listView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec := &ViewLimit_Vec{1}
+	for name, ds := range map[string]*dynssz.DynSsz{"generated": generated, "reflection": reflection} {
+		view := dynssz.WithViewDescriptor((*ViewLimit_ListView)(nil))
+		if got, err := ds.HashTreeRoot(list, view); err != nil || got != want {
+			t.Errorf("%s: root = %x, %v; want %x", name, got, err, want)
+		}
+		if _, err := ds.MarshalSSZ(&ViewLimit_List{1, 2, 3, 4, 5}, view); err == nil {
+			t.Errorf("%s: a list over the limit of the view was accepted", name)
+		}
+		got, err := ds.MarshalSSZ(vec, dynssz.WithViewDescriptor((*ViewLimit_VecView)(nil)))
+		if wire := []byte{1, 0, 0, 0, 0, 0, 0, 0}; err != nil || !bytes.Equal(got, wire) {
+			t.Errorf("%s: encoding = %x, %v; want %x", name, got, err, wire)
+		}
+	}
+}
