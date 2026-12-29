@@ -8136,3 +8136,31 @@ func TestEmptyMaxNestedLists(t *testing.T) {
 		})
 	}
 }
+
+// A vector of vectors of dynamic items is padded with empty rows, which its
+// size counts as the encoding writes them.
+func TestShortVectorOfVectors(t *testing.T) {
+	value := &ShortVectorHolder{Rows: ShortVectorRows{Rows: [][][]byte{{{1}, {2}}}}, Tail: []byte{0xaa}}
+	if _, generated := any(value).(sszutils.DynamicSizer); !generated {
+		t.Skip("no generated code present")
+	}
+	wire := []byte{
+		8, 0, 0, 0, 38, 0, 0, 0, // Rows and Tail
+		4, 0, 0, 0, // Rows.Rows
+		8, 0, 0, 0, 18, 0, 0, 0, // the two rows
+		8, 0, 0, 0, 9, 0, 0, 0, 1, 2, // the given row
+		8, 0, 0, 0, 8, 0, 0, 0, // the padded row
+		0xaa,
+	}
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+}

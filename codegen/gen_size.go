@@ -678,14 +678,17 @@ func (ctx *sizeContext) sizeVector(desc *ssztypes.TypeDescriptor, varName, sizeV
 			// Add size for zero-padding. The padding item is a zero value of the
 			// element's own Go type (a nil pointer for pointer elements, which
 			// the element sizer handles); a composite literal would be invalid
-			// for non-composite pointees such as *string.
+			// for non-composite pointees such as *string. It is sized in a block of
+			// its own: an item that is a vector declares a vlen there.
 			ctx.appendCode(indent, "if vlen < %s {\n", limitVar)
 			ctx.appendCode(indent, "\tvar zeroItem %s\n", ctx.typePrinter.TypeString(desc.ElemDesc))
 			innerSizeVar := ctx.getSizeVar()
 			ctx.appendCode(indent, "\tvar %s int64\n", innerSizeVar)
-			if err := ctx.sizeType(desc.ElemDesc, "zeroItem", innerSizeVar, indent+1, false); err != nil {
+			ctx.appendCode(indent, "\t{\n")
+			if err := ctx.sizeType(desc.ElemDesc, "zeroItem", innerSizeVar, indent+2, false); err != nil {
 				return err
 			}
+			ctx.appendCode(indent, "\t}\n")
 			ctx.appendCode(indent, "\t%s += %s * int64(%s - vlen)\n", sizeVar, innerSizeVar, limitVar)
 			ctx.appendCode(indent, "}\n")
 		}

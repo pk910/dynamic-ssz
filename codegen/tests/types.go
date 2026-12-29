@@ -7061,3 +7061,15 @@ var HashAnnotated_Payload = HashAnnotated{
 	B:     []uint16{1, 2, 3},
 	Inner: HashAnnotatedInner{X: 9, Y: [48]byte{1, 2, 3}},
 }
+
+// ShortVectorRows holds a vector of vectors of byte lists, which may be given
+// with fewer rows than it encodes.
+type ShortVectorRows struct {
+	Rows [][][]byte `ssz-size:"2,2" ssz-max:"?,?,8"`
+}
+
+// ShortVectorHolder writes an offset behind the size of a ShortVectorRows.
+type ShortVectorHolder struct {
+	Rows ShortVectorRows
+	Tail []byte `ssz-max:"8"`
+}

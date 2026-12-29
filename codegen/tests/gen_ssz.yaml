@@ -472,3 +472,7 @@ types:
     output: gen_edgecases.go
   - name: ZeroWidthOptionalList
     output: gen_edgecases.go
+  - name: ShortVectorRows
+    output: gen_edgecases.go
+  - name: ShortVectorHolder
+    output: gen_edgecases.go
