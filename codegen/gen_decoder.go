@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/pk910/dynamic-ssz/ssztypes"
-	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
 // decoderContext contains the state and utilities for generating unmarshal methods.
@@ -623,7 +622,8 @@ func (ctx *decoderContext) unmarshalContainer(desc *ssztypes.TypeDescriptor, var
 	}
 	errCode := fmt.Sprintf("sszutils.ErrFixedFieldsEOFFn(dec.GetLength(), %s)", uintLitArg(totalStaticSizeExpr))
 	ctx.appendCode(indent, "if %s {\n\treturn %s\n}\n", sizeCmpExpr(totalStaticSizeExpr, ">", lenExpr), typePath.getErrorWith(errCode))
-	if staticSize <= maxBufferedContainer && decodesAsBuffer(desc) {
+	// Within the default buffer size the read never grows a default-sized buffer.
+	if staticSize <= ssztypes.StreamBufferLimit && decodesAsBuffer(desc) {
 		return ctx.unmarshalContainerBuffer(desc, varName, typePath, indent, staticSize)
 	}
 	// Only an offset after the first checks against maxOffset (the first
@@ -730,11 +730,6 @@ func (ctx *decoderContext) unmarshalContainer(desc *ssztypes.TypeDescriptor, var
 	return nil
 }
 
-// maxBufferedContainer is the largest fixed-size container the decoder reads in
-// one piece: the stream decoder's default buffer size, so the read never grows
-// a default-sized buffer.
-const maxBufferedContainer = sszutils.DefaultStreamDecoderBufSize
-
 // unmarshalDelegateFlags are the methods through which the decoder or the
 // buffer unmarshal code may hand a type to its own unmarshal code.
 const unmarshalDelegateFlags = ssztypes.SszCompatFlagFastsszUnmarshaler | ssztypes.SszCompatFlagDynamicUnmarshaler |
@@ -742,8 +737,8 @@ const unmarshalDelegateFlags = ssztypes.SszCompatFlagFastsszUnmarshaler | ssztyp
 
 // decodesAsBuffer reports whether desc, a fixed-size type, decodes the same
 // from its bytes as from the decoder: nothing in it has a spec expression, and
-// nothing below it has its own unmarshal methods (a custom type always does),
-// which the buffer code would reach through other methods than the decoder.
+// nothing below it is a custom type or has its own unmarshal methods, which the
+// buffer code would reach through other methods than the decoder.
 func decodesAsBuffer(desc *ssztypes.TypeDescriptor) bool {
 	if desc.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0 {
 		return false
@@ -758,7 +753,7 @@ func decodesAsBuffer(desc *ssztypes.TypeDescriptor) bool {
 		children = append(children, desc.ElemDesc)
 	}
 	for _, child := range children {
-		if child.SszCompatFlags&unmarshalDelegateFlags != 0 || !decodesAsBuffer(child) {
+		if child.SszType == ssztypes.SszCustomType || child.SszCompatFlags&unmarshalDelegateFlags != 0 || !decodesAsBuffer(child) {
 			return false
 		}
 	}
