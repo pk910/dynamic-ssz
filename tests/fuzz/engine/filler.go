@@ -272,9 +272,10 @@ func (f *Filler) fillSlice(v reflect.Value, tags string) {
 	case f.rng.Float64() < f.emptyChance:
 		length = 0
 	default:
-		// Cap at maxListFill for performance
+		// Cap at maxListFill for performance. A bitlist is short even at its
+		// limit, and takes more than one chunk only above the cap.
 		capMax := maxLen
-		if capMax > f.maxListFill {
+		if capMax > f.maxListFill && !isBitlist {
 			capMax = f.maxListFill
 		}
 		length = f.rng.Intn(capMax + 1)

@@ -41,9 +41,18 @@ func (e *Engine) checkTrees(entry corpus.TypeEntry, ds *dynssz.DynSsz, instance 
 	engines := []struct {
 		name string
 		walk func(ds *dynssz.DynSsz, source any, hh sszutils.HashWalker) error
+		tree func() (*treeproof.Node, error)
 	}{
-		{"reflection", e.walkReflection},
-		{"codegen", e.walkCodegen},
+		{"reflection", e.walkReflection, func() (*treeproof.Node, error) {
+			return ds.GetTree(instance, dynssz.WithHashAlgorithm(alg))
+		}},
+		{"codegen", e.walkCodegen, func() (*treeproof.Node, error) {
+			w := treeproof.NewWrapper(treeproof.WithAlgorithm(alg))
+			if err := e.walkCodegen(ds, instance, w); err != nil {
+				return nil, err
+			}
+			return w.Root()
+		}},
 	}
 
 	var (
@@ -64,12 +73,8 @@ func (e *Engine) checkTrees(entry corpus.TypeEntry, ds *dynssz.DynSsz, instance 
 			})
 		})
 		treeErr := e.catchPanic(fmt.Sprintf("%s-tree[%s]", engine.name, entry.Name), entry, nil, func() error {
-			w := treeproof.NewWrapper(treeproof.WithAlgorithm(alg))
-			err := engine.walk(ds, instance, w)
-			if err == nil {
-				tree, err = w.Root()
-			}
-			if err == nil {
+			var err error
+			if tree, err = engine.tree(); err == nil {
 				err = tree.Finalize()
 			}
 			if err == nil {
@@ -112,19 +117,15 @@ func (e *Engine) checkTrees(entry corpus.TypeEntry, ds *dynssz.DynSsz, instance 
 	return ""
 }
 
-// sameTree compares two trees node by node and returns the first difference.
-// Equal roots do not make them equal: a subtree that was added as a single leaf
-// has the right root and no proofs for what is below it. index is the
-// generalized index of the nodes.
+// sameTree compares the shape of two trees with the same root and returns the
+// first difference. Equal roots do not make them equal: a subtree that was added
+// as a single leaf has the right root and no proofs for what is below it. index
+// is the generalized index of the nodes.
 func sameTree(a, b *treeproof.Node, index uint64) error {
-	if a.IsLeaf() != b.IsLeaf() || a.IsEmpty() != b.IsEmpty() {
-		return fmt.Errorf("node %d: reflection leaf=%v empty=%v, codegen leaf=%v empty=%v",
-			index, a.IsLeaf(), a.IsEmpty(), b.IsLeaf(), b.IsEmpty())
+	if a.IsLeaf() != b.IsLeaf() {
+		return fmt.Errorf("node %d: reflection leaf=%v, codegen leaf=%v", index, a.IsLeaf(), b.IsLeaf())
 	}
-	if a.IsLeaf() || a.IsEmpty() {
-		if !bytes.Equal(a.Value(), b.Value()) {
-			return fmt.Errorf("node %d: reflection=%x, codegen=%x", index, a.Value(), b.Value())
-		}
+	if a.IsLeaf() {
 		return nil
 	}
 

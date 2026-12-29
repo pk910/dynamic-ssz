@@ -34,61 +34,88 @@ func (t *treeInner) hash(hh sszutils.HashWalker) {
 	hh.Merkleize(idx)
 }
 
-func (t *treeFixture) hashList(hh sszutils.HashWalker, limit uint64) {
+// hashList hashes the list with a limit counted in chunks of the given size.
+func (t *treeFixture) hashList(hh sszutils.HashWalker, chunk int) {
 	idx := hh.StartTree(sszutils.TreeTypeBinary | sszutils.PackedTreeType(8))
 	for _, v := range t.List {
 		hh.AppendUint64(v)
 	}
 	hh.FillUpTo32()
-	hh.MerkleizeWithMixin(idx, uint64(len(t.List)), limit)
+	hh.MerkleizeWithMixin(idx, uint64(len(t.List)), sszutils.PackedChunkLimit(chunk, 17, uint64(len(t.List)), 8))
+}
+
+// asLeaf leaves the root of a walk alone, without the tree below it.
+func asLeaf(hh sszutils.HashWalker, walk func(hh sszutils.HashWalker)) error {
+	return hasher.WithDefaultHasher(func(child sszutils.HashWalker) error {
+		walk(child)
+		root, err := child.HashRoot()
+		hh.PutBytes(root[:])
+		return err
+	})
 }
 
 func TestTreeOracle(t *testing.T) {
+	inner := func(v *treeFixture, hh sszutils.HashWalker) error { v.Inner.hash(hh); return nil }
+	list := func(v *treeFixture, hh sszutils.HashWalker) error { v.hashList(hh, hh.ChunkSize()); return nil }
+	sha := func(hh sszutils.HashWalker) bool { return hh.ChunkSize() == sszutils.DefaultChunkSize }
+
 	for _, tc := range []struct {
-		name  string
-		inner func(t *treeFixture, hh sszutils.HashWalker) error
-		chunk int    // chunk size of the list limit, 0 for the one of the walk
-		sha   string // expected detail under SHA-256
-		wide  string // expected detail under a wide hash
+		name        string
+		inner, list func(v *treeFixture, hh sszutils.HashWalker) error
+		values      int
+		sha, wide   string // expected detail under SHA-256 and under a wide hash
+		compared    uint64 // pairs of trees under all hashes
 	}{
-		{name: "agreeing"},
+		{name: "agreeing", inner: inner, list: list, values: 3, compared: 3},
+		{name: "over the limit", inner: inner, values: 18, list: func(*treeFixture, sszutils.HashWalker) error {
+			return sszutils.ErrListTooBig
+		}},
 		{
-			// 17 values are 5 chunks of 32 bytes and 4 of 40.
-			name:  "limit of 32 byte chunks",
-			chunk: 32,
-			wide:  "codegen hash=",
+			name: "over the limit and accepted", inner: inner, values: 18, list: list,
+			sha: "codegen hash err: <nil>", wide: "codegen hash err: <nil>",
 		},
 		{
-			name: "child as a single leaf",
-			inner: func(t *treeFixture, hh sszutils.HashWalker) error {
-				if hh.ChunkSize() != sszutils.DefaultChunkSize {
-					t.Inner.hash(hh)
-					return nil
+			name: "limit of other chunks", inner: inner, values: 3, compared: 1,
+			list: func(v *treeFixture, hh sszutils.HashWalker) error {
+				if sha(hh) {
+					return list(v, hh)
 				}
-				return hasher.WithDefaultHasher(func(child sszutils.HashWalker) error {
-					t.Inner.hash(child)
-					root, err := child.HashRoot()
-					hh.PutBytes(root[:])
-					return err
-				})
+				v.hashList(hh, 8)
+				return nil
+			},
+			wide: "codegen hash=",
+		},
+		{
+			name: "left child as a leaf", list: list, values: 3, compared: 3,
+			inner: func(v *treeFixture, hh sszutils.HashWalker) error {
+				if !sha(hh) {
+					return inner(v, hh)
+				}
+				return asLeaf(hh, v.Inner.hash)
 			},
 			sha: "tree differ: node 2: reflection leaf=false",
 		},
+		{
+			name: "right child as a leaf", inner: inner, values: 3, compared: 3,
+			list: func(v *treeFixture, hh sszutils.HashWalker) error {
+				if !sha(hh) {
+					return list(v, hh)
+				}
+				return asLeaf(hh, func(hh sszutils.HashWalker) { v.hashList(hh, 32) })
+			},
+			sha: "tree differ: node 3: reflection leaf=false",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			value := &treeFixture{Inner: treeInner{A: 1, B: 2}, List: []uint64{1, 2, 3}}
+			value := &treeFixture{Inner: treeInner{A: 1, B: 2}, List: make([]uint64, tc.values)}
 			value.walk = func(v *treeFixture, hh sszutils.HashWalker) error {
 				idx := hh.StartTree(sszutils.TreeTypeNone)
-				if tc.inner == nil {
-					v.Inner.hash(hh)
-				} else if err := tc.inner(v, hh); err != nil {
+				if err := tc.inner(v, hh); err != nil {
 					return err
 				}
-				chunk := hh.ChunkSize()
-				if tc.chunk != 0 {
-					chunk = tc.chunk
+				if err := tc.list(v, hh); err != nil {
+					return err
 				}
-				v.hashList(hh, sszutils.PackedChunkLimit(chunk, 17, uint64(len(v.List)), 8))
 				hh.Merkleize(idx)
 				return nil
 			}
@@ -103,18 +130,33 @@ func TestTreeOracle(t *testing.T) {
 			e := NewEngine(reporter, stats, ds, ds, 1, 64)
 			entry := corpus.TypeEntry{Name: "treeFixture"}
 
-			want := map[*hasher.Algorithm]string{hasher.SHA256: tc.sha, wideHashes[0]: tc.wide}
-			for alg, detail := range want {
+			for _, alg := range append([]*hasher.Algorithm{hasher.SHA256}, wideHashes...) {
+				want := tc.wide
+				if alg == hasher.SHA256 {
+					want = tc.sha
+				}
 				got := e.checkTrees(entry, ds, value, alg)
-				if (got == "") != (detail == "") || !strings.Contains(got, detail) {
-					t.Errorf("%d byte chunks: %q, want %q", alg.ChunkSize(), got, detail)
+				if (got == "") != (want == "") || !strings.Contains(got, want) {
+					t.Errorf("%d byte chunks: %q, want %q", alg.ChunkSize(), got, want)
 				}
 			}
-			if got := stats.TreeChecks.Load(); tc.wide == "" && got != 2 {
-				t.Errorf("%d pairs of trees compared, want 2", got)
+			if got := stats.TreeChecks.Load(); got != tc.compared {
+				t.Errorf("%d pairs of trees compared, want %d", got, tc.compared)
 			}
 			if stats.Panics.Load() != 0 {
 				t.Errorf("%d panics", stats.Panics.Load())
+			}
+
+			// One value is compared under SHA-256 and under one wide hash.
+			var want uint64
+			for _, detail := range []string{tc.sha, tc.wide} {
+				if detail != "" {
+					want++
+				}
+			}
+			e.compareTrees(entry, ds, value)
+			if got := stats.TreeMismatches.Load(); got != want || uint64(reporter.IssueCount()) != want {
+				t.Errorf("%d mismatches counted and %d reported, want %d", got, reporter.IssueCount(), want)
 			}
 		})
 	}
