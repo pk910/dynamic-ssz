@@ -16,8 +16,6 @@ import (
 // another chunk size. The wide hash is drawn per value: every type meets all of
 // them over a campaign, at the cost of one.
 func (e *Engine) compareTrees(entry corpus.TypeEntry, ds *dynssz.DynSsz, instance any) {
-	e.stats.TreeChecks.Add(1)
-
 	for _, alg := range []*hasher.Algorithm{hasher.SHA256, wideHashes[e.rng.Intn(len(wideHashes))]} {
 		detail := e.checkTrees(entry, ds, instance, alg)
 		if detail == "" {
@@ -104,9 +102,10 @@ func (e *Engine) checkTrees(entry corpus.TypeEntry, ds *dynssz.DynSsz, instance 
 		trees = append(trees, tree)
 	}
 	if wantErr != nil {
-		return ""
+		return "" // both refuse the value, which has no tree
 	}
 
+	e.stats.TreeChecks.Add(1)
 	if err := sameTree(trees[0], trees[1], 1); err != nil {
 		return fmt.Sprintf("reflection and codegen tree differ: %v", err)
 	}

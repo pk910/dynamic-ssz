@@ -110,6 +110,9 @@ func TestTreeOracle(t *testing.T) {
 					t.Errorf("%d byte chunks: %q, want %q", alg.ChunkSize(), got, detail)
 				}
 			}
+			if got := stats.TreeChecks.Load(); tc.wide == "" && got != 2 {
+				t.Errorf("%d pairs of trees compared, want 2", got)
+			}
 			if stats.Panics.Load() != 0 {
 				t.Errorf("%d panics", stats.Panics.Load())
 			}
