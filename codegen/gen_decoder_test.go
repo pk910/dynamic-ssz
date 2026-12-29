@@ -743,11 +743,14 @@ func TestGenerateDecoderReadsStaticContainers(t *testing.T) {
 	})
 }
 
-// decDepthNode holds itself and uses no spec value, so it has a static
-// unmarshaler.
-type decDepthNode struct {
-	V    uint64
-	Kids []*decDepthNode `ssz-max:"4"`
+// decDepthC and decDepthD hold each other and use no spec value, so they have
+// static unmarshalers. decDepthD is generated without a streaming decoder.
+type decDepthC struct {
+	D []*decDepthD `ssz-max:"2"`
+}
+
+type decDepthD struct {
+	C []*decDepthC `ssz-max:"2"`
 }
 
 // decDepthA and decDepthB hold each other. decDepthB reads a spec value and
@@ -785,7 +788,9 @@ func TestDecoderBufferDelegateCarriesDepth(t *testing.T) {
 	}
 
 	t.Run("Static", func(t *testing.T) {
-		code := generate(t, WithReflectType(reflect.TypeFor[decDepthNode](), WithCreateDecoderFn()))
+		code := generate(t,
+			WithReflectType(reflect.TypeFor[decDepthC](), WithCreateDecoderFn()),
+			WithReflectType(reflect.TypeFor[decDepthD]()))
 		if !strings.Contains(code, "} else if err = val2.unmarshalSSZAtDepth(buf, depth+1); err != nil {") {
 			t.Errorf("static unmarshaler is not reached through its depth twin:\n%s", code)
 		}

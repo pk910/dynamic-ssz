@@ -18,6 +18,23 @@ import (
 	"github.com/pk910/dynamic-ssz/sszutils"
 )
 
+// staticFromStream reports whether a value that has a streaming decoder is
+// read through its static method all the same. From a stream such a value is
+// streamed when it is larger than the decoder's buffer, since its static
+// method reads the whole value into memory: a fixed size within the default
+// buffer size takes the static method, and a variable size is the length of
+// the region, where that is known. From a buffer every value takes its static
+// method.
+func staticFromStream(targetType *ssztypes.TypeDescriptor, decoder sszutils.Decoder) bool {
+	if decoder.Seekable() {
+		return true
+	}
+	if targetType.SszTypeFlags&(ssztypes.SszTypeFlagIsDynamic|ssztypes.SszTypeFlagSizerWidth) == 0 {
+		return targetType.Size <= ssztypes.StreamBufferLimit || targetType.Size <= int64(decoder.BufferSize())
+	}
+	return decoder.LengthKnown() && decoder.GetLength() <= decoder.BufferSize()
+}
+
 // unmarshalType is the core recursive generic function for decoding SSZ-encoded data into Go values.
 //
 // This function serves as the primary dispatcher within the unmarshalling process, handling both
@@ -80,9 +97,11 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 	if isView {
 		// Under no-delegation the view schema is decoded by reflection instead of
 		// the type's own generated view methods; skip the delegation but stay in
-		// the isView branch so the reflection walk takes over.
-		useViewDecoder := !ctx.noDelegation && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewDecoder != 0
-		useViewUnmarshaler := !ctx.noDelegation && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewUnmarshaler != 0
+		// the isView branch so the reflection walk takes over. A custom type
+		// has no structure to walk and always delegates.
+		delegate := !ctx.noDelegation || targetType.SszType == ssztypes.SszCustomType
+		useViewDecoder := delegate && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewDecoder != 0
+		useViewUnmarshaler := delegate && targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewUnmarshaler != 0
 
 		// Prefer decoder for stream-based decoders, unmarshaler for buffer-based
 		if useViewDecoder {
@@ -114,7 +133,10 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 		useDynamicDecoder := targetType.SszCompatFlags&ssztypes.SszCompatFlagDynamicDecoder != 0
 		useFastSsz := !ctx.noFastSsz && isFastsszUnmarshaler && !hasDynamicSpec
 		if !useFastSsz && targetType.SszType == ssztypes.SszCustomType {
-			useFastSsz = true
+			// A custom type always delegates, to a static unmarshaler its
+			// flags still carry: one that baked a value the spec resolves
+			// differently is left out of them.
+			useFastSsz = isFastsszUnmarshaler
 		}
 		// Custom types prefer their spec-aware dynssz methods over fastssz whenever
 		// a dynssz implementation exists, since fastssz bakes in preset values.
@@ -125,8 +147,7 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 			useDynamicUnmarshal = false
 			useDynamicDecoder = false
 		}
-
-		if useFastSsz {
+		if useFastSsz && (!useDynamicDecoder || staticFromStream(targetType, decoder)) {
 			if unmarshaller, ok := getPtr(targetValue).Interface().(sszutils.FastsszUnmarshaler); ok {
 				sszBuf, err := delegationBuffer(targetType, decoder)
 				if err != nil {
@@ -310,7 +331,7 @@ func (ctx *ReflectionCtx) unmarshalType(targetType *ssztypes.TypeDescriptor, tar
 			return err
 		}
 	default:
-		return sszutils.ErrUnknownTypeFn(targetType)
+		return unservedTypeError(targetType, opUnmarshal)
 	}
 
 	return nil

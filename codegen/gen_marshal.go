@@ -250,11 +250,14 @@ func (ctx *marshalContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		// A custom type has no structure to inline: it is reached through its
 		// spec-aware methods when it has them and dynamic calls are allowed,
 		// otherwise through its static ones.
-		useFastSsz = desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0 ||
-			(ctx.options.WithoutDynamicExpressions && isFastsszMarshaler)
+		useFastSsz = isFastsszMarshaler && (ctx.options.WithoutDynamicExpressions ||
+			desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicMarshaler|ssztypes.SszCompatFlagDynamicEncoder) == 0)
 	}
 
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
+	if customLacksSizer(desc, isRoot) {
+		return errCustomMethod(ctx.typePrinter, desc, "marshaler", "sizer")
+	}
 	if !isRoot && isView {
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMarshaler != 0 {
 			viewFn, viewArg := descendCall(ctx.depthAware, ctx.recursion, desc, "MarshalSSZDynView")
@@ -278,6 +281,11 @@ func (ctx *marshalContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 	}
 
 	if useFastSsz && !isRoot && !isView {
+		if !ctx.options.WithoutDynamicExpressions {
+			appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "marshaler", func(errExpr string) string {
+				return "return nil, " + typePath.getErrorWith(errExpr)
+			})
+		}
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszBufferMarshaler == 0 {
 			// A type that only marshals into a buffer of its own is appended to
 			// the destination, which costs an allocation and a copy.
@@ -394,7 +402,7 @@ func (ctx *marshalContext) marshalType(desc *ssztypes.TypeDescriptor, varName st
 		return ctx.marshalUnion(desc, varName, typePath, indent)
 
 	case ssztypes.SszCustomType:
-		ctx.appendCode(indent, "return nil, %s\n", typePath.getErrorWith(errCodeCustomTypeNotSupported))
+		return errCustomMethod(ctx.typePrinter, desc, "marshaler", "marshaler")
 
 	// extended types
 	case ssztypes.SszInt8Type:
@@ -864,7 +872,7 @@ func (ctx *marshalContext) marshalList(desc *ssztypes.TypeDescriptor, varName st
 
 		hasMax = true
 		maxVar = exprVar
-	case desc.Limit > 0:
+	case desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0:
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:
@@ -1002,7 +1010,7 @@ func (ctx *marshalContext) marshalBitlist(desc *ssztypes.TypeDescriptor, varName
 
 		hasMax = true
 		maxVar = exprVar
-	case desc.Limit > 0:
+	case desc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0:
 		maxVar = fmt.Sprintf("%d", desc.Limit)
 		hasMax = true
 	default:

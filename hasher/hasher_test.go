@@ -1664,7 +1664,7 @@ func TestDeferMatchesReference_Progressive(t *testing.T) {
 	}
 }
 
-// TestDeferInterleavedWideField covers an element whose first field is a
+// TestDeferWideFieldElement covers an element whose first field is a
 // >32-byte value (exercises the PutBytes two-chunk fast path inside a deferred
 // element), validated against pre-reduced roots.
 func TestDeferWideFieldElement(t *testing.T) {
@@ -2858,6 +2858,20 @@ func TestHasherLargeAppendKeepsTail(t *testing.T) { //nolint:paralleltest // asy
 	}
 }
 
+// Content of more than a megabyte appended outside of every scope stays in the
+// buffer as it is: there is no scope to collapse behind its pieces.
+func TestHasherLargeAppendOutsideScope(t *testing.T) {
+	content := make([]byte, asyncBufSize+32)
+	for i := range content {
+		content[i] = byte(i*13 + i>>9 + 1)
+	}
+	hh := NewHasher()
+	hh.Append(content)
+	if !bytes.Equal(hh.buf, content) {
+		t.Errorf("the buffer holds %d bytes, want the %d appended bytes unchanged", len(hh.buf), len(content))
+	}
+}
+
 // Content of more than a megabyte appended behind a region that was opened
 // with Index and already reduced leaves that region alone: the caller can mix
 // the content into it and reduce it again, in any enclosing scope, and gets
@@ -3186,7 +3200,8 @@ func TestDeferredHoles(t *testing.T) {
 
 // A hash function that fails while lists climb is reported by the climb at
 // every step it can fail in: the length of a list on its own, a level of
-// lists that end at different depths, and the lengths of a run.
+// lists that end at different depths, and the lengths of a run, of lists that
+// climbed as of lists that had nothing to climb.
 func TestClimbQueueHashError(t *testing.T) {
 	errBackend := errors.New("hash backend unavailable")
 	fail := func(dst, src []byte) error { return errBackend }
@@ -3210,6 +3225,21 @@ func TestClimbQueueHashError(t *testing.T) {
 		if err := q.reduce(fail, zero); !errors.Is(err, errBackend) {
 			t.Errorf("%s: err = %v, want %v", name, err, errBackend)
 		}
+	}
+
+	// The lengths of lists that climbed are hashed behind their levels, so a
+	// function that fails from its second call on fails there.
+	calls := 0
+	late := func(dst, src []byte) error {
+		calls++
+		if calls > 1 {
+			return errBackend
+		}
+		return hashtree.HashByteSlice(dst, src)
+	}
+	climbed := queue(climbMeta{num: 1, level: 0, depth: 1}, climbMeta{num: 2, level: 0, depth: 1})
+	if err := climbed.reduce(late, zero); !errors.Is(err, errBackend) || calls != 2 {
+		t.Errorf("lengths of lists that climbed: err = %v after %d calls, want %v at the second", err, calls, errBackend)
 	}
 
 	// Lists queued together have the roots they have alone, whether they end

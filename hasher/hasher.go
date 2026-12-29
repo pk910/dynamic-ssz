@@ -190,7 +190,8 @@ func NewHasher() *Hasher {
 //
 // The hasher gets an Algorithm of its own, derived from the instance as
 // NewHasherWithHashFn derives it from a function. Compressions with the
-// instance are serialized, so that Algorithm is safe to share.
+// instance are serialized, so that Algorithm is safe to share. A hasher made
+// from a nil instance panics on its first compression.
 func NewHasherWithHash(hh hash.Hash) *Hasher {
 	if hh == nil {
 		return newHasherOfFn(nil, sszutils.DefaultChunkSize)
@@ -216,7 +217,8 @@ func NewHasherWithHash(hh hash.Hash) *Hasher {
 // hash the function computes: the function is called once to find them, and
 // 64 times for a hash that neither a built-in Algorithm nor one AlgorithmFor
 // made computes. A function that fails one of these calls has no known hash:
-// HashRoot reports the failure, and Reset asks the function again.
+// HashRoot reports the failure, and Reset asks the function again. A hasher
+// made from a nil function panics on its first compression.
 //
 // Deprecated: use NewHasherWithAlgorithm with the Algorithm AlgorithmFor
 // returns for the function, which is derived once instead of per hasher.
@@ -232,7 +234,7 @@ func NewHasherWithAlgorithm(alg *Algorithm) *Hasher {
 
 func newHasherOfFn(fn HashFn, chunk int) *Hasher {
 	h := newHasher(algorithmOfFn(fn, chunk))
-	// A hasher made without a function has none: it fails on its first
+	// A hasher made without a function has none: it panics on its first
 	// compression instead of hashing with something the caller did not name.
 	if fn == nil {
 		h.hash = nil
@@ -2490,8 +2492,10 @@ func (h *Hasher) finished() error {
 // caller reading the buffer -- through Hash, or by caching a scope root -- takes
 // a value that was never produced. HashRoot reports the same error, but a walk
 // that ends without asking for the root has nothing else to consult. The
-// report covers everything put so far: queued entries are hashed first, and
-// the jobs that took runs and queued entries along are awaited.
+// report covers every hash started so far: queued entries are hashed first,
+// and the jobs that took runs and queued entries along are awaited. The chunks
+// of a scope that is still open are hashed when the scope is merkleized, and
+// a failure there is reported from then on.
 func (h *Hasher) HashErr() error {
 	h.drainJobs()
 	return h.hashErr

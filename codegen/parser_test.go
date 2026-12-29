@@ -2151,13 +2151,76 @@ func TestCustomTypesAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("CustomTypeMissingHasher", func(t *testing.T) {
+	t.Run("CustomTypeServingSomeOperations", func(t *testing.T) {
 		uint16Type := types.Typ[types.Uint16]
-		parser.CompatFlags[uint16Type.String()] = ssztypes.SszCompatFlagFastsszSurface
 		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
-		_, err := parser.buildTypeDescriptor(uint16Type, uint16Type, typeHint, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "missing a fastssz or dynssz hasher") {
-			t.Fatalf("custom type without a hasher: err = %v, want the missing hasher named", err)
+		for _, flags := range []ssztypes.SszCompatFlag{ssztypes.SszCompatFlagFastsszSurface, ssztypes.SszCompatFlagDynamicHashRoot} {
+			p := NewParser()
+			p.CompatFlags[uint16Type.String()] = flags
+			desc, err := p.buildTypeDescriptor(uint16Type, uint16Type, typeHint, []ssztypes.SszSizeHint{{Size: 2}}, nil)
+			if err != nil {
+				t.Fatalf("custom type with flags %b: %v", flags, err)
+			}
+			if desc.SszCompatFlags&ssztypes.SszCompatFlagDelegateMethods != flags {
+				t.Fatalf("custom type with flags %b: descriptor flags = %b", flags, desc.SszCompatFlags)
+			}
+		}
+	})
+
+	t.Run("CustomTypeUnderView", func(t *testing.T) {
+		dataType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewData", nil), types.Typ[types.Uint16], nil)
+		schemaType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewSchema", nil), types.Typ[types.Uint16], nil)
+		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
+		sizeHint := []ssztypes.SszSizeHint{{Size: 2}}
+
+		p := NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDelegateMethods
+		_, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil)
+		if err == nil || !strings.Contains(err.Error(), "has no view marshaler, unmarshaler, sizer or hasher to serve view") {
+			t.Fatalf("custom type without view methods under a view: err = %v, want the missing view methods named", err)
+		}
+
+		p = NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDynamicViewHashRoot
+		if _, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil); err != nil {
+			t.Fatalf("custom type with a view hasher under a view: %v", err)
+		}
+	})
+
+	t.Run("CustomTypeExpressionWidthUnderView", func(t *testing.T) {
+		dataType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewData", nil), types.Typ[types.Uint16], nil)
+		schemaType := types.NewNamed(types.NewTypeName(token.NoPos, nil, "viewSchema", nil), types.Typ[types.Uint16], nil)
+		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
+		sizeHint := []ssztypes.SszSizeHint{{Size: 2, Expr: "CUSTOM_WIDTH"}}
+
+		// The spec-aware sizer does not stand in for the view sizer.
+		p := NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDynamicViewHashRoot | ssztypes.SszCompatFlagDynamicSizer
+		_, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil)
+		if err == nil || !strings.Contains(err.Error(), "but has no view sizer") {
+			t.Fatalf("expression width without a view sizer under a view: err = %v, want the missing view sizer named", err)
+		}
+
+		p = NewParser()
+		p.CompatFlags[dataType.String()+"|"+schemaType.String()] = ssztypes.SszCompatFlagDynamicViewSizer
+		desc, err := p.buildTypeDescriptor(dataType, schemaType, typeHint, sizeHint, nil)
+		if err != nil {
+			t.Fatalf("expression width with a view sizer under a view: %v", err)
+		}
+		if desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagIsDynamic) != ssztypes.SszTypeFlagHasSizeExpr {
+			t.Fatalf("expression width with a view sizer under a view: flags = %b, want a static type with a size expression", desc.SszTypeFlags)
+		}
+	})
+
+	t.Run("CustomTypeStaticWithoutSizer", func(t *testing.T) {
+		uint16Type := types.Typ[types.Uint16]
+		p := NewParser()
+		p.CompatFlags[uint16Type.String()] = ssztypes.SszCompatFlagDynamicHashRoot
+		p.AnnotationResolver = func(types.Type) string { return `ssz-type:"custom" ssz-static:"true"` }
+		typeHint := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
+		_, err := p.buildTypeDescriptor(uint16Type, uint16Type, typeHint, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "has no sizer to read its width from") {
+			t.Fatalf("static custom type without a sizer: err = %v, want the missing sizer named", err)
 		}
 	})
 
@@ -4356,7 +4419,14 @@ func TestViewShallowDelegation(t *testing.T) {
 
 	t.Run("custom type static declaration", func(t *testing.T) {
 		custom := []ssztypes.SszTypeHint{{Type: ssztypes.SszCustomType}}
-		opaque := lookup("CustomType1")
+		// Under a view a custom type is reached through its view methods,
+		// and a width it does not declare is read from its view sizer.
+		opaque := types.NewNamed(types.NewTypeName(0, pkg.Types, "CustomViewed", nil), types.Typ[types.Uint64], nil)
+		sizeFn := types.NewSignatureType(nil, nil, nil, nil, types.NewTuple(types.NewVar(0, nil, "", types.Typ[types.Int])), false)
+		opaque.AddMethod(types.NewFunc(0, pkg.Types, "SizeSSZDynView", types.NewSignatureType(
+			types.NewVar(0, pkg.Types, "c", types.NewPointer(opaque)), nil, nil,
+			types.NewTuple(types.NewVar(0, nil, "view", types.Universe.Lookup("any").Type())),
+			types.NewTuple(types.NewVar(0, nil, "", sizeFn)), false)))
 		view := types.NewNamed(types.NewTypeName(0, nil, "CustomView", nil), opaque.Underlying(), nil)
 		staticFlags := ssztypes.SszTypeFlagHasSizeExpr | ssztypes.SszTypeFlagSizerWidth
 		for _, tt := range []struct {
@@ -4697,5 +4767,129 @@ func TestTypeHintOverridesOnlyAnotherType(t *testing.T) {
 				t.Errorf("go/types front end, %s: flags %b, want %b", field.Name, got, want[field.Name])
 			}
 		}
+	}
+}
+
+// The parser reads ssz-max:"empty" as the reflection type cache does: a limit
+// of zero on the list or bitlist it reaches, and a refusal anywhere else.
+func TestParserEmptyMax(t *testing.T) {
+	field := func(typ types.Type) *types.Var {
+		return types.NewField(token.NoPos, nil, "Items", typ, false)
+	}
+	bytesType := types.NewSlice(types.Typ[types.Uint8])
+
+	for tag, limited := range map[string]bool{
+		`ssz-max:"empty"`: true,
+		`ssz-type:"progressive-list" ssz-max:"empty"`:    true,
+		`ssz-type:"bitlist" ssz-max:"empty"`:             true,
+		`ssz-type:"progressive-list" ssz-max:"0"`:        false,
+		`ssz-type:"progressive-list" ssz-max:"?"`:        false,
+		`ssz-type:"progressive-bitlist" ssz-max:"empty"`: true,
+	} {
+		desc, err := NewParser().GetTypeDescriptor(types.NewStruct([]*types.Var{field(bytesType)}, []string{tag}), nil, nil, nil)
+		if err != nil {
+			t.Errorf("%s: %v", tag, err)
+			continue
+		}
+		fieldDesc := desc.ContainerDesc.Fields[0].Type
+		if got := fieldDesc.SszTypeFlags&ssztypes.SszTypeFlagHasLimit != 0; got != limited || fieldDesc.Limit != 0 {
+			t.Errorf("%s: limited=%v limit=%d, want %v and 0", tag, got, fieldDesc.Limit, limited)
+		}
+	}
+
+	for tag, want := range map[string]string{
+		`ssz-max:"empty" ssz-type:"progressive-list" ssz-size:"1"`:    "cannot be combined with a concrete size",
+		`ssz-max:"empty" ssz-type:"progressive-list" dynssz-size:"N"`: "cannot be combined with a concrete size",
+		`ssz-max:"empty" ssz-type:"progressive-list" dynssz-max:"N"`:  "cannot be combined with dynssz-max",
+		`ssz-max:"empty" ssz-type:"progressive-list" dynssz-max:"0"`:  "cannot be combined with dynssz-max",
+		`ssz-max:"empty" ssz-type:"vector" ssz-size:"1"`:              "only applies to lists and bitlists",
+		`ssz-max:"?,?,empty" ssz-type:"progressive-list"`:             "only applies to lists and bitlists",
+		`ssz-max:"?,empty" ssz-type:"bitlist"`:                        "cannot apply beyond the bitlist dimension",
+		`ssz-max:"?,empty" ssz-type:"progressive-bitlist"`:            "cannot apply beyond the bitlist dimension",
+	} {
+		_, err := NewParser().GetTypeDescriptor(types.NewStruct([]*types.Var{field(bytesType)}, []string{tag}), nil, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", tag, err, want)
+		}
+	}
+}
+
+// An optional or optional-list frames its element, so its descriptor carries
+// none of the element type's view methods: the element's descriptor does.
+func TestOptionalViewDescriptorFramesElement(t *testing.T) {
+	pkg := loadTestsPackage(t)
+	lookup := func(name string) types.Type {
+		obj := pkg.Types.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("%s not found", name)
+		}
+		return obj.Type()
+	}
+
+	p := NewParser()
+	p.ExtendedTypes = true
+	if !p.getDynamicViewMarshalerCompatibility(types.NewPointer(lookup("ViewOptional_Child"))) {
+		t.Skip("generated code not present; ViewOptional_Child serves no views")
+	}
+	desc, err := p.buildTypeDescriptor(lookup("ViewOptional_Walked"), lookup("ViewOptional_WalkedView"), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	for _, field := range desc.ContainerDesc.Fields[1:] {
+		if field.Type.SszType != ssztypes.SszOptionalListType && field.Type.SszType != ssztypes.SszOptionalType {
+			t.Fatalf("%s: ssz type = %v, want an optional", field.Name, field.Type.SszType)
+		}
+		if flags := field.Type.SszCompatFlags & ssztypes.SszCompatFlagDynamicViewMethods; flags != 0 {
+			t.Errorf("%s: descriptor carries view methods %b", field.Name, flags)
+		}
+		elem := field.Type.ElemDesc
+		if elem.GoTypeFlags&ssztypes.GoTypeFlagIsView == 0 || elem.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods == 0 {
+			t.Errorf("%s: element go flags = %b, compat flags = %b, want a view with its view methods", field.Name, elem.GoTypeFlags, elem.SszCompatFlags)
+		}
+	}
+}
+
+// A view field that states a limit or a length of its own is described with
+// it and without the child's view methods, which bake the child's in. A field
+// without tags keeps them.
+func TestViewFieldHintsDropViewMethods(t *testing.T) {
+	pkg := loadTestsPackage(t)
+	lookup := func(name string) types.Type {
+		obj := pkg.Types.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("%s not found", name)
+		}
+		return obj.Type()
+	}
+
+	p := NewParser()
+	p.AnnotationResolver = func(typ types.Type) string {
+		switch types.TypeString(types.Unalias(typ), (*types.Package).Name) {
+		case "tests.ViewHint_List", "tests.ViewHint_ListView":
+			return `ssz-max:"4"`
+		case "tests.ViewHint_Vec", "tests.ViewHint_VecView":
+			return `ssz-size:"4"`
+		}
+		return ""
+	}
+	if !p.getDynamicViewMarshalerCompatibility(types.NewPointer(lookup("ViewHint_List"))) {
+		t.Skip("generated code not present; ViewHint_List serves no views")
+	}
+	desc, err := p.buildTypeDescriptor(lookup("ViewHint_Walked"), lookup("ViewHint_WalkedView"), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("descriptor: %v", err)
+	}
+
+	fields := desc.ContainerDesc.Fields
+	wide, short, plain := fields[0].Type, fields[1].Type, fields[2].Type
+	if wide.Limit != 8 || wide.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods != 0 {
+		t.Errorf("Wide: limit = %d, compat flags = %b, want limit 8 and no view methods", wide.Limit, wide.SszCompatFlags)
+	}
+	if short.Len != 2 || short.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods != 0 {
+		t.Errorf("Short: length = %d, compat flags = %b, want length 2 and no view methods", short.Len, short.SszCompatFlags)
+	}
+	if plain.Limit != 4 || plain.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewMethods == 0 {
+		t.Errorf("Plain: limit = %d, compat flags = %b, want limit 4 and the view methods", plain.Limit, plain.SszCompatFlags)
 	}
 }

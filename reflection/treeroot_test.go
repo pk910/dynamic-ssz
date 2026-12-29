@@ -2337,3 +2337,51 @@ func TestLimitlessListRootCommitsToLength(t *testing.T) {
 		t.Fatal("a declared limit must still shape the tree differently from no limit")
 	}
 }
+
+// A custom type is hashed through its hasher whatever else it serves, and one
+// without a hasher fails the hashing that reaches it.
+func TestPartialCustomHashRoot(t *testing.T) {
+	want, err := NewDynSsz(nil).HashTreeRoot(&struct{ N, V uint64 }{1, 2})
+	if err != nil {
+		t.Fatalf("reference root: %v", err)
+	}
+
+	for _, ds := range []*DynSsz{NewDynSsz(nil), NewDynSsz(nil, WithNoFastSsz()), NewDynSsz(nil, WithNoDelegation())} {
+		root, err := ds.HashTreeRoot(&partialHashHolder{N: 1, C: partialHashCustom{V: 2}})
+		if err != nil || root != want {
+			t.Fatalf("custom type with a hasher: %x, %v, want %x", root, err, want)
+		}
+		tree, err := ds.GetTree(&partialHashHolder{N: 1, C: partialHashCustom{V: 2}})
+		if err != nil || !bytes.Equal(tree.Hash(), want[:]) {
+			t.Fatalf("tree of a custom type with a hasher: %v", err)
+		}
+
+		_, err = ds.HashTreeRoot(&partialCodecHolder{})
+		if !errors.Is(err, sszutils.ErrMissingInterface) || !bytes.Contains([]byte(err.Error()), []byte("partialCodecCustom has no fastssz or dynssz hasher")) {
+			t.Errorf("custom type without a hasher: err = %v", err)
+		}
+		if _, err := ds.GetTree(&partialCodecHolder{}); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("tree of a custom type without a hasher: err = %v", err)
+		}
+	}
+}
+
+// A custom type under a view is hashed through its view hasher, whatever the
+// delegation option: it has no structure to walk.
+func TestPartialViewCustomHashRoot(t *testing.T) {
+	want, err := NewDynSsz(nil).HashTreeRoot(&struct{ N, V uint64 }{1, 2})
+	if err != nil {
+		t.Fatalf("reference root: %v", err)
+	}
+
+	for _, ds := range []*DynSsz{NewDynSsz(nil), NewDynSsz(nil, WithNoDelegation())} {
+		view := WithViewDescriptor((*partialViewHolderSchema)(nil))
+		root, err := ds.HashTreeRoot(&partialViewHolder{N: 1, C: partialViewCustom{V: 2}}, view)
+		if err != nil || root != want {
+			t.Fatalf("view custom type with a view hasher: %x, %v, want %x", root, err, want)
+		}
+		if size, err := ds.SizeSSZ(&partialViewHolder{}, view); err != nil || size != 16 {
+			t.Fatalf("view custom type of a declared width: %d, %v", size, err)
+		}
+	}
+}

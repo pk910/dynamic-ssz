@@ -390,6 +390,23 @@ type ProgIndexOnly struct {
 
 var ProgIndexOnly_Payload = ProgIndexOnly{A: 1, B: 2, C: 3}
 
+// EmptyMaxLists declares a limit of zero on each list and bitlist shape, which
+// ssz-max:"0" cannot: that is the placeholder for no limit.
+type EmptyMaxLists struct {
+	Bytes    []byte   `ssz-type:"progressive-list" ssz-max:"empty"`
+	Words    []uint64 `ssz-type:"progressive-list" ssz-size:"?" ssz-max:"empty"`
+	Rows     [][]byte `ssz-type:"progressive-list,progressive-list" ssz-max:"empty,0"`
+	Plain    []byte   `ssz-max:"empty"`
+	Bits     []byte   `ssz-type:"bitlist" ssz-max:"empty"`
+	ProgBits []byte   `ssz-type:"progressive-bitlist" ssz-max:"empty"`
+}
+
+// EmptyMaxNestedLists carries the empty limit past the first dimension.
+type EmptyMaxNestedLists struct {
+	Rows     [][]byte `ssz-type:"list,progressive-list" ssz-max:"2,empty"`
+	Optional *[]byte  `ssz-type:"optional-list,list" ssz-max:"empty"`
+}
+
 // ZeroMaxList exercises ssz-max:"0", which is a "no limit" placeholder rather
 // than a limit of zero -- the real limit is expected from dynssz-max. A list
 // with no limit has no SSZ hash tree root, so the type needs extended types,
@@ -825,6 +842,102 @@ var ViewList_Payload = ViewList_Base{
 		{},
 	},
 	Tail: 11,
+}
+
+// ViewHint_List and ViewHint_Vec are a list and a vector type with a view of
+// their own, which declares the same limit and length.
+type ViewHint_List []uint64
+
+type ViewHint_ListView []uint64
+
+type ViewHint_Vec []uint64
+
+type ViewHint_VecView []uint64
+
+var (
+	_ = sszutils.Annotate[ViewHint_List](`ssz-max:"4"`)
+	_ = sszutils.Annotate[ViewHint_ListView](`ssz-max:"4"`)
+	_ = sszutils.Annotate[ViewHint_Vec](`ssz-size:"4"`)
+	_ = sszutils.Annotate[ViewHint_VecView](`ssz-size:"4"`)
+)
+
+// ViewHint_Base holds both children. Its view states a limit and a length of
+// its own for Wide and Short, which the field then follows, and none for
+// Plain, which follows the child's.
+type ViewHint_Base struct {
+	Wide  ViewHint_List
+	Short ViewHint_Vec
+	Plain ViewHint_List
+}
+
+type ViewHint_View struct {
+	Wide  ViewHint_ListView `ssz-max:"8"`
+	Short ViewHint_VecView  `ssz-size:"2"`
+	Plain ViewHint_ListView
+}
+
+// ViewHint_Walked has the layout of ViewHint_Base and no generated code: the
+// reflection engine walks it and meets the generated children.
+type ViewHint_Walked struct {
+	Wide  ViewHint_List
+	Short ViewHint_Vec
+	Plain ViewHint_List
+}
+
+type ViewHint_WalkedView struct {
+	Wide  ViewHint_ListView `ssz-max:"8"`
+	Short ViewHint_VecView  `ssz-size:"2"`
+	Plain ViewHint_ListView
+}
+
+// ViewOptional_Child is a child with a view of its own, generated in the same
+// batch as its holder.
+type ViewOptional_Child struct {
+	A uint64
+	B [20]byte
+}
+
+type ViewOptional_ChildView struct {
+	A uint64
+	B [20]byte
+}
+
+// ViewOptional_Base holds children its view frames as optional-list and as
+// optional: List and Opt hold a child generated in the same batch, ListExt and
+// OptExt one generated in an earlier batch. The framing belongs to the holder
+// and the child's view methods encode the element inside it.
+type ViewOptional_Base struct {
+	X       uint32
+	List    *ViewOptional_Child
+	Opt     *ViewOptional_Child
+	ListExt *ViewTypes1_Base
+	OptExt  *ViewTypes1_Base
+}
+
+type ViewOptional_View struct {
+	X       uint32
+	List    *ViewOptional_ChildView `ssz-type:"optional-list"`
+	Opt     *ViewOptional_ChildView `ssz-type:"optional"`
+	ListExt *ViewTypes1_View2       `ssz-type:"optional-list"`
+	OptExt  *ViewTypes1_View2       `ssz-type:"optional"`
+}
+
+// ViewOptional_Walked has the layout of ViewOptional_Base and no generated
+// code: the reflection engine walks it and meets the generated children.
+type ViewOptional_Walked struct {
+	X       uint32
+	List    *ViewOptional_Child
+	Opt     *ViewOptional_Child
+	ListExt *ViewTypes1_Base
+	OptExt  *ViewTypes1_Base
+}
+
+type ViewOptional_WalkedView struct {
+	X       uint32
+	List    *ViewOptional_ChildView `ssz-type:"optional-list"`
+	Opt     *ViewOptional_ChildView `ssz-type:"optional"`
+	ListExt *ViewTypes1_View2       `ssz-type:"optional-list"`
+	OptExt  *ViewTypes1_View2       `ssz-type:"optional"`
 }
 
 // OptionalListTypes exercises ssz-type:"optional-list" — pointers encoded as
@@ -5928,6 +6041,28 @@ type MixedStatic struct {
 	B []uint64 `ssz-max:"4"`
 }
 
+// MixedSpecList and MixedSpecVector are generated in default mode: a list
+// whose limit and a vector whose length the spec decides. MixedStaticListHolder
+// and MixedStaticVectorHolder hold them and are generated without dynamic
+// expressions, so their methods bake in what the tags state.
+type MixedSpecList struct {
+	D []uint64 `ssz-max:"8" dynssz-max:"MIXED_SPEC_MAX"`
+}
+
+type MixedSpecVector struct {
+	V []uint64 `ssz-size:"2" dynssz-size:"MIXED_SPEC_LEN"`
+}
+
+type MixedStaticListHolder struct {
+	X uint64
+	C *MixedSpecList
+}
+
+type MixedStaticVectorHolder struct {
+	X uint64
+	C *MixedSpecVector
+}
+
 // MixedExt needs extended types; the neighbouring default-mode types must not
 // inherit that.
 type MixedExt struct {
@@ -5964,6 +6099,77 @@ type MixedDynCustomHolder struct {
 }
 
 var MixedDynCustomHolder_Payload = MixedDynCustomHolder{C: mixedDynOnlyCustom{V: 0x0a0b0c0d}, N: 3}
+
+// mixedSpecWidthCustom has a spec-aware sizer and static methods for every
+// other operation, which lay out the four bytes its tag declares. The sizer
+// knows the declared width and the eight bytes a spec may name instead.
+type mixedSpecWidthCustom struct{ V uint32 }
+
+func (c *mixedSpecWidthCustom) SizeSSZDyn(ds sszutils.DynamicSpecs) int {
+	if ok, width, err := ds.ResolveSpecValue("MIXED_CUSTOM_WIDTH"); err == nil && ok && width == 8 {
+		return 8
+	}
+	return 4
+}
+
+func (c *mixedSpecWidthCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint32(buf, c.V), nil
+}
+
+func (c *mixedSpecWidthCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != 4 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.V = binary.LittleEndian.Uint32(buf)
+	return nil
+}
+
+func (c *mixedSpecWidthCustom) HashTreeRoot() (root [32]byte, err error) {
+	binary.LittleEndian.PutUint32(root[:], c.V)
+	return root, nil
+}
+
+// mixedSpecLimitCustom is variable-size and has static methods only, which
+// enforce the limit its tag declares.
+type mixedSpecLimitCustom struct{ V []byte }
+
+func (c *mixedSpecLimitCustom) SizeSSZ() int { return len(c.V) }
+
+func (c *mixedSpecLimitCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	if len(c.V) > 8 {
+		return nil, sszutils.ErrListTooBig
+	}
+	return append(buf, c.V...), nil
+}
+
+func (c *mixedSpecLimitCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) > 8 {
+		return sszutils.ErrListTooBig
+	}
+	c.V = append([]byte{}, buf...)
+	return nil
+}
+
+func (c *mixedSpecLimitCustom) HashTreeRoot() (root [32]byte, err error) {
+	copy(root[:], c.V)
+	return root, nil
+}
+
+// MixedStaticCustomHolder holds custom types that are served by static
+// methods and declare a width or a limit the spec may resolve differently.
+type MixedStaticCustomHolder struct {
+	W  mixedSpecWidthCustom   `ssz-type:"custom" ssz-size:"4" dynssz-size:"MIXED_CUSTOM_WIDTH"`
+	L  mixedSpecLimitCustom   `ssz-type:"custom" ssz-max:"8" dynssz-max:"MIXED_CUSTOM_LIMIT"`
+	Ws []mixedSpecWidthCustom `ssz-type:"list,custom" ssz-size:"?,4" dynssz-size:"?,MIXED_CUSTOM_WIDTH" ssz-max:"4"`
+	N  uint64
+}
+
+var MixedStaticCustomHolder_Payload = MixedStaticCustomHolder{
+	W:  mixedSpecWidthCustom{V: 0x01020304},
+	L:  mixedSpecLimitCustom{V: []byte{1, 2, 3}},
+	Ws: []mixedSpecWidthCustom{{V: 5}, {V: 6}},
+	N:  7,
+}
 
 // mixedNegSizeCustom reports a negative size.
 type mixedNegSizeCustom struct{}
@@ -6450,10 +6656,6 @@ type SpecViewIsolation_ViewB struct {
 	V []uint16 `dynssz-size:"ONLY_B"`
 }
 
-// SpecViewShared_View is served by two data types: SpecViewShared_T1 holds a
-// child the view's methods inline, SpecViewShared_T2 a generated child they
-// delegate to, so the two builders of the view number its expressions in
-// opposite order and must not share a cached set.
 type SpecViewShared_ChildView struct {
 	W []uint16 `ssz-size:"2" dynssz-size:"SHARED_W"`
 }
@@ -6466,6 +6668,10 @@ type SpecViewShared_ChildGen struct {
 	W []uint16 `ssz-size:"2"`
 }
 
+// SpecViewShared_View is served by two data types: SpecViewShared_T1 holds a
+// child the view's methods inline, SpecViewShared_T2 a generated child they
+// delegate to, so the two builders of the view number its expressions in
+// opposite order and must not share a cached set.
 type SpecViewShared_View struct {
 	Child *SpecViewShared_ChildView
 	V     []uint16 `ssz-size:"4" dynssz-size:"SHARED_V"`

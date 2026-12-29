@@ -1284,6 +1284,194 @@ func TestCodegenViewList(t *testing.T) {
 	}
 }
 
+// TestCodegenViewFieldHints covers a view field that states a limit or a
+// length of its own for a child with view methods: the field follows its own
+// tags, and a field without tags follows the child's, for a generated holder
+// and for one the reflection engine walks.
+func TestCodegenViewFieldHints(t *testing.T) {
+	ds := dynssz.NewDynSsz(nil)
+	ref := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation(), dynssz.WithNoFastSsz())
+
+	wide := ViewHint_List{1, 2, 3, 4, 5, 6}
+	short := ViewHint_Vec{7, 8}
+	plain := ViewHint_List{9, 10, 11}
+
+	for _, tt := range []struct {
+		name    string
+		payload any
+		empty   func() any
+		view    any
+	}{
+		{"generated", &ViewHint_Base{Wide: wide, Short: short, Plain: plain},
+			func() any { return &ViewHint_Base{} }, (*ViewHint_View)(nil)},
+		{"walked", &ViewHint_Walked{Wide: wide, Short: short, Plain: plain},
+			func() any { return &ViewHint_Walked{} }, (*ViewHint_WalkedView)(nil)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opt := dynssz.WithViewDescriptor(tt.view)
+
+			want, err := ref.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection MarshalSSZ failed: %v", err)
+			}
+			// Two offsets, the two-element vector, then six and three list
+			// elements.
+			if len(want) != 8+16+48+24 {
+				t.Fatalf("reflection encoded %d bytes, want %d", len(want), 8+16+48+24)
+			}
+			wantRoot, err := ref.HashTreeRoot(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection HashTreeRoot failed: %v", err)
+			}
+
+			got, err := ds.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("MarshalSSZ failed: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("MarshalSSZ mismatch:\n  got=%x\n  want=%x", got, want)
+			}
+			size, err := ds.SizeSSZ(tt.payload, opt)
+			if err != nil || size != len(want) {
+				t.Fatalf("SizeSSZ = %d, %v, want %d", size, err, len(want))
+			}
+			var stream bytes.Buffer
+			if err = ds.MarshalSSZWriter(tt.payload, &stream, opt); err != nil {
+				t.Fatalf("MarshalSSZWriter failed: %v", err)
+			}
+			if !bytes.Equal(stream.Bytes(), want) {
+				t.Fatalf("MarshalSSZWriter mismatch:\n  got=%x\n  want=%x", stream.Bytes(), want)
+			}
+
+			root, err := ds.HashTreeRoot(tt.payload, opt)
+			if err != nil || root != wantRoot {
+				t.Fatalf("HashTreeRoot = %x, %v, want %x", root, err, wantRoot)
+			}
+			tree, err := ds.GetTree(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("GetTree failed: %v", err)
+			}
+			if treeRoot := tree.Hash(); !bytes.Equal(treeRoot, wantRoot[:]) {
+				t.Fatalf("GetTree root = %x, want %x", treeRoot, wantRoot)
+			}
+
+			decoded := tt.empty()
+			if err = ds.UnmarshalSSZ(decoded, want, opt); err != nil {
+				t.Fatalf("UnmarshalSSZ failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZ decoded %+v, want %+v", decoded, tt.payload)
+			}
+			decoded = tt.empty()
+			if err = ds.UnmarshalSSZReader(decoded, bytes.NewReader(want), len(want), opt); err != nil {
+				t.Fatalf("UnmarshalSSZReader failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZReader decoded %+v, want %+v", decoded, tt.payload)
+			}
+		})
+	}
+
+	// Plain follows the child's limit of four on both engines.
+	over := &ViewHint_Base{Short: short, Plain: ViewHint_List{1, 2, 3, 4, 5}}
+	for name, engine := range map[string]*dynssz.DynSsz{"generated": ds, "reflection": ref} {
+		if _, err := engine.MarshalSSZ(over, dynssz.WithViewDescriptor((*ViewHint_View)(nil))); !errors.Is(err, sszutils.ErrListTooBig) {
+			t.Errorf("%s: err = %v, want the child's limit enforced on a field without tags", name, err)
+		}
+	}
+}
+
+// TestCodegenOptionalViewFields covers children a view frames as optional-list
+// and as optional: the holder frames the pointer and the child's view methods
+// encode the element inside it, absent and present, for a generated holder and
+// for one the reflection engine walks.
+func TestCodegenOptionalViewFields(t *testing.T) {
+	child := &ViewOptional_Child{A: 7, B: [20]byte{1, 2, 3}}
+	ext := &ViewTypes1_Base{F1: 9, F2: []uint64{10, 11}, C1: &ViewTypes1_C1{F2: []uint64{12}}}
+
+	ds := dynssz.NewDynSsz(nil, dynssz.WithExtendedTypes())
+	ref := dynssz.NewDynSsz(nil, dynssz.WithExtendedTypes(), dynssz.WithNoDelegation(), dynssz.WithNoFastSsz())
+
+	for _, tt := range []struct {
+		name    string
+		payload any
+		empty   func() any
+		view    any
+		size    int
+	}{
+		{"generated/absent", &ViewOptional_Base{X: 1}, func() any { return &ViewOptional_Base{} },
+			(*ViewOptional_View)(nil), 22},
+		{"generated/present", &ViewOptional_Base{X: 1, List: child, Opt: child, ListExt: ext, OptExt: ext},
+			func() any { return &ViewOptional_Base{} }, (*ViewOptional_View)(nil), 170},
+		{"walked/absent", &ViewOptional_Walked{X: 1}, func() any { return &ViewOptional_Walked{} },
+			(*ViewOptional_WalkedView)(nil), 22},
+		{"walked/present", &ViewOptional_Walked{X: 1, List: child, Opt: child, ListExt: ext, OptExt: ext},
+			func() any { return &ViewOptional_Walked{} }, (*ViewOptional_WalkedView)(nil), 170},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opt := dynssz.WithViewDescriptor(tt.view)
+
+			want, err := ref.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection MarshalSSZ failed: %v", err)
+			}
+			if len(want) != tt.size {
+				t.Fatalf("reflection encoded %d bytes, want %d", len(want), tt.size)
+			}
+			wantRoot, err := ref.HashTreeRoot(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("reflection HashTreeRoot failed: %v", err)
+			}
+
+			got, err := ds.MarshalSSZ(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("MarshalSSZ failed: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("MarshalSSZ mismatch:\n  got=%x\n  want=%x", got, want)
+			}
+			size, err := ds.SizeSSZ(tt.payload, opt)
+			if err != nil || size != len(want) {
+				t.Fatalf("SizeSSZ = %d, %v, want %d", size, err, len(want))
+			}
+			var stream bytes.Buffer
+			if err = ds.MarshalSSZWriter(tt.payload, &stream, opt); err != nil {
+				t.Fatalf("MarshalSSZWriter failed: %v", err)
+			}
+			if !bytes.Equal(stream.Bytes(), want) {
+				t.Fatalf("MarshalSSZWriter mismatch:\n  got=%x\n  want=%x", stream.Bytes(), want)
+			}
+
+			root, err := ds.HashTreeRoot(tt.payload, opt)
+			if err != nil || root != wantRoot {
+				t.Fatalf("HashTreeRoot = %x, %v, want %x", root, err, wantRoot)
+			}
+			tree, err := ds.GetTree(tt.payload, opt)
+			if err != nil {
+				t.Fatalf("GetTree failed: %v", err)
+			}
+			if treeRoot := tree.Hash(); !bytes.Equal(treeRoot, wantRoot[:]) {
+				t.Fatalf("GetTree root = %x, want %x", treeRoot, wantRoot)
+			}
+
+			decoded := tt.empty()
+			if err = ds.UnmarshalSSZ(decoded, want, opt); err != nil {
+				t.Fatalf("UnmarshalSSZ failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZ decoded %+v, want %+v", decoded, tt.payload)
+			}
+			decoded = tt.empty()
+			if err = ds.UnmarshalSSZReader(decoded, bytes.NewReader(want), len(want), opt); err != nil {
+				t.Fatalf("UnmarshalSSZReader failed: %v", err)
+			}
+			if !reflect.DeepEqual(decoded, tt.payload) {
+				t.Fatalf("UnmarshalSSZReader decoded %+v, want %+v", decoded, tt.payload)
+			}
+		})
+	}
+}
+
 // TestCodegenSpecSizedList covers a list of elements generated in an earlier
 // batch whose fixed section a spec value decides: the list is bounded by what
 // every preset guarantees, so a preset that shrinks the element below its
@@ -1931,6 +2119,73 @@ func TestCodegenZeroSizeOptionalListElementRejected(t *testing.T) {
 	}
 }
 
+// A static method of a custom type baked the size and limit its tag declares
+// in. Both engines call it while the spec leaves those values alone and
+// refuse it where the spec resolves one of them differently.
+func TestCodegenCustomStaticMethodsUnderDifferingSpec(t *testing.T) {
+	payload := MixedStaticCustomHolder_Payload
+	if _, generated := any(&payload).(sszutils.DynamicMarshaler); !generated {
+		t.Skip("generated code not present")
+	}
+
+	testCodegenPayloadByReflection(t, payload, nil)
+	testCodegenPayloadByReflection(t, payload, map[string]any{"MIXED_CUSTOM_WIDTH": uint64(4), "MIXED_CUSTOM_LIMIT": uint64(8)})
+
+	encoded, err := dynssz.NewDynSsz(nil).MarshalSSZ(&payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	for _, specs := range []map[string]any{{"MIXED_CUSTOM_WIDTH": uint64(8)}, {"MIXED_CUSTOM_LIMIT": uint64(16)}} {
+		genDs := dynssz.NewDynSsz(specs)
+		refDs := dynssz.NewDynSsz(specs, dynssz.WithNoDelegation())
+
+		// The generated methods are called directly: an entry point sizes the
+		// value first, and a size has no error to carry the reason.
+		marshaler, _ := any(&payload).(sszutils.DynamicMarshaler)
+		if _, err := marshaler.MarshalSSZDyn(genDs, nil); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated marshal: err = %v, want the static marshaler refused", specs, err)
+		}
+		encoder, _ := any(&payload).(sszutils.DynamicEncoder)
+		if err := encoder.MarshalSSZEncoder(genDs, sszutils.NewBufferEncoder(nil)); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated encoder: err = %v, want the static marshaler refused", specs, err)
+		}
+		var decoded MixedStaticCustomHolder
+		unmarshaler, _ := any(&decoded).(sszutils.DynamicUnmarshaler)
+		if err := unmarshaler.UnmarshalSSZDyn(genDs, encoded); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated unmarshal: err = %v, want the static unmarshaler refused", specs, err)
+		}
+		decoder, _ := any(&decoded).(sszutils.DynamicDecoder)
+		if err := decoder.UnmarshalSSZDecoder(genDs, sszutils.NewBufferDecoder(encoded)); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated decoder: err = %v, want the static unmarshaler refused", specs, err)
+		}
+		if _, err := genDs.HashTreeRoot(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: generated hash tree root: err = %v, want the static hasher refused", specs, err)
+		}
+
+		if _, err := refDs.MarshalSSZ(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: reflection marshal: err = %v, want the static marshaler refused", specs, err)
+		}
+		if err := refDs.UnmarshalSSZ(&decoded, encoded); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: reflection unmarshal: err = %v, want the static unmarshaler refused", specs, err)
+		}
+		if _, err := refDs.HashTreeRoot(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+			t.Errorf("%v: reflection hash tree root: err = %v, want the static hasher refused", specs, err)
+		}
+	}
+
+	// The static sizer is refused with the other static methods; a size has
+	// no error to carry, so the generated sizer reports no size.
+	specs := map[string]any{"MIXED_CUSTOM_LIMIT": uint64(16)}
+	sizer, _ := any(&payload).(sszutils.DynamicSizer)
+	if size := sizer.SizeSSZDyn(dynssz.NewDynSsz(specs)); size >= 0 {
+		t.Errorf("generated size under a differing limit = %d, want none", size)
+	}
+	if _, err := dynssz.NewDynSsz(specs, dynssz.WithNoDelegation()).SizeSSZ(&payload); !errors.Is(err, sszutils.ErrMissingInterface) {
+		t.Errorf("reflection size under a differing limit: err = %v, want the static sizer refused", err)
+	}
+}
+
 // A custom type whose hash method appends only its packed bytes is padded to
 // a leaf as a field and packed inside lists and vectors, so the holder hashes
 // like its uint16 twin in both engines; a root-level value is padded too.
@@ -2455,6 +2710,52 @@ func TestCodegenStreamTruncatedUnionRegion(t *testing.T) {
 		if err := ds.UnmarshalSSZReader(&b, bytes.NewReader(in), len(in)); err == nil {
 			t.Errorf("stream UnmarshalSSZReader accepted a %d-byte union region", k)
 		}
+	}
+}
+
+// A type generated without dynamic expressions baked in what the tags below
+// it state, also for a child generated in default mode. It is encoded,
+// decoded, sized and hashed as the spec states, also where the spec resolves
+// a limit or a length of that child differently.
+func TestCodegenStaticHolderOfSpecChild(t *testing.T) {
+	if _, generated := any(&MixedStaticListHolder{}).(interface {
+		MarshalSSZTo([]byte) ([]byte, error)
+	}); !generated {
+		t.Skip("no generated code present")
+	}
+
+	list := func(n int) MixedStaticListHolder {
+		return MixedStaticListHolder{X: 7, C: &MixedSpecList{D: make([]uint64, n)}}
+	}
+	vector := func(n int) MixedStaticVectorHolder {
+		return MixedStaticVectorHolder{X: 7, C: &MixedSpecVector{V: make([]uint64, n)}}
+	}
+	wide := map[string]any{"MIXED_SPEC_MAX": uint64(64), "MIXED_SPEC_LEN": uint64(4)}
+
+	testCodegenPayloadByReflection(t, list(4), nil)
+	testCodegenPayloadByReflection(t, list(1), wide)
+	testCodegenPayloadByReflection(t, list(4), wide)
+	testCodegenPayloadByReflection(t, list(20), wide)
+	testCodegenPayloadByReflection(t, vector(2), nil)
+	testCodegenPayloadByReflection(t, vector(4), wide)
+
+	// A list within the limit of the tag and above the limit of the spec is
+	// refused by every operation.
+	narrow := dynssz.NewDynSsz(map[string]any{"MIXED_SPEC_MAX": uint64(2)})
+	value := list(4)
+	if _, err := narrow.HashTreeRoot(&value); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Errorf("HashTreeRoot above the limit of the spec: err = %v, want ErrListTooBig", err)
+	}
+	if _, err := narrow.MarshalSSZ(&value); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Errorf("MarshalSSZ above the limit of the spec: err = %v, want ErrListTooBig", err)
+	}
+	encoded, err := dynssz.NewDynSsz(nil).MarshalSSZ(&value)
+	if err != nil {
+		t.Fatalf("MarshalSSZ within the limit of the tag: %v", err)
+	}
+	var decoded MixedStaticListHolder
+	if err = narrow.UnmarshalSSZ(&decoded, encoded); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Errorf("UnmarshalSSZ above the limit of the spec: err = %v, want ErrListTooBig", err)
 	}
 }
 
@@ -7675,5 +7976,163 @@ func TestCodegenLegacyHashRootUnderAnotherHash(t *testing.T) {
 		if roots[0] != roots[1] {
 			t.Errorf("%s: the engines disagree: %x != %x", name, roots[0], roots[1])
 		}
+	}
+}
+
+// A list or bitlist declared with ssz-max:"empty" holds nothing: every path of
+// both engines refuses a value, and the empty one keeps the encoding and root
+// of an empty list. The same shapes under the ssz-max:"0" placeholder state no
+// limit and take the values.
+func TestEmptyMaxLists(t *testing.T) {
+	type legacyUnmarshaler interface {
+		UnmarshalSSZ(buf []byte) error
+	}
+	type unbounded struct {
+		Bytes    []byte   `ssz-type:"progressive-list" ssz-max:"0"`
+		Words    []uint64 `ssz-type:"progressive-list" ssz-max:"0"`
+		Rows     [][]byte `ssz-type:"progressive-list,progressive-list" ssz-max:"0,0"`
+		Plain    []byte   `ssz-max:"0"`
+		Bits     []byte   `ssz-type:"bitlist" ssz-max:"0"`
+		ProgBits []byte   `ssz-type:"progressive-bitlist" ssz-max:"0"`
+	}
+	reflection := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation())
+	// An empty progressive list has the root in the consensus-specs Deposits
+	// at_limit vector: SHA-256 of a zero tree root and a zero length chunk.
+	emptyListRoot := sha256.Sum256(make([]byte, 64))
+	pair := func(left, right [32]byte) [32]byte { return sha256.Sum256(append(left[:], right[:]...)) }
+	two := pair(emptyListRoot, emptyListRoot)
+	wantRoot := pair(pair(two, two), pair(two, emptyListRoot))
+	wantWire := []byte{24, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0, 25, 0, 0, 0, 1, 1}
+	isEmpty := func(value EmptyMaxLists) bool {
+		return len(value.Bytes)+len(value.Words)+len(value.Rows)+len(value.Plain) == 0 &&
+			bytes.Equal(value.Bits, []byte{1}) && bytes.Equal(value.ProgBits, []byte{1})
+	}
+
+	for _, engine := range []struct {
+		name string
+		ds   *dynssz.DynSsz
+	}{
+		{"reflection", reflection},
+		{"generated", dynssz.NewDynSsz(nil)},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			empty := EmptyMaxLists{Bits: []byte{1}, ProgBits: []byte{1}}
+			legacy, generated := any(&empty).(legacyUnmarshaler)
+			if engine.name == "generated" {
+				if !generated {
+					t.Skip("no generated code present")
+				}
+				if _, ok := any(&empty).(sszutils.DynamicDecoder); !ok {
+					t.Fatal("missing generated streaming decoder")
+				}
+				if err := legacy.UnmarshalSSZ(wantWire); err != nil {
+					t.Fatalf("legacy decode rejected an empty list: %v", err)
+				}
+			}
+			wire, err := engine.ds.MarshalSSZ(&empty)
+			if err != nil || !bytes.Equal(wire, wantWire) {
+				t.Fatalf("empty encoding = %x, %v; want %x", wire, err, wantWire)
+			}
+			var buf bytes.Buffer
+			if err := engine.ds.MarshalSSZWriter(&empty, &buf); err != nil || !bytes.Equal(buf.Bytes(), wantWire) {
+				t.Fatalf("empty stream encoding = %x, %v; want %x", buf.Bytes(), err, wantWire)
+			}
+			if root, err := engine.ds.HashTreeRoot(&empty); err != nil || root != wantRoot {
+				t.Fatalf("empty root = %x, %v; want %x", root, err, wantRoot)
+			}
+
+			for _, example := range []struct {
+				name  string
+				value unbounded
+			}{
+				{"bytes", unbounded{Bytes: []byte{1}}},
+				{"words", unbounded{Words: []uint64{1}}},
+				{"rows", unbounded{Rows: [][]byte{{}}}},
+				{"plain", unbounded{Plain: []byte{1}}},
+				{"bits", unbounded{Bits: []byte{2}}},
+				{"progressive bits", unbounded{ProgBits: []byte{2}}},
+			} {
+				t.Run(example.name, func(t *testing.T) {
+					if example.value.Bits == nil {
+						example.value.Bits = []byte{1}
+					}
+					if example.value.ProgBits == nil {
+						example.value.ProgBits = []byte{1}
+					}
+					wire, err := reflection.MarshalSSZ(&example.value)
+					if err != nil {
+						t.Fatalf("the ssz-max:\"0\" placeholder refused a value: %v", err)
+					}
+					value := EmptyMaxLists(example.value)
+					if _, err := engine.ds.MarshalSSZ(&value); err == nil {
+						t.Error("buffer marshal accepted a nonempty list")
+					}
+					if err := engine.ds.MarshalSSZWriter(&value, &bytes.Buffer{}); err == nil {
+						t.Error("stream marshal accepted a nonempty list")
+					}
+					if _, err := engine.ds.HashTreeRoot(&value); err == nil {
+						t.Error("hash accepted a nonempty list")
+					}
+					if err := engine.ds.UnmarshalSSZ(&value, wire); err == nil {
+						t.Error("buffer decode accepted a nonempty list")
+					}
+					if err := engine.ds.UnmarshalSSZReader(&value, bytes.NewReader(wire), len(wire)); err == nil {
+						t.Error("stream decode accepted a nonempty list")
+					}
+					if legacyValue, ok := any(&value).(legacyUnmarshaler); ok && engine.name == "generated" {
+						if err := legacyValue.UnmarshalSSZ(wire); err == nil {
+							t.Error("legacy decode accepted a nonempty list")
+						}
+					}
+					value = EmptyMaxLists(example.value)
+					if err := engine.ds.UnmarshalSSZ(&value, wantWire); err != nil || !isEmpty(value) {
+						t.Fatalf("buffer decode did not clear previous contents: %+v, %v", value, err)
+					}
+					value = EmptyMaxLists(example.value)
+					if err := engine.ds.UnmarshalSSZReader(&value, bytes.NewReader(wantWire), len(wantWire)); err != nil || !isEmpty(value) {
+						t.Fatalf("stream decode did not clear previous contents: %+v, %v", value, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// An empty limit past the first dimension bounds the element it reaches: the
+// rows of a bounded list, and the list behind an optional-list pointer.
+func TestEmptyMaxNestedLists(t *testing.T) {
+	// Two dynamic fields, each containing one empty list.
+	wire := []byte{8, 0, 0, 0, 12, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0}
+	for _, engine := range []struct {
+		name string
+		ds   *dynssz.DynSsz
+	}{
+		{"reflection", dynssz.NewDynSsz(nil, dynssz.WithNoDelegation())},
+		{"generated", dynssz.NewDynSsz(nil)},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			var value EmptyMaxNestedLists
+			if _, generated := any(&value).(sszutils.DynamicMarshaler); engine.name == "generated" && !generated {
+				t.Skip("no generated code present")
+			}
+			if err := engine.ds.UnmarshalSSZ(&value, wire); err != nil {
+				t.Fatal(err)
+			}
+			if len(value.Rows) != 1 || len(value.Rows[0]) != 0 || value.Optional == nil || len(*value.Optional) != 0 {
+				t.Fatalf("unexpected nested lists: %+v", value)
+			}
+			if got, err := engine.ds.MarshalSSZ(&value); err != nil || !bytes.Equal(got, wire) {
+				t.Fatalf("nested encoding = %x, %v; want %x", got, err, wire)
+			}
+			value.Rows[0] = []byte{1}
+			if _, err := engine.ds.MarshalSSZ(&value); err == nil {
+				t.Error("marshal accepted a nonempty inner list")
+			}
+			value.Rows[0] = nil
+			*value.Optional = []byte{1}
+			if _, err := engine.ds.MarshalSSZ(&value); err == nil {
+				t.Error("marshal accepted a nonempty optional list element")
+			}
+		})
 	}
 }

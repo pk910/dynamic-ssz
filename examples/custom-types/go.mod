@@ -2,7 +2,7 @@ module custom-types-example
 
 go 1.25.8
 
-require github.com/pk910/dynamic-ssz v1.4.0
+require github.com/pk910/dynamic-ssz v1.5.0
 
 require (
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect

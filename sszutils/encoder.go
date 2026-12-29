@@ -12,6 +12,11 @@ package sszutils
 // method set may change between minor releases.
 type Encoder interface {
 	Seekable() bool // can use EncodeOffsetAt()
+	// BufferSize returns the size of the buffer the encoder writes through: a
+	// value within it costs no memory beyond that buffer when it is encoded
+	// in one piece. A buffer encoder holds its whole output and reports
+	// math.MaxInt.
+	BufferSize() int
 	GetPosition() int
 	GetBuffer() []byte       // return the output buffer (or a temp buffer if Seekable() is false)
 	SetBuffer(buffer []byte) // set new output buffer (or write the buffer to the stream if Seekable() is false)
