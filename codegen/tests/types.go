@@ -7109,3 +7109,30 @@ type SizerWidthList struct {
 	Items []SizerWidthItem `ssz-max:"8"`
 	Tail  []byte           `ssz-max:"8"`
 }
+
+// StaticSizedChild has the static methods of another generator, whose sizer
+// reads its fields.
+type StaticSizedChild struct {
+	D []byte `ssz-max:"64"`
+}
+
+func (c *StaticSizedChild) SizeSSZ() int { return 4 + len(c.D) }
+
+func (c *StaticSizedChild) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return append(append(buf, 4, 0, 0, 0), c.D...), nil
+}
+
+func (c *StaticSizedChild) UnmarshalSSZ(buf []byte) error {
+	if len(buf) < 4 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.D = append([]byte{}, buf[4:]...)
+	return nil
+}
+
+// NilStaticChildHolder may leave its child out.
+type NilStaticChildHolder struct {
+	N uint16
+	C *StaticSizedChild
+	D []byte `ssz-max:"8"`
+}

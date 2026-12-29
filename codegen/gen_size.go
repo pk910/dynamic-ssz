@@ -315,6 +315,18 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 		return nil
 	}
 
+	// create temporary instance for nil pointers: a method called below may read its receiver
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 && desc.SszType != ssztypes.SszOptionalType && desc.SszType != ssztypes.SszOptionalListType {
+		if len(varName) > 1 {
+			// Localize into a fresh name; a literal "t" would collide with a size
+			// closure's own "t" parameter (e.g. a wrapper of a pointer type).
+			local := localizedVarName(varName, indent)
+			ctx.appendCode(indent, "%s := %s\n", local, varName)
+			varName = local
+		}
+		ctx.appendCode(indent, "if %s == nil {\n\t%s = new(%s)\n}\n", varName, varName, ctx.typePrinter.InnerTypeString(desc))
+	}
+
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
 	if !isRoot && isView {
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0 {
@@ -394,18 +406,6 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 				return nil
 			}
 		}
-	}
-
-	// create temporary instance for nil pointers
-	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 && desc.SszType != ssztypes.SszOptionalType && desc.SszType != ssztypes.SszOptionalListType {
-		if len(varName) > 1 {
-			// Localize into a fresh name; a literal "t" would collide with a size
-			// closure's own "t" parameter (e.g. a wrapper of a pointer type).
-			local := localizedVarName(varName, indent)
-			ctx.appendCode(indent, "%s := %s\n", local, varName)
-			varName = local
-		}
-		ctx.appendCode(indent, "if %s == nil {\n\t%s = new(%s)\n}\n", varName, varName, ctx.typePrinter.InnerTypeString(desc))
 	}
 
 	// A cycle member reached without delegation is inlined here, so the level

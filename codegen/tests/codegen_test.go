@@ -8227,3 +8227,10 @@ func TestSizerWidthInHolder(t *testing.T) {
 		checkSizing(t, &plainList{Items: items, Tail: []byte{0xaa}}, &plainList{}, listWire)
 	})
 }
+
+// A nil child is encoded as its zero value, which the size has to count without
+// asking a nil pointer.
+func TestNilStaticChildSize(t *testing.T) {
+	wire := []byte{1, 0, 10, 0, 0, 0, 14, 0, 0, 0, 4, 0, 0, 0, 0xaa}
+	checkSizing(t, &NilStaticChildHolder{N: 1, D: []byte{0xaa}}, &NilStaticChildHolder{}, wire)
+}

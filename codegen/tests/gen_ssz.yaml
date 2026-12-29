@@ -480,3 +480,5 @@ types:
     output: gen_edgecases.go
   - name: SizerWidthList
     output: gen_edgecases.go
+  - name: NilStaticChildHolder
+    output: gen_edgecases.go
