@@ -113,9 +113,10 @@ func (e *Engine) checkTrees(entry corpus.TypeEntry, ds *dynssz.DynSsz, instance 
 	return ""
 }
 
-// sameTree compares two trees node by node and returns the first difference. Equal roots do not make them equal:
-// a subtree that was added as a single leaf has the right root and no proofs
-// for what is below it. index is the generalized index of the nodes.
+// sameTree compares two trees node by node and returns the first difference.
+// Equal roots do not make them equal: a subtree that was added as a single leaf
+// has the right root and no proofs for what is below it. index is the
+// generalized index of the nodes.
 func sameTree(a, b *treeproof.Node, index uint64) error {
 	if a.IsLeaf() != b.IsLeaf() || a.IsEmpty() != b.IsEmpty() {
 		return fmt.Errorf("node %d: reflection leaf=%v empty=%v, codegen leaf=%v empty=%v",

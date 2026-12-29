@@ -17,12 +17,13 @@ Valid values also run an oracle battery by default:
   hash of another chunk size.
 
 The tree check covers every schema of the corpus; the status line prints it as
-`tree: mismatches/checked`. Reference coverage is printed as `ref: checked/eligible`. Skipped
-schemas are visible rather than being counted as successful oracle checks. The
-independent oracle deliberately skips progressive types, unions, wrappers,
-multi-dimensional collections, dynamic spec expressions, and extended types;
-the official `ethereum/ssz-specs` suite in `tests/sszspecs` supplies the external
-oracle for progressive containers/lists/bitlists and compatible unions.
+`tree: mismatches/checked`. Reference coverage is printed as `ref:
+checked/eligible`. Skipped schemas are visible rather than being counted as
+successful oracle checks. The independent oracle deliberately skips progressive
+types, unions, wrappers, multi-dimensional collections, dynamic spec
+expressions, and extended types; the official `ethereum/ssz-specs` suite in
+`tests/sszspecs` supplies the external oracle for progressive
+containers/lists/bitlists and compatible unions.
 
 The generated corpus now includes both classic `Union` and `CompatibleUnion`
 (including explicit sparse selectors), plus progressive lists of composite
