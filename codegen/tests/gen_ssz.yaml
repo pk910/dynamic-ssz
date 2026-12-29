@@ -480,3 +480,7 @@ types:
     output: gen_edgecases.go
   - name: ZeroWidthOptionalList
     output: gen_edgecases.go
+  - name: SpecSizedHolder
+    output: gen_edgecases.go
+    views:
+      - SpecSizedHolder_View

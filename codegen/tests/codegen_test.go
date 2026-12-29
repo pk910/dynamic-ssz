@@ -8166,3 +8166,29 @@ func TestViewDeclaresLimit(t *testing.T) {
 		}
 	}
 }
+
+// The generated view of a holder reads a child that is only walked from a stream
+// as it reads it from a buffer.
+func TestViewWalksSpecSizedChild(t *testing.T) {
+	view := dynssz.WithViewDescriptor((*SpecSizedHolder_View)(nil))
+	wire := []byte{1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0}
+	want := SpecSizedHolder{
+		C: SpecSizedChild{A: 8, B: []uint16{5, 6, 7}},
+		P: &SpecSizedChild{A: 4, B: []uint16{1, 2, 3}},
+	}
+	ds := dynssz.NewDynSsz(map[string]any{"SPEC_SIZED_CHILD": uint64(3)})
+	for name, decode := range map[string]func(*SpecSizedHolder) error{
+		"buffer": func(v *SpecSizedHolder) error { return ds.UnmarshalSSZ(v, wire, view) },
+		"stream": func(v *SpecSizedHolder) error {
+			return ds.UnmarshalSSZReader(v, bytes.NewReader(wire), len(wire), view)
+		},
+	} {
+		var got SpecSizedHolder
+		if err := decode(&got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: decoded %+v, %v; want %+v", name, got, err, want)
+		}
+	}
+	if got, err := ds.MarshalSSZ(&want, view); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+}

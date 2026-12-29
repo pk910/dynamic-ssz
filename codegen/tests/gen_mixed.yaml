@@ -28,3 +28,4 @@ types:
     with-extended-types: true
   - name: BigIntSpecLimit
     with-extended-types: true
+  - name: SpecSizedChild
