@@ -1213,12 +1213,17 @@ func (ctx *hashTreeRootContext) hashUnion(desc *ssztypes.TypeDescriptor, varName
 	return nil
 }
 
-// packedWordRoot reports whether a root type is a large uint held as words,
-// or a wrapper around one, whose root method leaves the packed words and no
-// chunk.
+// packedWordRoot reports whether a root type is a large uint held as words, or
+// a wrapper around one or around a packed value with a hash method of its own,
+// whose root method may leave the packed bytes and no chunk.
 func packedWordRoot(desc *ssztypes.TypeDescriptor) bool {
+	const hashMethods = ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith |
+		ssztypes.SszCompatFlagDynamicHashRoot | ssztypes.SszCompatFlagDynamicViewHashRoot
 	for desc.SszType == ssztypes.SszTypeWrapperType && desc.ElemDesc != nil {
 		desc = desc.ElemDesc
+		if desc.SszCompatFlags&hashMethods != 0 && packedElemSize(desc) > 0 {
+			return true
+		}
 	}
 	return (desc.SszType == ssztypes.SszUint128Type || desc.SszType == ssztypes.SszUint256Type) &&
 		desc.GoTypeFlags&ssztypes.GoTypeFlagIsByteArray == 0

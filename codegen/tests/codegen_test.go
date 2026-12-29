@@ -8151,11 +8151,15 @@ func TestSeparateDeclaredTypes(t *testing.T) {
 		Wrapper:     SeparateWrapper{Data: 10},
 		Vectors:     []SeparateVector{{11, 12, 13}},
 		Wrappers:    []SeparateWrapper{{Data: 14}, {Data: 15}},
+		Slots:       []SeparateSlotWrapper{{Data: 14}, {Data: 15}},
+		Slot:        SeparateSlotWrapper{Data: 16},
 	}
 	wire := []byte{
 		1, 0, 2, 3, 0, 4, 5, 0, 6, 0, 7, 0, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0,
-		30, 0, 0, 0, 36, 0, 0, 0,
+		42, 0, 0, 0, 48, 0, 0, 0, 64, 0, 0, 0,
+		16, 0, 0, 0, 0, 0, 0, 0,
 		11, 0, 12, 0, 13, 0,
+		14, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0,
 		14, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0,
 	}
 	// The same fields without generated code.
@@ -8190,16 +8194,42 @@ func TestSeparateDeclaredTypes(t *testing.T) {
 	}
 
 	// A list of wrappers has the root of the list of what they wrap.
-	wrapped, err := ds.HashTreeRoot(&struct {
-		L []SeparateWrapper `ssz-max:"8"`
-	}{value.Wrappers})
-	if err != nil {
-		t.Fatal(err)
-	}
 	plain, err := ds.HashTreeRoot(&struct {
 		L []uint64 `ssz-max:"8"`
 	}{[]uint64{14, 15}})
-	if err != nil || wrapped != plain {
-		t.Errorf("root of the wrapped list = %x, want %x (%v)", wrapped, plain, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, list := range []any{
+		&struct {
+			L []SeparateWrapper `ssz-max:"8"`
+		}{value.Wrappers},
+		&struct {
+			L []SeparateSlotWrapper `ssz-max:"8"`
+		}{value.Slots},
+		&struct {
+			L []SeparateRootWrapper `ssz-max:"8"`
+		}{[]SeparateRootWrapper{{Data: 14}, {Data: 15}}},
+	} {
+		if got, rootErr := ds.HashTreeRoot(list); rootErr != nil || got != plain {
+			t.Errorf("%T: root = %x, %v; want %x", list, got, rootErr, plain)
+		}
+	}
+	for _, wrapper := range []any{&value.Slot, &SeparateRootWrapper{Data: 16}} {
+		methods, ok := wrapper.(interface {
+			HashTreeRoot() ([32]byte, error)
+			HashTreeRootDyn(ds sszutils.DynamicSpecs) ([32]byte, error)
+		})
+		if !ok {
+			t.Fatalf("%T has no root methods", wrapper)
+		}
+		root, rootErr := methods.HashTreeRoot()
+		if rootErr != nil || root != [32]byte{16} {
+			t.Errorf("%T: static root = %x, %v", wrapper, root, rootErr)
+		}
+		root, rootErr = methods.HashTreeRootDyn(ds)
+		if rootErr != nil || root != [32]byte{16} {
+			t.Errorf("%T: dynamic root = %x, %v", wrapper, root, rootErr)
+		}
 	}
 }

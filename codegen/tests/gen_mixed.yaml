@@ -33,4 +33,7 @@ types:
   - name: SeparateVector
   - name: SeparateBitvector
   - name: SeparateWrapper
+  - name: SeparateSlot
+  - name: SeparateSlotWrapper
   - name: SeparateSpecVector
+  - name: SeparateRootWrapper

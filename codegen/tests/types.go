@@ -7091,14 +7091,35 @@ type SeparateWrapper struct{ Data uint64 }
 
 var _ = sszutils.Annotate[SeparateWrapper](`ssz-type:"wrapper"`)
 
+type SeparateSlot uint64
+
+// SeparateSlotWrapper hashes what it wraps through a method, and packs too.
+type SeparateSlotWrapper struct{ Data SeparateSlot }
+
+var _ = sszutils.Annotate[SeparateSlotWrapper](`ssz-type:"wrapper"`)
+
+// SeparateRoot only returns its root, so its wrapper leaves the packed bytes.
+type SeparateRoot uint64
+
+func (s *SeparateRoot) HashTreeRoot() (root [32]byte, err error) {
+	binary.LittleEndian.PutUint64(root[:], uint64(*s))
+	return root, nil
+}
+
+type SeparateRootWrapper struct{ Data SeparateRoot }
+
+var _ = sszutils.Annotate[SeparateRootWrapper](`ssz-type:"wrapper"`)
+
 type SeparateHolder struct {
 	Container   SeparateContainer
 	Progressive SeparateProgressive
 	Vector      SeparateVector
 	Bitvector   SeparateBitvector
 	Wrapper     SeparateWrapper
-	Vectors     []SeparateVector  `ssz-max:"4"`
-	Wrappers    []SeparateWrapper `ssz-max:"8"`
+	Vectors     []SeparateVector      `ssz-max:"4"`
+	Wrappers    []SeparateWrapper     `ssz-max:"8"`
+	Slots       []SeparateSlotWrapper `ssz-max:"8"`
+	Slot        SeparateSlotWrapper
 }
 
 type SeparateSpecVector []uint16
