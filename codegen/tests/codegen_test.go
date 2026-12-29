@@ -8164,3 +8164,23 @@ func TestShortVectorOfVectors(t *testing.T) {
 		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
 	}
 }
+
+// A list whose items are a byte list with generated methods is sized through
+// them: its description stops at the item.
+func TestListOfGeneratedByteLists(t *testing.T) {
+	value := &struct {
+		Items []AnnotatedByteList `ssz-max:"4"`
+	}{Items: []AnnotatedByteList{{1, 2}, {3}}}
+	wire := []byte{4, 0, 0, 0, 8, 0, 0, 0, 10, 0, 0, 0, 1, 2, 3}
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+}
