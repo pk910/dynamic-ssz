@@ -23,3 +23,16 @@ func TestMarshalFixedBytesSlice(t *testing.T) {
 		t.Fatalf("empty slice must append nothing, got % x", got)
 	}
 }
+
+// EncodeFixedBytesSlice writes fixed-size byte-array elements in one piece; the
+// empty slice writes nothing.
+func TestEncodeFixedBytesSlice(t *testing.T) {
+	type root [4]byte
+	enc := NewBufferEncoder([]byte{0xaa})
+	EncodeFixedBytesSlice(enc, []root{{1, 2, 3, 4}, {5, 6, 7, 8}})
+	EncodeFixedBytesSlice(enc, []root{})
+	want := []byte{0xaa, 1, 2, 3, 4, 5, 6, 7, 8}
+	if got := enc.GetBuffer(); !bytes.Equal(got, want) {
+		t.Fatalf("encoded % x, want % x", got, want)
+	}
+}
