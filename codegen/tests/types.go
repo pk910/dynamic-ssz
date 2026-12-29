@@ -7073,3 +7073,39 @@ type ShortVectorHolder struct {
 	Rows ShortVectorRows
 	Tail []byte `ssz-max:"8"`
 }
+
+// SizerWidthCustom is a custom type whose fixed width only its sizer states.
+type SizerWidthCustom struct{ B [6]byte }
+
+var _ = sszutils.Annotate[SizerWidthCustom](`ssz-type:"custom" ssz-static:"true"`)
+
+func (c *SizerWidthCustom) SizeSSZ() int { return len(c.B) }
+
+func (c *SizerWidthCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return append(buf, c.B[:]...), nil
+}
+
+func (c *SizerWidthCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != len(c.B) {
+		return sszutils.ErrUnexpectedEOF
+	}
+	copy(c.B[:], buf)
+	return nil
+}
+
+func (c *SizerWidthCustom) HashTreeRoot() (root [32]byte, err error) {
+	copy(root[:], c.B[:])
+	return root, nil
+}
+
+// SizerWidthItem adds a field to the width of a SizerWidthCustom, and
+// SizerWidthList writes an offset behind every item.
+type SizerWidthItem struct {
+	N uint16
+	C SizerWidthCustom
+}
+
+type SizerWidthList struct {
+	Items []SizerWidthItem `ssz-max:"8"`
+	Tail  []byte           `ssz-max:"8"`
+}

@@ -476,3 +476,7 @@ types:
     output: gen_edgecases.go
   - name: ShortVectorHolder
     output: gen_edgecases.go
+  - name: SizerWidthItem
+    output: gen_edgecases.go
+  - name: SizerWidthList
+    output: gen_edgecases.go

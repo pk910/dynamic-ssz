@@ -145,7 +145,8 @@ func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Bu
 		if !ctx.usedDynSpecs {
 			appendCode(codeBuilder, 0, "// SizeSSZ returns the SSZ encoded size of the %s.\n", typeName)
 			emitMethodHeader(codeBuilder, ctx.recursion, rootTypeDesc, typeName, "SizeSSZ", "", "", "int", "0", false)
-			if rootTypeDesc.Size > 0 {
+			// The described size leaves out a width that only a sizer states.
+			if rootTypeDesc.Size > 0 && rootTypeDesc.SszTypeFlags&ssztypes.SszTypeFlagSizerWidth == 0 {
 				// A size past the target's int range cannot be produced there;
 				// the size path has no error channel, so it refuses with -1.
 				platformGuard(func(indent int, code string, args ...any) {
