@@ -762,7 +762,9 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// A type generated in the same run is reached through its generated methods
 	// and, when a reference declares it custom, frames as its own descriptor does.
 	sameRun := tc.noSpecResolution && callerTypeHinted && b.getCompatFlag(runtimeType, schemaType) != 0
-	if staticAnnotation != nil && !hasExternalHints && !tc.NoDelegation && (!sameRun || sszType != SszCustomType) {
+	// A static wrapper packs as its content does, so it is described with it.
+	staticWrapper := sszType == SszTypeWrapperType && staticAnnotation != nil && *staticAnnotation
+	if staticAnnotation != nil && !hasExternalHints && !tc.NoDelegation && !staticWrapper && (!sameRun || sszType != SszCustomType) {
 		var fullyDelegated bool
 		promoted := tc.PromotedDelegationMethods(runtimeType)
 		if desc.GoTypeFlags&GoTypeFlagIsView != 0 {

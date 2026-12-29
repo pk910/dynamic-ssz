@@ -7061,3 +7061,51 @@ var HashAnnotated_Payload = HashAnnotated{
 	B:     []uint16{1, 2, 3},
 	Inner: HashAnnotatedInner{X: 9, Y: [48]byte{1, 2, 3}},
 }
+
+// The types below declare their SSZ type and are generated in a batch of their
+// own, ahead of SeparateHolder: its code reaches them through their methods.
+type SeparateContainer struct {
+	A uint16
+	B uint8
+}
+
+var _ = sszutils.Annotate[SeparateContainer](`ssz-type:"container"`)
+
+type SeparateProgressive struct {
+	A uint16 `ssz-index:"0"`
+	B uint8  `ssz-index:"2"`
+}
+
+var _ = sszutils.Annotate[SeparateProgressive](`ssz-type:"progressive-container"`)
+
+type SeparateVector []uint16
+
+var _ = sszutils.Annotate[SeparateVector](`ssz-type:"vector" ssz-size:"3"`)
+
+type SeparateBitvector []byte
+
+var _ = sszutils.Annotate[SeparateBitvector](`ssz-type:"bitvector" ssz-bitsize:"12"`)
+
+// SeparateWrapper packs in a list as the uint64 it wraps.
+type SeparateWrapper struct{ Data uint64 }
+
+var _ = sszutils.Annotate[SeparateWrapper](`ssz-type:"wrapper"`)
+
+type SeparateHolder struct {
+	Container   SeparateContainer
+	Progressive SeparateProgressive
+	Vector      SeparateVector
+	Bitvector   SeparateBitvector
+	Wrapper     SeparateWrapper
+	Vectors     []SeparateVector  `ssz-max:"4"`
+	Wrappers    []SeparateWrapper `ssz-max:"8"`
+}
+
+type SeparateSpecVector []uint16
+
+var _ = sszutils.Annotate[SeparateSpecVector](`ssz-type:"vector" ssz-size:"3" dynssz-size:"SEPARATE_LEN"`)
+
+type SeparateSpecHolder struct {
+	Vector  SeparateSpecVector
+	Vectors []SeparateSpecVector `ssz-max:"4"`
+}

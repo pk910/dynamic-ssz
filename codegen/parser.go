@@ -421,12 +421,21 @@ func (p *Parser) delegateShape(annotation string, t types.Type) (shallowShape, e
 	// basic type its width matches, which the emitters decide from that width.
 	// The reflection type cache reads the width from an ssz-size annotation
 	// when there is one and from the type's own sizer otherwise; only the
-	// annotation is available here.
+	// annotation is available here. The ssz-size of a vector counts its items,
+	// so its width is left to its sizer.
 	shape.size = 0
-	if len(sizeHints) > 0 && sizeHints[0].Size > 0 {
+	if shape.sszType == ssztypes.SszCustomType && len(sizeHints) > 0 && sizeHints[0].Size > 0 {
 		shape.size = sizeHints[0].Size
 	}
 	return shape, nil
+}
+
+// isStaticWrapper reports whether an annotation declares a fixed-size wrapper. It
+// packs as its content does, so it is described with it.
+func isStaticWrapper(annotation string) bool {
+	typeHints, _, _, err := ssztypes.ParseTags(annotation)
+	return err == nil && len(typeHints) > 0 && typeHints[0].Type == ssztypes.SszTypeWrapperType &&
+		strings.Contains(annotation, staticTrueDeclaration)
 }
 
 // shallowShape is what a delegated type's annotation says about the value:
@@ -1133,7 +1142,8 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	// are described together, by one generator run.
 	if shallowDelegate {
 		annotation := p.AnnotationResolver(types.Unalias(originalSchemaType))
-		if staticStr, ok := reflect.StructTag(annotation).Lookup("ssz-static"); ok {
+		staticStr, ok := reflect.StructTag(annotation).Lookup("ssz-static")
+		if ok && !isStaticWrapper(annotation) {
 			// A delegated type is not traversed, so a cycle through it and a
 			// type described here would go unmarked and uncounted: the members
 			// of a cycle are described together, by one generator run. A type

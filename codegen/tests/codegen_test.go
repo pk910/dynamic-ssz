@@ -8136,3 +8136,70 @@ func TestEmptyMaxNestedLists(t *testing.T) {
 		})
 	}
 }
+
+// A static type that declares its SSZ type has the size and the root of that
+// type wherever its methods are called, from generated code and from reflection.
+func TestSeparateDeclaredTypes(t *testing.T) {
+	if _, generated := any(&SeparateHolder{}).(sszutils.DynamicMarshaler); !generated {
+		t.Skip("no generated code present")
+	}
+	value := SeparateHolder{
+		Container:   SeparateContainer{A: 1, B: 2},
+		Progressive: SeparateProgressive{A: 3, B: 4},
+		Vector:      SeparateVector{5, 6, 7},
+		Bitvector:   SeparateBitvector{8, 9},
+		Wrapper:     SeparateWrapper{Data: 10},
+		Vectors:     []SeparateVector{{11, 12, 13}},
+		Wrappers:    []SeparateWrapper{{Data: 14}, {Data: 15}},
+	}
+	wire := []byte{
+		1, 0, 2, 3, 0, 4, 5, 0, 6, 0, 7, 0, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0,
+		30, 0, 0, 0, 36, 0, 0, 0,
+		11, 0, 12, 0, 13, 0,
+		14, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0,
+	}
+	// The same fields without generated code.
+	type reflected SeparateHolder
+
+	want, err := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation(), dynssz.WithNoFastSsz()).HashTreeRoot(&value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := dynssz.NewDynSsz(nil)
+	for _, holder := range []any{&value, (*reflected)(&value)} {
+		if size, sizeErr := ds.SizeSSZ(holder); sizeErr != nil || size != len(wire) {
+			t.Errorf("%T: size = %d, %v; want %d", holder, size, sizeErr, len(wire))
+		}
+		if got, encErr := ds.MarshalSSZ(holder); encErr != nil || !bytes.Equal(got, wire) {
+			t.Errorf("%T: encoding = %x, %v; want %x", holder, got, encErr, wire)
+		}
+		var stream bytes.Buffer
+		if err = ds.MarshalSSZWriter(holder, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+			t.Errorf("%T: stream = %x, %v; want %x", holder, stream.Bytes(), err, wire)
+		}
+		if got, rootErr := ds.HashTreeRoot(holder); rootErr != nil || got != want {
+			t.Errorf("%T: root = %x, %v; want %x", holder, got, rootErr, want)
+		}
+	}
+	for _, target := range []any{new(SeparateHolder), new(reflected)} {
+		if err = ds.UnmarshalSSZ(target, wire); err != nil {
+			t.Errorf("%T: decode: %v", target, err)
+		} else if got, encErr := ds.MarshalSSZ(target); encErr != nil || !bytes.Equal(got, wire) {
+			t.Errorf("%T: encoding of the decoded value = %x, %v; want %x", target, got, encErr, wire)
+		}
+	}
+
+	// A list of wrappers has the root of the list of what they wrap.
+	wrapped, err := ds.HashTreeRoot(&struct {
+		L []SeparateWrapper `ssz-max:"8"`
+	}{value.Wrappers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := ds.HashTreeRoot(&struct {
+		L []uint64 `ssz-max:"8"`
+	}{[]uint64{14, 15}})
+	if err != nil || wrapped != plain {
+		t.Errorf("root of the wrapped list = %x, want %x (%v)", wrapped, plain, err)
+	}
+}

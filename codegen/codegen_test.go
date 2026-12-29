@@ -4664,6 +4664,23 @@ func TestReflectFrontendDelegatedDynamicListElement(t *testing.T) {
 	}
 }
 
+// A static vector with methods of its own is described without its items, and its
+// width comes from its sizer when the spec sets its length.
+func TestReflectFrontendDelegatedSpecVector(t *testing.T) {
+	if _, generated := any(new(tests.SeparateSpecVector)).(sszutils.DynamicSizer); !generated {
+		t.Skip("no generated code present")
+	}
+	cg := NewCodeGenerator(nil)
+	cg.BuildFile("gen_zz_reflectspec.go", WithReflectType(reflect.TypeFor[tests.SeparateSpecHolder]()))
+	files, err := cg.GenerateToMap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := files["gen_zz_reflectspec.go"]; !strings.Contains(code, "new(SeparateSpecVector).SizeSSZDyn(ds)") {
+		t.Errorf("the width is not read from the sizer:\n%s", code)
+	}
+}
+
 // The reflect front-end must emit the same compiling code for optional fields
 // the go/types front-end emits: an optional's variable is the pointer, its
 // element handling dereferences exactly once. The generated output is

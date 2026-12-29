@@ -30,3 +30,4 @@ types:
     legacy: true
   - AnnotatedRootsField
   - AnnotatedRootsHolder
+  - name: SeparateHolder
