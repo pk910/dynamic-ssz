@@ -11,9 +11,13 @@ Valid values also run an oracle battery by default:
   for the SHA-256 root and the root under a second hash;
 - native SHA-256 and accelerated hashing must agree;
 - `SizeSSZ` must equal the marshaled length;
-- `HashTreeRootWith` and repeated root calculations must agree.
+- `HashTreeRootWith` and repeated root calculations must agree;
+- the proof trees that reflection and generated code build must be the same node
+  by node and have the hash tree root of the value, under SHA-256 and under a
+  hash of another chunk size.
 
-The status line prints reference coverage as `ref: checked/eligible`. Skipped
+The tree check covers every schema of the corpus; the status line prints it as
+`tree: mismatches/checked`. Reference coverage is printed as `ref: checked/eligible`. Skipped
 schemas are visible rather than being counted as successful oracle checks. The
 independent oracle deliberately skips progressive types, unions, wrappers,
 multi-dimensional collections, dynamic spec expressions, and extended types;

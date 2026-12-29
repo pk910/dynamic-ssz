@@ -509,8 +509,13 @@ func (g *Generator) generateBitvectorField(name string) FieldDef {
 	}
 }
 
+// maxBitlistBits is the largest limit of a generated bitlist. It takes several
+// chunks, so that limits differ in depth between chunk sizes: any limit up to
+// 256 bits is a single chunk under all of them.
+const maxBitlistBits = 1024
+
 func (g *Generator) generateBitlistField(name string) FieldDef {
-	maxBits := 1 + g.rng.Intn(256)
+	maxBits := 1 + g.rng.Intn(maxBitlistBits)
 	return FieldDef{
 		Name:   name,
 		GoType: "[]bool",
@@ -718,7 +723,7 @@ func (g *Generator) generateExplicitListField(name string) FieldDef {
 
 // generateByteBitlistField generates a []byte bitlist with ssz-type:"bitlist".
 func (g *Generator) generateByteBitlistField(name string) FieldDef {
-	maxBits := 1 + g.rng.Intn(256)
+	maxBits := 1 + g.rng.Intn(maxBitlistBits)
 	return FieldDef{
 		Name:   name,
 		GoType: "[]byte",
@@ -728,7 +733,7 @@ func (g *Generator) generateByteBitlistField(name string) FieldDef {
 
 // generateProgressiveBitlistField generates a []byte progressive-bitlist.
 func (g *Generator) generateProgressiveBitlistField(name string) FieldDef {
-	maxBits := 1 + g.rng.Intn(256)
+	maxBits := 1 + g.rng.Intn(maxBitlistBits)
 	return FieldDef{
 		Name:   name,
 		GoType: "[]byte",
