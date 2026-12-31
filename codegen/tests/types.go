@@ -7062,6 +7062,81 @@ var HashAnnotated_Payload = HashAnnotated{
 	Inner: HashAnnotatedInner{X: 9, Y: [48]byte{1, 2, 3}},
 }
 
+// ShortVectorRows holds a vector of vectors of byte lists, which may be given
+// with fewer rows than it encodes.
+type ShortVectorRows struct {
+	Rows [][][]byte `ssz-size:"2,2" ssz-max:"?,?,8"`
+}
+
+// ShortVectorHolder writes an offset behind the size of a ShortVectorRows.
+type ShortVectorHolder struct {
+	Rows ShortVectorRows
+	Tail []byte `ssz-max:"8"`
+}
+
+// SizerWidthCustom is a custom type whose fixed width only its sizer states.
+type SizerWidthCustom struct{ B [6]byte }
+
+var _ = sszutils.Annotate[SizerWidthCustom](`ssz-type:"custom" ssz-static:"true"`)
+
+func (c *SizerWidthCustom) SizeSSZ() int { return len(c.B) }
+
+func (c *SizerWidthCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return append(buf, c.B[:]...), nil
+}
+
+func (c *SizerWidthCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != len(c.B) {
+		return sszutils.ErrUnexpectedEOF
+	}
+	copy(c.B[:], buf)
+	return nil
+}
+
+func (c *SizerWidthCustom) HashTreeRoot() (root [32]byte, err error) {
+	copy(root[:], c.B[:])
+	return root, nil
+}
+
+// SizerWidthItem adds a field to the width of a SizerWidthCustom, and
+// SizerWidthList writes an offset behind every item.
+type SizerWidthItem struct {
+	N uint16
+	C SizerWidthCustom
+}
+
+type SizerWidthList struct {
+	Items []SizerWidthItem `ssz-max:"8"`
+	Tail  []byte           `ssz-max:"8"`
+}
+
+// StaticSizedChild has the static methods of another generator, whose sizer
+// reads its fields.
+type StaticSizedChild struct {
+	D []byte `ssz-max:"64"`
+}
+
+func (c *StaticSizedChild) SizeSSZ() int { return 4 + len(c.D) }
+
+func (c *StaticSizedChild) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return append(append(buf, 4, 0, 0, 0), c.D...), nil
+}
+
+func (c *StaticSizedChild) UnmarshalSSZ(buf []byte) error {
+	if len(buf) < 4 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.D = append([]byte{}, buf[4:]...)
+	return nil
+}
+
+// NilStaticChildHolder may leave its child out.
+type NilStaticChildHolder struct {
+	N uint16
+	C *StaticSizedChild
+	D []byte `ssz-max:"8"`
+}
+
 // The types below declare their SSZ type and are generated in a batch of their
 // own, ahead of SeparateHolder: its code reaches them through their methods.
 type SeparateContainer struct {

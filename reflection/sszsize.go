@@ -31,10 +31,12 @@ func delegatedSize(desc *ssztypes.TypeDescriptor, size int) (int64, error) {
 // length and nothing else: no pointer to follow, no view, no method of its own
 // that answers for it and no place in a recursive cycle.
 func isPlainByteList(desc *ssztypes.TypeDescriptor) bool {
-	return (desc.SszType == ssztypes.SszListType || desc.SszType == ssztypes.SszProgressiveListType) &&
+	// A type with its own SSZ methods may be described without its element, so
+	// the methods are ruled out first.
+	return desc.SszCompatFlags == 0 &&
+		(desc.SszType == ssztypes.SszListType || desc.SszType == ssztypes.SszProgressiveListType) &&
 		desc.ElemDesc.SszType == ssztypes.SszUint8Type &&
 		desc.GoTypeFlags&(ssztypes.GoTypeFlagIsPointer|ssztypes.GoTypeFlagIsView) == 0 &&
-		desc.SszCompatFlags == 0 &&
 		desc.SszTypeFlags&ssztypes.SszTypeFlagRecursionMember == 0
 }
 
