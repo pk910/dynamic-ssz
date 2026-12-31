@@ -7243,3 +7243,106 @@ type SeparateSpecHolder struct {
 	Vector  SeparateSpecVector
 	Vectors []SeparateSpecVector `ssz-max:"4"`
 }
+
+// staticWrap is a fixed-size wrapper with hand-written methods of both kinds.
+// Its static methods answer with all-ones bytes, which shows a caller that
+// takes them.
+type staticWrap struct{ Data uint64 }
+
+var _ = sszutils.Annotate[staticWrap](`ssz-type:"wrapper" ssz-static:"true"`)
+
+func (*staticWrap) SizeSSZDyn(sszutils.DynamicSpecs) int { return 8 }
+func (v *staticWrap) MarshalSSZDyn(_ sszutils.DynamicSpecs, b []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(b, v.Data), nil
+}
+func (v *staticWrap) UnmarshalSSZDyn(_ sszutils.DynamicSpecs, b []byte) error {
+	if len(b) != 8 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	v.Data = binary.LittleEndian.Uint64(b)
+	return nil
+}
+func (v *staticWrap) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, h sszutils.HashWalker) error {
+	h.PutUint64(v.Data)
+	return nil
+}
+func (*staticWrap) SizeSSZ() int { return 8 }
+func (*staticWrap) MarshalSSZTo(b []byte) ([]byte, error) {
+	return binary.LittleEndian.AppendUint64(b, ^uint64(0)), nil
+}
+func (v *staticWrap) UnmarshalSSZ([]byte) error {
+	v.Data = ^uint64(0)
+	return nil
+}
+func (*staticWrap) HashTreeRootWith(h sszutils.HashWalker) error {
+	h.PutUint64(^uint64(0))
+	return nil
+}
+
+type StaticWrapList struct {
+	W staticWrap
+	L []staticWrap `ssz-max:"8"`
+}
+
+// StaticWrapListRefl is the same shape without generated methods.
+type StaticWrapListRefl struct {
+	W staticWrap
+	L []staticWrap `ssz-max:"8"`
+}
+
+// byteBits is a bitvector whose annotation states its width in bytes.
+type byteBits []byte
+
+var _ = sszutils.Annotate[byteBits](`ssz-type:"bitvector" ssz-size:"2" ssz-static:"true"`)
+
+func (*byteBits) SizeSSZDyn(sszutils.DynamicSpecs) int { return 2 }
+func (v *byteBits) MarshalSSZDyn(_ sszutils.DynamicSpecs, b []byte) ([]byte, error) {
+	var bits [2]byte
+	copy(bits[:], *v)
+	return append(b, bits[:]...), nil
+}
+func (v *byteBits) UnmarshalSSZDyn(_ sszutils.DynamicSpecs, b []byte) error {
+	if len(b) != 2 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	*v = append((*v)[:0], b...)
+	return nil
+}
+func (v *byteBits) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, h sszutils.HashWalker) error {
+	var bits [2]byte
+	copy(bits[:], *v)
+	h.PutBytes(bits[:])
+	return nil
+}
+
+// byteVec is a vector of bytes that declares its SSZ type.
+type byteVec []byte
+
+var _ = sszutils.Annotate[byteVec](`ssz-type:"vector" ssz-size:"3" ssz-static:"true"`)
+
+func (*byteVec) SizeSSZDyn(sszutils.DynamicSpecs) int { return 3 }
+func (v *byteVec) MarshalSSZDyn(_ sszutils.DynamicSpecs, b []byte) ([]byte, error) {
+	var octets [3]byte
+	copy(octets[:], *v)
+	return append(b, octets[:]...), nil
+}
+func (v *byteVec) UnmarshalSSZDyn(_ sszutils.DynamicSpecs, b []byte) error {
+	if len(b) != 3 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	*v = append((*v)[:0], b...)
+	return nil
+}
+func (v *byteVec) HashTreeRootWithDyn(_ sszutils.DynamicSpecs, h sszutils.HashWalker) error {
+	var octets [3]byte
+	copy(octets[:], *v)
+	h.PutBytes(octets[:])
+	return nil
+}
+
+type ByteBitsHolder struct {
+	B  byteBits
+	L  []byteBits `ssz-max:"3"`
+	V  byteVec
+	VL []byteVec `ssz-max:"3"`
+}

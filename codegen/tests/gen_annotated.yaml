@@ -31,3 +31,5 @@ types:
   - AnnotatedRootsField
   - AnnotatedRootsHolder
   - name: SeparateHolder
+  - name: StaticWrapList
+  - name: ByteBitsHolder

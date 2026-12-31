@@ -8387,3 +8387,59 @@ func TestSeparateDeclaredTypes(t *testing.T) {
 		}
 	}
 }
+
+// A fixed-size wrapper with methods of its own is reached through its
+// spec-aware methods, by generated code and by reflection, and packs in a list
+// as what it wraps.
+func TestStaticWrapperDelegation(t *testing.T) {
+	value := StaticWrapList{W: staticWrap{Data: 1}, L: []staticWrap{{Data: 2}, {Data: 3}}}
+	wire := []byte{
+		1, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0,
+		2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+	}
+	ds := dynssz.NewDynSsz(nil)
+	want, err := ds.HashTreeRoot(&struct {
+		W uint64
+		L []uint64 `ssz-max:"8"`
+	}{1, []uint64{2, 3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, holder := range []any{&value, (*StaticWrapListRefl)(&value)} {
+		if got, encErr := ds.MarshalSSZ(holder); encErr != nil || !bytes.Equal(got, wire) {
+			t.Errorf("%T: encoding = %x, %v; want %x", holder, got, encErr, wire)
+		}
+		var stream bytes.Buffer
+		if err = ds.MarshalSSZWriter(holder, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+			t.Errorf("%T: stream = %x, %v; want %x", holder, stream.Bytes(), err, wire)
+		}
+		if got, rootErr := ds.HashTreeRoot(holder); rootErr != nil || got != want {
+			t.Errorf("%T: root = %x, %v; want %x", holder, got, rootErr, want)
+		}
+	}
+	for _, target := range []any{new(StaticWrapList), new(StaticWrapListRefl)} {
+		if err = ds.UnmarshalSSZ(target, wire); err != nil {
+			t.Errorf("%T: decode: %v", target, err)
+		} else if got, encErr := ds.MarshalSSZ(target); encErr != nil || !bytes.Equal(got, wire) {
+			t.Errorf("%T: encoding of the decoded value = %x, %v; want %x", target, got, encErr, wire)
+		}
+	}
+}
+
+// A bitvector or vector of bytes that declares its bytes has a width the
+// generator knows, so the type that holds it keeps its static sizer.
+func TestByteBitvectorWidth(t *testing.T) {
+	value := &ByteBitsHolder{B: byteBits{1, 2}, L: []byteBits{{3, 4}, {5, 6}}, V: byteVec{7, 8, 9}, VL: []byteVec{{10, 11, 12}}}
+	if _, generated := any(value).(sszutils.DynamicMarshaler); !generated {
+		t.Skip("no generated code present")
+	}
+	wire := []byte{1, 2, 13, 0, 0, 0, 7, 8, 9, 17, 0, 0, 0, 3, 4, 5, 6, 10, 11, 12}
+	sizer, ok := any(value).(interface{ SizeSSZ() int })
+	if !ok {
+		t.Fatal("the holder has no static sizer")
+	}
+	if size := sizer.SizeSSZ(); size != len(wire) {
+		t.Errorf("size = %d, want %d", size, len(wire))
+	}
+	checkSizing(t, value, &ByteBitsHolder{}, wire)
+}
