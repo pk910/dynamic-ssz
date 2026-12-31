@@ -7136,3 +7136,41 @@ type NilStaticChildHolder struct {
 	C *StaticSizedChild
 	D []byte `ssz-max:"8"`
 }
+
+// ViewLimit_List and ViewLimit_Vec are viewed through types that declare
+// another limit or length.
+type (
+	ViewLimit_List     []uint64
+	ViewLimit_ListView []uint64
+	ViewLimit_Vec      []uint64
+	ViewLimit_VecView  []uint64
+)
+
+var (
+	_ = sszutils.Annotate[ViewLimit_List](`ssz-max:"8"`)
+	_ = sszutils.Annotate[ViewLimit_ListView](`ssz-max:"4"`)
+	_ = sszutils.Annotate[ViewLimit_Vec](`ssz-size:"2"`)
+	_ = sszutils.Annotate[ViewLimit_VecView](`ssz-size:"1"`)
+)
+
+// SpecSizedChild is generated ahead of SpecSizedHolder and has no methods for
+// SpecSizedChild_View, so the generated view of the holder walks it.
+type SpecSizedChild struct {
+	A uint16
+	B []uint16 `ssz-size:"2" dynssz-size:"SPEC_SIZED_CHILD"`
+}
+
+type SpecSizedChild_View struct {
+	B []uint16 `ssz-size:"2" dynssz-size:"SPEC_SIZED_CHILD"`
+	A uint16
+}
+
+type SpecSizedHolder struct {
+	C SpecSizedChild
+	P *SpecSizedChild
+}
+
+type SpecSizedHolder_View struct {
+	P *SpecSizedChild_View
+	C SpecSizedChild_View
+}

@@ -8234,3 +8234,59 @@ func TestNilStaticChildSize(t *testing.T) {
 	wire := []byte{1, 0, 10, 0, 0, 0, 14, 0, 0, 0, 4, 0, 0, 0, 0xaa}
 	checkSizing(t, &NilStaticChildHolder{N: 1, D: []byte{0xaa}}, &NilStaticChildHolder{}, wire)
 }
+
+// A view of a named list or vector takes its limit or length from the
+// annotation of the view type, not from the one of the data type.
+func TestViewDeclaresLimit(t *testing.T) {
+	generated := dynssz.NewDynSsz(nil)
+	reflection := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation())
+	if _, ok := any(new(ViewLimit_List)).(sszutils.DynamicViewHashRoot); !ok {
+		t.Skip("no generated code present")
+	}
+
+	list, listView := &ViewLimit_List{1, 2}, &ViewLimit_ListView{1, 2}
+	want, err := reflection.HashTreeRoot(listView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec := &ViewLimit_Vec{1}
+	for name, ds := range map[string]*dynssz.DynSsz{"generated": generated, "reflection": reflection} {
+		view := dynssz.WithViewDescriptor((*ViewLimit_ListView)(nil))
+		if got, err := ds.HashTreeRoot(list, view); err != nil || got != want {
+			t.Errorf("%s: root = %x, %v; want %x", name, got, err, want)
+		}
+		if _, err := ds.MarshalSSZ(&ViewLimit_List{1, 2, 3, 4, 5}, view); err == nil {
+			t.Errorf("%s: a list over the limit of the view was accepted", name)
+		}
+		got, err := ds.MarshalSSZ(vec, dynssz.WithViewDescriptor((*ViewLimit_VecView)(nil)))
+		if wire := []byte{1, 0, 0, 0, 0, 0, 0, 0}; err != nil || !bytes.Equal(got, wire) {
+			t.Errorf("%s: encoding = %x, %v; want %x", name, got, err, wire)
+		}
+	}
+}
+
+// The generated view of a holder reads a child that is only walked from a stream
+// as it reads it from a buffer.
+func TestViewWalksSpecSizedChild(t *testing.T) {
+	view := dynssz.WithViewDescriptor((*SpecSizedHolder_View)(nil))
+	wire := []byte{1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0}
+	want := SpecSizedHolder{
+		C: SpecSizedChild{A: 8, B: []uint16{5, 6, 7}},
+		P: &SpecSizedChild{A: 4, B: []uint16{1, 2, 3}},
+	}
+	ds := dynssz.NewDynSsz(map[string]any{"SPEC_SIZED_CHILD": uint64(3)})
+	for name, decode := range map[string]func(*SpecSizedHolder) error{
+		"buffer": func(v *SpecSizedHolder) error { return ds.UnmarshalSSZ(v, wire, view) },
+		"stream": func(v *SpecSizedHolder) error {
+			return ds.UnmarshalSSZReader(v, bytes.NewReader(wire), len(wire), view)
+		},
+	} {
+		var got SpecSizedHolder
+		if err := decode(&got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: decoded %+v, %v; want %+v", name, got, err, want)
+		}
+	}
+	if got, err := ds.MarshalSSZ(&want, view); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+}
