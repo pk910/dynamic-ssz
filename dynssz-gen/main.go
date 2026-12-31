@@ -634,21 +634,6 @@ func runGeneration(config *Config, typeSpecs []typeSpec) error {
 			// Build type-specific options
 			var typeSpecificOpts []codegen.CodeGeneratorOption
 
-			// Parse SSZ annotations from sszutils.Annotate[T]() calls in source.
-			// Options apply to the views of a type too, and a view takes its limits
-			// from its own annotation, so a type with views leaves this to the parser.
-			if tag := annotations.resolve(goType); tag != "" && len(spec.resolvedViewTypes) == 0 {
-				annotateOpts, parseErr := parseAnnotateTag(tag)
-				if parseErr != nil {
-					return fmt.Errorf("failed to parse Annotate tag for type %s: %v", spec.TypeName, parseErr)
-				}
-				typeSpecificOpts = append(typeSpecificOpts, annotateOpts...)
-
-				if config.Verbose && len(annotateOpts) > 0 {
-					log.Printf("Found Annotate call for type %s", spec.TypeName)
-				}
-			}
-
 			// Add view types if any were resolved.
 			if len(spec.resolvedViewTypes) > 0 {
 				typeSpecificOpts = append(typeSpecificOpts, codegen.WithGoTypesViewTypes(spec.resolvedViewTypes...))
@@ -1036,29 +1021,6 @@ func matchAnnotateCall(pkg *packages.Package, expr ast.Expr, alias string, targe
 	}
 
 	return tag
-}
-
-// parseAnnotateTag parses an SSZ tag string into codegen options.
-func parseAnnotateTag(tag string) ([]codegen.CodeGeneratorOption, error) {
-	typeHints, sizeHints, maxSizeHints, err := ssztypes.ParseTags(tag)
-	if err != nil {
-		return nil, err
-	}
-
-	var opts []codegen.CodeGeneratorOption
-	if len(typeHints) > 0 {
-		opts = append(opts, codegen.WithTypeHints(typeHints))
-	}
-
-	if len(sizeHints) > 0 {
-		opts = append(opts, codegen.WithSizeHints(sizeHints))
-	}
-
-	if len(maxSizeHints) > 0 {
-		opts = append(opts, codegen.WithMaxSizeHints(maxSizeHints))
-	}
-
-	return opts, nil
 }
 
 // writeOutputFiles writes the generated file set atomically: every file lands

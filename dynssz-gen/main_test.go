@@ -990,58 +990,6 @@ func TestRun_ShallowBuildGate(t *testing.T) {
 	}
 }
 
-// Annotate tag parsing tests
-
-func TestParseAnnotateTag_Empty(t *testing.T) {
-	opts, err := parseAnnotateTag("")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(opts) != 0 {
-		t.Fatalf("expected no options, got %d", len(opts))
-	}
-}
-
-func TestParseAnnotateTag_SszMax(t *testing.T) {
-	opts, err := parseAnnotateTag(`ssz-max:"4096"`)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(opts) != 1 {
-		t.Fatalf("expected 1 option (max size hints), got %d", len(opts))
-	}
-}
-
-func TestParseAnnotateTag_SszSize(t *testing.T) {
-	opts, err := parseAnnotateTag(`ssz-size:"32"`)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(opts) != 1 {
-		t.Fatalf("expected 1 option (size hints), got %d", len(opts))
-	}
-}
-
-func TestParseAnnotateTag_SszType(t *testing.T) {
-	opts, err := parseAnnotateTag(`ssz-type:"list"`)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(opts) != 1 {
-		t.Fatalf("expected 1 option (type hints), got %d", len(opts))
-	}
-}
-
-func TestParseAnnotateTag_Multiple(t *testing.T) {
-	opts, err := parseAnnotateTag(`ssz-max:"4096" dynssz-max:"MAX_BLOBS"`)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(opts) != 1 {
-		t.Fatalf("expected 1 option (max size hints with dynamic), got %d", len(opts))
-	}
-}
-
 // annotateCallTags tests
 
 // One go/packages load is cached per target: loading a fixture package
@@ -1167,13 +1115,6 @@ func TestFindAnnotateCall_InterpretedString(t *testing.T) {
 	tag := mergeAnnotateTags(annotateCallTags(pkg, lookupNamed(pkg, "InterpretedAnnotatedList")))
 	if tag != `ssz-max:"12"` {
 		t.Fatalf("expected tag from interpreted string, got: %q", tag)
-	}
-}
-
-func TestParseAnnotateTag_InvalidTag(t *testing.T) {
-	_, err := parseAnnotateTag(`ssz-size:"notanumber"`)
-	if err == nil {
-		t.Fatal("expected error for invalid tag")
 	}
 }
 
@@ -1509,7 +1450,7 @@ func TestRun_BadAnnotateTagInSource(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for bad annotate tag")
 	}
-	if !strings.Contains(err.Error(), "failed to parse Annotate tag") {
+	if !strings.Contains(err.Error(), "failed to parse ssz annotation") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
