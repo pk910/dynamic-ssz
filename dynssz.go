@@ -18,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/pk910/dynamic-ssz/hasher"
+	"github.com/pk910/dynamic-ssz/internal/malloc"
 	"github.com/pk910/dynamic-ssz/reflection"
 	"github.com/pk910/dynamic-ssz/ssztypes"
 	"github.com/pk910/dynamic-ssz/sszutils"
@@ -311,7 +312,7 @@ func (d *DynSsz) MarshalSSZ(source any, opts ...CallOption) ([]byte, error) {
 				if err := checkDelegatedSize(source, size); err != nil {
 					return nil, err
 				}
-				buf = make([]byte, 0, size)
+				buf = malloc.UnzeroedBytes(size)
 			} else {
 				buf = make([]byte, 0, 1024)
 			}
@@ -337,7 +338,7 @@ func (d *DynSsz) MarshalSSZ(source any, opts ...CallOption) ([]byte, error) {
 					if err := checkDelegatedSize(source, size); err != nil {
 						return nil, err
 					}
-					buf = make([]byte, 0, size)
+					buf = malloc.UnzeroedBytes(size)
 				} else {
 					buf = make([]byte, 0, 1024)
 				}
@@ -368,7 +369,7 @@ func (d *DynSsz) MarshalSSZ(source any, opts ...CallOption) ([]byte, error) {
 
 	// The type cache bounds every static size to the platform int at analysis
 	// and a delegated sizer speaks int, so the size fits here.
-	buf := make([]byte, 0, size)
+	buf := malloc.UnzeroedBytes(int(size))
 	encoder := d.acquireBufferEncoder(buf)
 	err = ctx.MarshalSSZ(sourceTypeDesc, sourceValue, encoder)
 	newBuf := encoder.GetBuffer()
@@ -483,7 +484,7 @@ func (d *DynSsz) MarshalSSZTo(source any, buf []byte, opts ...CallOption) ([]byt
 	}
 	needed := len(buf) + int(size)
 	if cap(buf) < needed {
-		grown := make([]byte, len(buf), needed)
+		grown := malloc.UnzeroedBytes(needed)[:len(buf)]
 		copy(grown, buf)
 		buf = grown
 	}
