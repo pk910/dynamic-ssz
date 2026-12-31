@@ -6,6 +6,7 @@ package sszutils
 
 import (
 	"encoding/binary"
+	"math"
 )
 
 // BufferDecoder is a seekable Decoder implementation backed by an in-memory
@@ -43,6 +44,11 @@ func (e *BufferDecoder) Reset(buffer []byte) {
 	e.bufferLen = len(buffer)
 	e.position = 0
 	e.malformed = false
+}
+
+// BufferSize returns math.MaxInt: the decoder holds its whole input.
+func (e *BufferDecoder) BufferSize() int {
+	return math.MaxInt
 }
 
 // Seekable returns true, indicating that BufferDecoder supports random-access

@@ -97,14 +97,16 @@ func validateEmittableGraph(root *ssztypes.TypeDescriptor, staticDelegation, dyn
 }
 
 // describeDescriptor returns a readable type name for error messages,
-// tolerating descriptors that carry only compile-time type information.
+// tolerating descriptors that carry only compile-time type information. A
+// named type is qualified by its package name, whichever front end described
+// it.
 func describeDescriptor(desc *ssztypes.TypeDescriptor) string {
 	if desc.Type != nil {
 		return desc.Type.String()
 	}
 	if desc.CodegenInfo != nil {
 		if info, ok := (*desc.CodegenInfo).(*CodegenInfo); ok && info.Type != nil {
-			return info.Type.String()
+			return types.TypeString(info.Type, (*types.Package).Name)
 		}
 	}
 	return "<unnamed>"

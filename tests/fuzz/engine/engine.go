@@ -32,6 +32,8 @@ type Stats struct {
 	HTRMismatches     atomic.Uint64
 	StreamMismatches  atomic.Uint64
 	UnmarshalDiffs    atomic.Uint64
+	TreeChecks        atomic.Uint64
+	TreeMismatches    atomic.Uint64
 	WalkerPrograms    atomic.Uint64
 	WalkerMismatches  atomic.Uint64
 	Successes         atomic.Uint64
@@ -170,6 +172,7 @@ func (e *Engine) fuzzValidInstance(entry corpus.TypeEntry, ds *dynssz.DynSsz) {
 
 	if e.oracles {
 		e.oracleChecks(entry, ds, instance)
+		e.compareTrees(entry, ds, instance)
 	}
 }
 
@@ -997,39 +1000,48 @@ func (e *Engine) marshalCodegen(ds *dynssz.DynSsz, source any) ([]byte, error) {
 
 // htrReflection computes hash tree root using only the reflection engine.
 func (e *Engine) htrReflection(ds *dynssz.DynSsz, source any) ([32]byte, error) {
-	sourceType := reflect.TypeOf(source)
-	sourceValue := reflect.ValueOf(source)
-
-	typeDesc, err := ds.GetTypeCache().GetTypeDescriptor(sourceType, nil, nil, nil)
-	if err != nil {
-		return [32]byte{}, fmt.Errorf("get type descriptor: %w", err)
-	}
-
-	ctx := reflection.NewReflectionCtx(ds, nil, false, true, true, 0)
-
 	hh := hasher.FastHasherPool.Get()
 	defer hasher.FastHasherPool.Put(hh)
 
-	if err := ctx.HashTreeRoot(typeDesc, sourceValue, hh); err != nil {
+	if err := e.walkReflection(ds, source, hh); err != nil {
 		return [32]byte{}, err
 	}
 
 	return hh.HashRoot()
 }
 
+// walkReflection walks source into hh with the reflection engine.
+func (e *Engine) walkReflection(ds *dynssz.DynSsz, source any, hh sszutils.HashWalker) error {
+	typeDesc, err := ds.GetTypeCache().GetTypeDescriptor(reflect.TypeOf(source), nil, nil, nil)
+	if err != nil {
+		return fmt.Errorf("get type descriptor: %w", err)
+	}
+
+	ctx := reflection.NewReflectionCtx(ds, nil, false, true, true, 0)
+
+	return ctx.HashTreeRoot(typeDesc, reflect.ValueOf(source), hh)
+}
+
 // htrCodegen computes hash tree root using the codegen-generated methods.
 func (e *Engine) htrCodegen(ds *dynssz.DynSsz, source any) ([32]byte, error) {
-	if h, ok := source.(sszutils.DynamicHashRoot); ok {
-		hh := hasher.FastHasherPool.Get()
-		defer hasher.FastHasherPool.Put(hh)
+	hh := hasher.FastHasherPool.Get()
+	defer hasher.FastHasherPool.Put(hh)
 
-		if err := h.HashTreeRootWithDyn(ds, hh); err != nil {
-			return [32]byte{}, err
-		}
-
-		return hh.HashRoot()
+	if err := e.walkCodegen(ds, source, hh); err != nil {
+		return [32]byte{}, err
 	}
-	return [32]byte{}, fmt.Errorf("type does not implement DynamicHashRoot")
+
+	return hh.HashRoot()
+}
+
+// walkCodegen walks source into hh with its generated methods.
+func (e *Engine) walkCodegen(ds *dynssz.DynSsz, source any, hh sszutils.HashWalker) error {
+	h, ok := source.(sszutils.DynamicHashRoot)
+	if !ok {
+		return fmt.Errorf("type does not implement DynamicHashRoot")
+	}
+
+	return h.HashTreeRootWithDyn(ds, hh)
 }
 
 type panicError struct {
@@ -1082,7 +1094,7 @@ func PrintStats(stats *Stats, elapsed time.Duration) {
 
 	fmt.Printf(
 		"\r[%s] iters: %d (%.0f/s) | valid: %d mutated: %d random: %d | "+
-			"ok: %d oracle: %d ref: %d/%d panic: %d marshal: %d size: %d htr: %d stream: %d unmarshal: %d walker: %d/%d | "+
+			"ok: %d oracle: %d ref: %d/%d panic: %d marshal: %d size: %d htr: %d stream: %d unmarshal: %d tree: %d/%d walker: %d/%d | "+
 			"mem: %s alloc, %s sys, %d gc",
 		elapsed.Truncate(time.Second),
 		iters, rate,
@@ -1099,6 +1111,8 @@ func PrintStats(stats *Stats, elapsed time.Duration) {
 		stats.HTRMismatches.Load(),
 		stats.StreamMismatches.Load(),
 		stats.UnmarshalDiffs.Load(),
+		stats.TreeMismatches.Load(),
+		stats.TreeChecks.Load(),
 		stats.WalkerMismatches.Load(),
 		stats.WalkerPrograms.Load(),
 		formatBytes(mem.Alloc),

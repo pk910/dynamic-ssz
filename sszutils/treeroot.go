@@ -51,7 +51,8 @@ func CalculateBitlistLimit(maxSize uint64) uint64 {
 // the list, its current number of items and the byte size of an item. A chunk
 // holds as many whole items as fit it, so the limit is
 // ceil(maxCapacity/floor(chunkSize/size)). For chunks of DefaultChunkSize
-// bytes it is the limit CalculateLimit computes.
+// bytes and an item size that divides the chunk size it is the limit
+// CalculateLimit computes.
 func PackedChunkLimit(chunkSize int, maxCapacity, numItems, size uint64) uint64 {
 	var limit uint64
 	if size != 0 {

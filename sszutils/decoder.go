@@ -39,7 +39,12 @@ package sszutils
 // for dynamic-ssz generated code and the library's own decoders, and its
 // method set may change between minor releases.
 type Decoder interface {
-	Seekable() bool   // can use DecodeOffsetAt() and SkipBytes()
+	Seekable() bool // can use DecodeOffsetAt() and SkipBytes()
+	// BufferSize returns the size of the buffer the decoder reads through: a
+	// region within it costs no memory beyond that buffer when it is read in
+	// one piece. A buffer decoder holds its whole input and reports
+	// math.MaxInt.
+	BufferSize() int
 	GetPosition() int // return current position
 	GetLength() int   // return remaining length (allowance inside an open region)
 

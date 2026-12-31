@@ -84,7 +84,7 @@ func opBytes(n int) []byte {
 	return b
 }
 
-// runProgram drives one walker. It keeps that walker's own scope indices, since
+// Run drives one walker. It keeps that walker's own scope indices, since
 // the two walkers number their scopes in their own way, and every reduction
 // closes the innermost scope the program opened. When check is non-nil it runs
 // after every op with that op's index. The root is one chunk of the walker.
@@ -200,7 +200,7 @@ func String(prog []Op) string {
 	return sb.String()
 }
 
-// generateProgram builds one program: an outer scope, a body of random calls
+// Generate builds one program: an outer scope, a body of random calls
 // with a shadow scope stack so reductions mostly close a scope that is open,
 // then the closing reductions. The body deliberately includes the sequences a
 // delegate that breaks its contract produces: raw appends that leave a partial
@@ -210,7 +210,7 @@ func Generate(rng *rand.Rand) []Op {
 	return prog
 }
 
-// generateProgramWithScopes also reports, for every prefix of the program, the
+// GenerateWithScopes also reports, for every prefix of the program, the
 // scopes still open after it, so a prefix can be closed and compared on its
 // own.
 func GenerateWithScopes(rng *rand.Rand) ([]Op, [][]sszutils.TreeType) {
@@ -328,7 +328,7 @@ func Sized(prog []Op, openAfter [][]sszutils.TreeType) []Op {
 	return sized
 }
 
-// closeScopes returns the reductions that close the given open scopes,
+// CloseScopes returns the reductions that close the given open scopes,
 // innermost first, so a prefix of a program can be finished and compared.
 func CloseScopes(open []sszutils.TreeType) []Op {
 	ops := make([]Op, 0, len(open))
@@ -354,7 +354,7 @@ func reduceFor(shape sszutils.TreeType, rng *rand.Rand) opKind {
 	return []opKind{opMerkleize, opMerkleizeWithMixin}[rng.Intn(2)]
 }
 
-// compareWalkers runs one program through both walkers twice: once comparing
+// Compare runs one program through both walkers twice: once comparing
 // the tail after every call, which forces the hasher to flush its deferred
 // reductions, and once without, which leaves the deferral path as callers see
 // it. Both runs must agree on the root, and a panic must happen in both or in

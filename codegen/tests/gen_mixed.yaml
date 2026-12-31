@@ -10,9 +10,16 @@ types:
   - name: MixedOpaqueHolder
   - name: MixedStatic
     without-dynamic-expressions: true
+  - name: MixedSpecList
+  - name: MixedSpecVector
+  - name: MixedStaticListHolder
+    without-dynamic-expressions: true
+  - name: MixedStaticVectorHolder
+    without-dynamic-expressions: true
   - name: MixedExt
     with-extended-types: true
   - name: MixedDynCustomHolder
+  - name: MixedStaticCustomHolder
   - name: MixedNegSizeHolder
   - name: BigVecFixed
   - name: DynVecElem
@@ -21,3 +28,4 @@ types:
     with-extended-types: true
   - name: BigIntSpecLimit
     with-extended-types: true
+  - name: SpecSizedChild

@@ -16,7 +16,7 @@ type slug_StaticStruct1 struct {
 	F2 []uint8 `ssz-size:"3"`
 }
 
-// FromHex returns the bytes represented by the hexadecimal string s.
+// fromHex returns the bytes represented by the hexadecimal string s.
 // s may be prefixed with "0x".
 func fromHex(s string) []byte {
 	if has0xPrefix(s) {

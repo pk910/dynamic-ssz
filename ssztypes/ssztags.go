@@ -256,8 +256,6 @@ func getSszTypeTag(field *reflect.StructField) ([]SszTypeHint, error) {
 //     'dynssz-size' annotations, suggesting a deviation from standard size expectations that might influence the encoding or decoding process.
 //   - bits: A boolean flag indicating whether the size is in bits rather than bytes.
 //   - expr: The dynamic expression used to calculate the size of the field, typically through 'dynssz-size' annotations.
-//
-
 type SszSizeHint struct {
 	Size    int64
 	Dynamic bool
@@ -472,34 +470,93 @@ func getSszSizeTag(ds sszutils.DynamicSpecs, field *reflect.StructField) ([]SszS
 	return sszSizes, nil
 }
 
-// SszMaxSizeHint encapsulates max size information for SSZ encoding and decoding, derived from 'ssz-max'/'ssz-bitmax' and 'dynssz-max'/'dynssz-bitmax' tag annotations.
-// It provides detailed insights into the max size attributes of fields or types, particularly noting whether max sizes are fixed or dynamic,
-// and if special specification values are applied, differing from default assumptions.
+// SszMaxSizeHint is the limit one dimension of a type states through the
+// 'ssz-max' and 'dynssz-max' tag annotations.
 //
 // Fields:
-//   - size: A uint64 value indicating the statically annotated max size of the type or field, as specified by 'ssz-max'/'ssz-bitmax' tag annotations.
-//     For dynamic fields, where the max size may vary depending on the instance of the data, this field is set to 0, and the dynamic flag
-//     is used to indicate its dynamic nature.
-//   - dynamic: A boolean flag indicating whether the field's max size is dynamic, set to true for fields whose max size can change or is not fixed
-//     at compile time. This determination is based on the presence of 'dynssz-max'/'dynssz-bitmax' annotations or the inherent variability of the type.
-//   - custom: A boolean indicating whether a non-default specification value has been applied to the type or field, typically through
-//     'dynssz-max'/'dynssz-bitmax' annotations, suggesting a deviation from standard max size expectations that might influence the encoding or decoding process.
-//   - expr: The dynamic expression used to calculate the max size of the field, typically through 'dynssz-max'/'dynssz-bitmax' annotations.
+//   - Size: the limit, from 'ssz-max' or from the spec value a 'dynssz-max'
+//     expression resolves to.
+//   - NoValue: the dimension states no limit ('ssz-max:"?"').
+//   - Custom: a 'dynssz-max' expression resolved to a value the 'ssz-max' tag
+//     does not state.
+//   - Expr: the 'dynssz-max' expression of the dimension, if any.
+//   - Empty: the dimension states a limit of zero ('ssz-max:"empty"').
 type SszMaxSizeHint struct {
 	Size    uint64
 	NoValue bool
 	Custom  bool
 	Expr    string
+	Empty   bool // An explicit zero limit from ssz-max:"empty".
 }
 
-// getSszMaxSizeTag parses the 'ssz-max'/'ssz-bitmax' and 'dynssz-max'/'dynssz-bitmax' tag annotations from a struct field and returns
+// parseStaticMaxHint reads one dimension of an ssz-max tag: a number, "?" for
+// a dimension that states no limit, or "empty" for a limit of zero.
+func parseStaticMaxHint(value string) (SszMaxSizeHint, error) {
+	value = strings.TrimSpace(value)
+	switch value {
+	case "?":
+		return SszMaxSizeHint{NoValue: true}, nil
+	case "empty":
+		return SszMaxSizeHint{Empty: true}, nil
+	default:
+		size, err := strconv.ParseUint(value, 10, 64)
+		return SszMaxSizeHint{Size: size}, err
+	}
+}
+
+// ValidateEmptyMax checks that every ssz-max:"empty" reaches a list or bitlist
+// dimension. A limit of zero on any other type has nothing to bound, and
+// accepting it would drop the constraint. It is shared by the reflection type
+// cache and the code generator's parser so both read the same tags the same
+// way.
+//
+// Only the dimension being built is settled here: a type that has an element
+// leaves the following dimensions to the element's own descriptor.
+func ValidateEmptyMax(typ SszType, sizeHints []SszSizeHint, maxSizeHints []SszMaxSizeHint) error {
+	if len(maxSizeHints) == 0 {
+		return nil
+	}
+	switch typ {
+	case SszOptionalListType:
+		// The pointer's element receives all size and max hints.
+		return nil
+	case SszListType, SszProgressiveListType, SszBitlistType, SszProgressiveBitlistType:
+		if typ == SszBitlistType || typ == SszProgressiveBitlistType {
+			for _, hint := range maxSizeHints[1:] {
+				if hint.Empty {
+					return sszutils.NewSszError(sszutils.ErrInvalidTag, `ssz-max:"empty" cannot apply beyond the bitlist dimension`)
+				}
+			}
+		}
+		if !maxSizeHints[0].Empty {
+			return nil
+		}
+		if len(sizeHints) > 0 && sizeHints[0] != (SszSizeHint{Dynamic: true}) {
+			return sszutils.NewSszError(sszutils.ErrInvalidTag, `ssz-max:"empty" cannot be combined with a concrete size in the same dimension`)
+		}
+		return nil
+	case SszVectorType, SszBitvectorType, SszOptionalType:
+		// The element will validate the remaining dimensions.
+		maxSizeHints = maxSizeHints[:1]
+	default:
+		// No other type has a capacity or an element to pass a limit on to.
+	}
+	for _, hint := range maxSizeHints {
+		if hint.Empty {
+			return sszutils.NewSszError(sszutils.ErrInvalidTag, `ssz-max:"empty" only applies to lists and bitlists`)
+		}
+	}
+	return nil
+}
+
+// getSszMaxSizeTag parses the 'ssz-max' and 'dynssz-max' tag annotations from a struct field and returns
 // max size hints based on these annotations. This function is integral for understanding the expected max size constraints of fields,
 // particularly when dealing with slices or arrays that may have fixed or dynamic lengths specified through these tags.
 //
 // Parameters:
 //   - ds: The dynamic specs to use for resolving spec values.
-//   - field: A pointer to the reflect.StructField being examined. The field's tags are inspected to extract 'ssz-max'/'ssz-bitmax'
-//     and 'dynssz-max'/'dynssz-bitmax' annotations, which provide crucial max size information for encoding or decoding processes.
+//   - field: A pointer to the reflect.StructField being examined. The field's tags are inspected to extract 'ssz-max'
+//     and 'dynssz-max' annotations, which provide crucial max size information for encoding or decoding processes.
 //
 // Returns:
 //   - A slice of SszMaxSizeHint, which are derived from the parsed tag annotations. These hints inform the marshalling
@@ -514,26 +571,20 @@ func getSszMaxSizeTag(ds sszutils.DynamicSpecs, field *reflect.StructField) ([]S
 	// parse `ssz-max` first, these are the default values used by fastssz
 	if fieldSszMaxStr, fieldHasSszMax := field.Tag.Lookup("ssz-max"); fieldHasSszMax {
 		for _, sszSizeStr := range strings.Split(fieldSszMaxStr, ",") {
-			sszSizeStr = strings.TrimSpace(sszSizeStr)
-			sszMaxSize := SszMaxSizeHint{}
-
-			if sszSizeStr == "?" {
-				sszMaxSize.NoValue = true
-			} else {
-				sszSizeInt, err := strconv.ParseUint(sszSizeStr, 10, 64)
-				if err != nil {
-					return sszMaxSizes, sszutils.NewSszErrorf(sszutils.ErrInvalidTag, "error parsing ssz-max tag for '%v' field: %v", field.Name, err)
-				}
-				sszMaxSize.Size = sszSizeInt
+			hint, err := parseStaticMaxHint(sszSizeStr)
+			if err != nil {
+				return sszMaxSizes, sszutils.NewSszErrorf(sszutils.ErrInvalidTag, "error parsing ssz-max tag for '%v' field: %v", field.Name, err)
 			}
-
-			sszMaxSizes = append(sszMaxSizes, sszMaxSize)
+			sszMaxSizes = append(sszMaxSizes, hint)
 		}
 	}
 
 	fieldDynSszMaxStr, fieldHasDynSszMax := field.Tag.Lookup("dynssz-max")
 	if fieldHasDynSszMax {
 		for i, sszMaxSizeStr := range strings.Split(fieldDynSszMaxStr, ",") {
+			if i < len(sszMaxSizes) && sszMaxSizes[i].Empty {
+				return sszMaxSizes, sszutils.NewSszErrorf(sszutils.ErrInvalidTag, `ssz-max:"empty" cannot be combined with dynssz-max for field %q dimension %d`, field.Name, i)
+			}
 			sszMaxSizeStr = strings.TrimSpace(sszMaxSizeStr)
 			sszMaxSize := SszMaxSizeHint{}
 			isExpr := false
@@ -877,20 +928,10 @@ func ParseTags(tag string) (typeHints []SszTypeHint, sizeHints []SszSizeHint, ma
 	// Parse max size hints
 	if sszMax, ok := structTag.Lookup("ssz-max"); ok {
 		for _, maxStr := range strings.Split(sszMax, ",") {
-			maxStr = strings.TrimSpace(maxStr)
-			hint := SszMaxSizeHint{}
-
-			if maxStr == "?" {
-				hint.NoValue = true
-			} else {
-				maxInt, parseErr := strconv.ParseUint(maxStr, 10, 64)
-				if parseErr != nil {
-					return nil, nil, nil, fmt.Errorf("error parsing ssz-max tag: %v", parseErr)
-				}
-
-				hint.Size = maxInt
+			hint, err := parseStaticMaxHint(maxStr)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("error parsing ssz-max tag: %v", err)
 			}
-
 			maxSizeHints = append(maxSizeHints, hint)
 		}
 	}
@@ -903,6 +944,9 @@ func ParseTags(tag string) (typeHints []SszTypeHint, sizeHints []SszSizeHint, ma
 			sszMaxSize := SszMaxSizeHint{}
 			isExpr := false
 
+			if i < len(maxSizeHints) && maxSizeHints[i].Empty {
+				return nil, nil, nil, fmt.Errorf(`ssz-max:"empty" cannot be combined with dynssz-max at dimension %d`, i)
+			}
 			// See getSszMaxSizeTag: the placeholder has to line up in both tags.
 			if i < len(maxSizeHints) && maxSizeHints[i].NoValue != (sszMaxSizeStr == "?") {
 				return nil, nil, nil, fmt.Errorf("conflicting max tags for dimension %d: %s", i, placeholderMismatch("ssz-max", "dynssz-max", maxSizeHints[i].NoValue))

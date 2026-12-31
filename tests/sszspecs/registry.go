@@ -15,10 +15,6 @@ import "reflect"
 // type that declaration names. The generated files fill it.
 var vectorTypes = map[string]func() any{}
 
-// unsupportedTypes maps a descriptor key to why the library has no spelling
-// for that legal declaration.
-var unsupportedTypes = map[string]string{}
-
 // illegalTypes maps the id of an illegal-declaration case to the Go type
 // that spells the declaration.
 var illegalTypes = map[string]reflect.Type{}

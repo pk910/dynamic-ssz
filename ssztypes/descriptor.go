@@ -82,6 +82,27 @@ const SszCompatFlagFastsszSurface = SszCompatFlagFastsszValueMarshaler | SszComp
 const SszCompatFlagDynamicMethods = SszCompatFlagDynamicMarshaler | SszCompatFlagDynamicUnmarshaler |
 	SszCompatFlagDynamicSizer | SszCompatFlagDynamicHashRoot | SszCompatFlagDynamicEncoder | SszCompatFlagDynamicDecoder
 
+// SszCompatFlagDelegateMethods is every method, static or spec-aware, that
+// serves an SSZ operation for a type's own value. A custom type carries at
+// least one of them.
+const SszCompatFlagDelegateMethods = SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot |
+	SszCompatFlagFastsszHashRootWith | SszCompatFlagDynamicMethods
+
+// SszCompatFlagDynamicViewMethods is every method that serves an SSZ operation
+// for a type's value under a view. A custom type described under a view
+// carries at least one of them.
+const SszCompatFlagDynamicViewMethods = SszCompatFlagDynamicViewMarshaler | SszCompatFlagDynamicViewUnmarshaler |
+	SszCompatFlagDynamicViewSizer | SszCompatFlagDynamicViewHashRoot | SszCompatFlagDynamicViewEncoder | SszCompatFlagDynamicViewDecoder
+
+// StreamBufferLimit is the default size of the buffer a stream encoder or
+// decoder keeps. A streaming operation handles a value within the buffer of
+// its encoder or decoder through the type's static buffer method when the
+// type also has a streaming method, since that costs no memory beyond the
+// buffer; a larger value is streamed, so it is never held in memory whole. A
+// fixed size within this default is settled without asking for the buffer
+// size.
+const StreamBufferLimit = sszutils.DefaultStreamEncoderBufSize
+
 // GoTypeFlag is a bitmask indicating Go-specific type properties that affect
 // SSZ encoding behavior.
 type GoTypeFlag uint8

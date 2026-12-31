@@ -53,9 +53,12 @@ type sizeContext struct {
 	// where the body runs inside a depth-carrying method and can pass the depth
 	// on to a cyclic child.
 	depthAware bool
+	// operation names the method this size code is generated for, which a
+	// refusal reports: the sizer, or the encoder whose size closures it fills.
+	operation string
 }
 
-func newSizeContext(typePrinter *TypePrinter, options *CodeGeneratorOptions, set *specSetGenerator) *sizeContext {
+func newSizeContext(typePrinter *TypePrinter, options *CodeGeneratorOptions, set *specSetGenerator, operation string) *sizeContext {
 	codeBuf := strings.Builder{}
 	var ctx *sizeContext
 	ctx = &sizeContext{
@@ -67,6 +70,7 @@ func newSizeContext(typePrinter *TypePrinter, options *CodeGeneratorOptions, set
 		options:      options,
 		exprVars:     newExprVarGenerator("expr", set),
 		useTypeFnMap: make(map[*ssztypes.TypeDescriptor]*sizeFnPtr),
+		operation:    operation,
 	}
 	ctx.exprVars.retVars = "-1"
 	ctx.staticSizeVars = newStaticSizeVarGenerator(typePrinter, options, ctx.exprVars)
@@ -109,7 +113,7 @@ func (s *sizeFnPtr) getFnCall(varName string) string {
 // Returns:
 //   - error: An error if code generation fails
 func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Builder, typePrinter *TypePrinter, viewName string, options *CodeGeneratorOptions, set *specSetGenerator) error {
-	ctx := newSizeContext(typePrinter, options, set)
+	ctx := newSizeContext(typePrinter, options, set, "sizer")
 	ctx.recursion = newRecursionBound(rootTypeDesc, options)
 	ctx.depthAware = ctx.recursion.threads(rootTypeDesc)
 
@@ -141,7 +145,8 @@ func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Bu
 		if !ctx.usedDynSpecs {
 			appendCode(codeBuilder, 0, "// SizeSSZ returns the SSZ encoded size of the %s.\n", typeName)
 			emitMethodHeader(codeBuilder, ctx.recursion, rootTypeDesc, typeName, "SizeSSZ", "", "", "int", "0", false)
-			if rootTypeDesc.Size > 0 {
+			// The described size leaves out a width that only a sizer states.
+			if rootTypeDesc.Size > 0 && rootTypeDesc.SszTypeFlags&ssztypes.SszTypeFlagSizerWidth == 0 {
 				// A size past the target's int range cannot be produced there;
 				// the size path has no error channel, so it refuses with -1.
 				platformGuard(func(indent int, code string, args ...any) {
@@ -310,6 +315,18 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 		return nil
 	}
 
+	// create temporary instance for nil pointers: a method called below may read its receiver
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 && desc.SszType != ssztypes.SszOptionalType && desc.SszType != ssztypes.SszOptionalListType {
+		if len(varName) > 1 {
+			// Localize into a fresh name; a literal "t" would collide with a size
+			// closure's own "t" parameter (e.g. a wrapper of a pointer type).
+			local := localizedVarName(varName, indent)
+			ctx.appendCode(indent, "%s := %s\n", local, varName)
+			varName = local
+		}
+		ctx.appendCode(indent, "if %s == nil {\n\t%s = new(%s)\n}\n", varName, varName, ctx.typePrinter.InnerTypeString(desc))
+	}
+
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
 	if !isRoot && isView {
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0 {
@@ -347,11 +364,14 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 			// otherwise through its static one. A static build's streaming
 			// encoder writes it through its spec-aware encoder and sizes it
 			// to match.
-			useFastSsz = desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer == 0 || (staticBuild && isFastsszSizer && !streamCustomSizer)
+			useFastSsz = isFastsszSizer && (desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer == 0 || (staticBuild && !streamCustomSizer))
 		}
 
 		if staticBuild && !streamCustomSizer {
 			if useFastSsz {
+				if !ctx.options.WithoutDynamicExpressions {
+					appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "sizer", func(string) string { return "return -1" })
+				}
 				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
 				ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(%s)", varName, fn, strings.TrimPrefix(arg, ", ")))
 				return nil
@@ -371,6 +391,9 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 			// spec set, and a parent of such children keeps a static sizer of
 			// its own; any other child is sized with the spec set.
 			if useFastSsz {
+				if !ctx.options.WithoutDynamicExpressions {
+					appendCustomStaticGuard(ctx.appendCode, indent, desc, ctx.exprVars, "sizer", func(string) string { return "return -1" })
+				}
 				fn, arg := descendCall(ctx.depthAware, ctx.recursion, desc, "SizeSSZ")
 				ctx.appendDelegatedSize(indent, sizeVar, fmt.Sprintf("%s.%s(%s)", varName, fn, strings.TrimPrefix(arg, ", ")))
 				return nil
@@ -383,18 +406,6 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 				return nil
 			}
 		}
-	}
-
-	// create temporary instance for nil pointers
-	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 && desc.SszType != ssztypes.SszOptionalType && desc.SszType != ssztypes.SszOptionalListType {
-		if len(varName) > 1 {
-			// Localize into a fresh name; a literal "t" would collide with a size
-			// closure's own "t" parameter (e.g. a wrapper of a pointer type).
-			local := localizedVarName(varName, indent)
-			ctx.appendCode(indent, "%s := %s\n", local, varName)
-			varName = local
-		}
-		ctx.appendCode(indent, "if %s == nil {\n\t%s = new(%s)\n}\n", varName, varName, ctx.typePrinter.InnerTypeString(desc))
 	}
 
 	// A cycle member reached without delegation is inlined here, so the level
@@ -440,7 +451,7 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 		return ctx.sizeUnion(desc, varName, sizeVar, indent)
 
 	case ssztypes.SszCustomType:
-		ctx.appendCode(indent, "// Custom type - size unknown\n")
+		return errCustomMethod(ctx.typePrinter, desc, ctx.operation, "sizer")
 
 	// extended types
 	case ssztypes.SszInt8Type:
@@ -668,14 +679,17 @@ func (ctx *sizeContext) sizeVector(desc *ssztypes.TypeDescriptor, varName, sizeV
 			// Add size for zero-padding. The padding item is a zero value of the
 			// element's own Go type (a nil pointer for pointer elements, which
 			// the element sizer handles); a composite literal would be invalid
-			// for non-composite pointees such as *string.
+			// for non-composite pointees such as *string. It is sized in a block of
+			// its own: an item that is a vector declares a vlen there.
 			ctx.appendCode(indent, "if vlen < %s {\n", limitVar)
 			ctx.appendCode(indent, "\tvar zeroItem %s\n", ctx.typePrinter.TypeString(desc.ElemDesc))
 			innerSizeVar := ctx.getSizeVar()
 			ctx.appendCode(indent, "\tvar %s int64\n", innerSizeVar)
-			if err := ctx.sizeType(desc.ElemDesc, "zeroItem", innerSizeVar, indent+1, false); err != nil {
+			ctx.appendCode(indent, "\t{\n")
+			if err := ctx.sizeType(desc.ElemDesc, "zeroItem", innerSizeVar, indent+2, false); err != nil {
 				return err
 			}
+			ctx.appendCode(indent, "\t}\n")
 			ctx.appendCode(indent, "\t%s += %s * int64(%s - vlen)\n", sizeVar, innerSizeVar, limitVar)
 			ctx.appendCode(indent, "}\n")
 		}

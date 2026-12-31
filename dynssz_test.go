@@ -7635,7 +7635,8 @@ func TestMarshalWriterOffsetOverflow(t *testing.T) {
 // offset range without the memory cost.
 type inflatingEncoder struct{ pos int }
 
-func (e *inflatingEncoder) Seekable() bool { return true }
+func (e *inflatingEncoder) Seekable() bool  { return true }
+func (e *inflatingEncoder) BufferSize() int { return math.MaxInt }
 func (e *inflatingEncoder) GetPosition() int {
 	e.pos += 1 << 30
 	return e.pos

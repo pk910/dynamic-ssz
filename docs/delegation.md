@@ -37,33 +37,27 @@ child depends on the spec. Under that condition the static method produces
 the same bytes and root as the dynamic one and skips the spec argument, so it
 is preferred on every path. A static method baked its tags into its output and
 enforces them when it encodes, decodes and hashes, so a child whose size or
-limit depends on the spec is reached through a spec-aware surface, with the
-limitation described below. The two engines decide this
-differently: the reflection engine resolves the spec values and only counts
-one that differs from the static tag (`HasDynamicSize`, `HasDynamicMax`),
-while generated code, which sees no spec values, counts every expression
-(`HasSizeExpr`, `HasMaxExpr`).
+limit depends on the spec is reached through a spec-aware surface. The two
+engines decide this differently: the reflection engine resolves the spec
+values and only counts one that differs from the static tag
+(`HasDynamicSize`, `HasDynamicMax`), while generated code, which sees no spec
+values, counts every expression (`HasSizeExpr`, `HasMaxExpr`).
 
-**Known limitation.** A type generated with `-without-dynamic-expressions`
-must not contain a type that is generated without that flag and uses spec
-expressions (`dynssz-size`, `dynssz-max`, `dynssz-bitsize`). The outer type is
-then always served by its static methods, which use the static tag values for
-the inner type even when the spec values differ. The same applies to a
-hand-written type with fastssz-style methods only.
+A child that serves every operation through its dynamic methods and declares
+`ssz-static` is described without its fields, so the reflection engine does
+not see what it takes from the spec. Such a child counts as depending on the
+spec, and a type that holds it is not served by its static methods: the engine
+walks that type and reaches the child through its dynamic methods. This is
+what happens to a type generated with `-without-dynamic-expressions`, or a
+hand-written type with fastssz-style methods only, that holds a type generated
+without that flag.
 
-Example: `Outer` is generated with `-without-dynamic-expressions` and holds
-`Inner`, generated without it, where `Inner` has a list tagged
-`ssz-max:"16" dynssz-max:"MAX_ITEMS"`. With `MAX_ITEMS` set to 4, `Outer`
-still encodes, decodes and hashes with a limit of 16.
-
-These combinations work with any spec values:
-
-| Outer type | Inner type | Result |
+| Outer type | Inner type | Outer type is served by |
 |---|---|---|
-| with the flag | with the flag | correct |
-| without the flag | with the flag | correct |
-| without the flag | without the flag | correct |
-| with the flag | without the flag, uses spec expressions | static tag values are used |
+| with the flag | with the flag | its static methods, unless a spec value below it differs from its tag |
+| without the flag | with the flag | its dynamic methods |
+| without the flag | without the flag | its dynamic methods |
+| with the flag | without the flag | the reflection walk |
 
 ## The order per handler
 
@@ -71,14 +65,25 @@ These combinations work with any spec values:
 |---|---|
 | dynamic buffer marshal and unmarshal | static, then dynamic, then streaming through a buffer encoder or decoder |
 | dynamic buffer size and hash | static, then dynamic |
-| streaming marshal and unmarshal | static through the buffer, then streaming, then dynamic through the buffer |
+| streaming marshal and unmarshal | static through the buffer for a small child, streaming for a larger one; without a streaming method static through the buffer, then dynamic through the buffer |
 | static buffer methods | static, otherwise the child is inlined |
-| static build's streaming methods | static through the buffer, then streaming, otherwise the child is inlined |
+| static build's streaming methods | static through the buffer for a small child, streaming for a larger one; without a streaming method static through the buffer, otherwise the child is inlined |
 | view | the child's view method; a missing one is `ErrNotImplemented` in generated code and a reflection walk of the view schema in the engine |
 
 "Through the buffer" means the child's whole region is read from the stream
 into the decoder buffer, or written to the encoder's scratch buffer, and the
-child's buffer method runs on it.
+child's buffer method runs on it. That holds the child in memory whole, so a
+child with a streaming method takes the buffer method only when it fits the
+buffer the stream encoder or decoder keeps anyway: 2048 bytes by default
+(`ssztypes.StreamBufferLimit`), or the size set with
+`WithStreamWriterBufferSize` and `WithStreamReaderBufferSize`. A fixed size
+within the default is settled when the code is generated. Any other size is
+compared with the buffer size when the code runs: the encoder asks the
+child's static sizer, the decoder reads the length of the child's region,
+and a region of unknown length is streamed. A streaming method that works on
+a buffer takes the static method whatever the size. The reflection engine
+applies the same order when it writes to or reads from a stream, and the
+dynamic buffer order when it works on a buffer.
 
 Generated hash code takes the static surface of a child through
 `HashTreeRootWith(hh)`, which hashes into the walker. A method over a walker
@@ -144,12 +149,40 @@ they take no spec set, so they reach a custom type through its static surface,
 also when it carries both, and fail when it has none. Its streaming methods
 carry the spec set and follow the rule above.
 
+A custom type need not serve every operation. An operation it has no method
+for fails with `ErrMissingInterface` where it reaches the value, and the
+generator refuses to generate a method that would reach it there. A type that
+is only ever hashed carries a hasher alone, and the types that hold it are
+generated with `skip-marshal`, `skip-unmarshal` and `skip-size`, and with
+`skip-encoder` and `skip-decoder` where streaming is on. Marshaling a
+variable-size custom type takes its sizer as well as its marshaler: the
+reflection engine sizes a value before it marshals it, and the generator
+refuses a marshaler that would reach such a type without a sizer. A custom
+type with no method for any operation is refused when it is described.
+
+Under a view whose schema declares another type for it, a custom type is
+reached through its view methods only, whatever it serves without a view, and
+the same rules hold for those: it carries at least one, and an operation it
+has no view method for fails or is refused.
+
+A static method baked its size and limit tags in. Where the spec resolves one
+of them differently, neither engine calls it, and the operation it would have
+served fails with `ErrMissingInterface` like one the type has no method for:
+the reflection engine leaves the method out when it describes the type, and
+generated code compares the resolved value with the declared one ahead of the
+call. A generated sizer has no error to return and reports no size instead.
+Code generated without dynamic expressions takes no spec set outside its
+streaming methods, bakes the declared values in as the static method did, and
+calls it.
+
 A custom type is static with a literal `ssz-size`, with a spec expression, or
 when its annotation declares `ssz-static:"true"`. A width that is not a
 literal is read from the type's sizer on a zero value: by the reflection
 engine when it describes the type, by generated code where it needs the
-width. A static type's size does not depend on its value, so its sizer must
-not either. Such a width never packs.
+width. Under a view that sizer is the view sizer. A static sizer is not asked
+where the spec resolves a size or limit it declares differently. A static
+type's size does not depend on its value, so its sizer must not either. Such
+a width never packs.
 
 The sizer may call back into the instance it is given for other types, the
 way a wrapper sizes its payload with `ds.SizeSSZ(&inner)`: the reflection
