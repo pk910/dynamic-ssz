@@ -17,6 +17,7 @@ const (
 	IssueMarshalMismatch   IssueType = "marshal-mismatch"
 	IssueSizeMismatch      IssueType = "size-mismatch"
 	IssueHTRMismatch       IssueType = "htr-mismatch"
+	IssueTreeMismatch      IssueType = "tree-mismatch"
 	IssueStreamMismatch    IssueType = "stream-mismatch"
 	IssueUnmarshalDiff     IssueType = "unmarshal-diff"
 	IssueReferenceMismatch IssueType = "reference-mismatch"
