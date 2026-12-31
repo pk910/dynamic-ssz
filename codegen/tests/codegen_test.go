@@ -8136,3 +8136,157 @@ func TestEmptyMaxNestedLists(t *testing.T) {
 		})
 	}
 }
+
+// A vector of vectors of dynamic items is padded with empty rows, which its
+// size counts as the encoding writes them.
+func TestShortVectorOfVectors(t *testing.T) {
+	value := &ShortVectorHolder{Rows: ShortVectorRows{Rows: [][][]byte{{{1}, {2}}}}, Tail: []byte{0xaa}}
+	if _, generated := any(value).(sszutils.DynamicSizer); !generated {
+		t.Skip("no generated code present")
+	}
+	wire := []byte{
+		8, 0, 0, 0, 38, 0, 0, 0, // Rows and Tail
+		4, 0, 0, 0, // Rows.Rows
+		8, 0, 0, 0, 18, 0, 0, 0, // the two rows
+		8, 0, 0, 0, 9, 0, 0, 0, 1, 2, // the given row
+		8, 0, 0, 0, 8, 0, 0, 0, // the padded row
+		0xaa,
+	}
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+}
+
+// A list whose items are a byte list with generated methods is sized through
+// them: its description stops at the item.
+func TestListOfGeneratedByteLists(t *testing.T) {
+	value := &struct {
+		Items []AnnotatedByteList `ssz-max:"4"`
+	}{Items: []AnnotatedByteList{{1, 2}, {3}}}
+	wire := []byte{4, 0, 0, 0, 8, 0, 0, 0, 10, 0, 0, 0, 1, 2, 3}
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+}
+
+// checkSizing compares the size, the encoding and the stream of a value with
+// its expected encoding, and decodes it again.
+func checkSizing(t *testing.T, value, target any, wire []byte) {
+	t.Helper()
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+	if err := ds.UnmarshalSSZ(target, wire); err != nil {
+		t.Errorf("decode: %v", err)
+	} else if got, err := ds.MarshalSSZ(target); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding of the decoded value = %x, %v; want %x", got, err, wire)
+	}
+}
+
+// The width of a custom type that only its sizer states is part of the size of
+// every type that holds it.
+func TestSizerWidthInHolder(t *testing.T) {
+	item := SizerWidthItem{N: 1, C: SizerWidthCustom{B: [6]byte{1, 2, 3, 4, 5, 6}}}
+	itemWire := []byte{1, 0, 1, 2, 3, 4, 5, 6}
+	t.Run("Item", func(t *testing.T) { checkSizing(t, &item, &SizerWidthItem{}, itemWire) })
+
+	listWire := append([]byte{8, 0, 0, 0, 24, 0, 0, 0}, append(append(append([]byte{}, itemWire...), itemWire...), 0xaa)...)
+	items := []SizerWidthItem{item, item}
+	t.Run("Generated", func(t *testing.T) {
+		checkSizing(t, &SizerWidthList{Items: items, Tail: []byte{0xaa}}, &SizerWidthList{}, listWire)
+	})
+	type plainList struct {
+		Items []SizerWidthItem `ssz-max:"8"`
+		Tail  []byte           `ssz-max:"8"`
+	}
+	t.Run("Reflection", func(t *testing.T) {
+		checkSizing(t, &plainList{Items: items, Tail: []byte{0xaa}}, &plainList{}, listWire)
+	})
+}
+
+// A nil child is encoded as its zero value, which the size has to count without
+// asking a nil pointer.
+func TestNilStaticChildSize(t *testing.T) {
+	wire := []byte{1, 0, 10, 0, 0, 0, 14, 0, 0, 0, 4, 0, 0, 0, 0xaa}
+	checkSizing(t, &NilStaticChildHolder{N: 1, D: []byte{0xaa}}, &NilStaticChildHolder{}, wire)
+}
+
+// A view of a named list or vector takes its limit or length from the
+// annotation of the view type, not from the one of the data type.
+func TestViewDeclaresLimit(t *testing.T) {
+	generated := dynssz.NewDynSsz(nil)
+	reflection := dynssz.NewDynSsz(nil, dynssz.WithNoDelegation())
+	if _, ok := any(new(ViewLimit_List)).(sszutils.DynamicViewHashRoot); !ok {
+		t.Skip("no generated code present")
+	}
+
+	list, listView := &ViewLimit_List{1, 2}, &ViewLimit_ListView{1, 2}
+	want, err := reflection.HashTreeRoot(listView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec := &ViewLimit_Vec{1}
+	for name, ds := range map[string]*dynssz.DynSsz{"generated": generated, "reflection": reflection} {
+		view := dynssz.WithViewDescriptor((*ViewLimit_ListView)(nil))
+		if got, err := ds.HashTreeRoot(list, view); err != nil || got != want {
+			t.Errorf("%s: root = %x, %v; want %x", name, got, err, want)
+		}
+		if _, err := ds.MarshalSSZ(&ViewLimit_List{1, 2, 3, 4, 5}, view); err == nil {
+			t.Errorf("%s: a list over the limit of the view was accepted", name)
+		}
+		got, err := ds.MarshalSSZ(vec, dynssz.WithViewDescriptor((*ViewLimit_VecView)(nil)))
+		if wire := []byte{1, 0, 0, 0, 0, 0, 0, 0}; err != nil || !bytes.Equal(got, wire) {
+			t.Errorf("%s: encoding = %x, %v; want %x", name, got, err, wire)
+		}
+	}
+}
+
+// The generated view of a holder reads a child that is only walked from a stream
+// as it reads it from a buffer.
+func TestViewWalksSpecSizedChild(t *testing.T) {
+	view := dynssz.WithViewDescriptor((*SpecSizedHolder_View)(nil))
+	wire := []byte{1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0}
+	want := SpecSizedHolder{
+		C: SpecSizedChild{A: 8, B: []uint16{5, 6, 7}},
+		P: &SpecSizedChild{A: 4, B: []uint16{1, 2, 3}},
+	}
+	ds := dynssz.NewDynSsz(map[string]any{"SPEC_SIZED_CHILD": uint64(3)})
+	for name, decode := range map[string]func(*SpecSizedHolder) error{
+		"buffer": func(v *SpecSizedHolder) error { return ds.UnmarshalSSZ(v, wire, view) },
+		"stream": func(v *SpecSizedHolder) error {
+			return ds.UnmarshalSSZReader(v, bytes.NewReader(wire), len(wire), view)
+		},
+	} {
+		var got SpecSizedHolder
+		if err := decode(&got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: decoded %+v, %v; want %+v", name, got, err, want)
+		}
+	}
+	if got, err := ds.MarshalSSZ(&want, view); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+}

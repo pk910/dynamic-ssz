@@ -7061,3 +7061,116 @@ var HashAnnotated_Payload = HashAnnotated{
 	B:     []uint16{1, 2, 3},
 	Inner: HashAnnotatedInner{X: 9, Y: [48]byte{1, 2, 3}},
 }
+
+// ShortVectorRows holds a vector of vectors of byte lists, which may be given
+// with fewer rows than it encodes.
+type ShortVectorRows struct {
+	Rows [][][]byte `ssz-size:"2,2" ssz-max:"?,?,8"`
+}
+
+// ShortVectorHolder writes an offset behind the size of a ShortVectorRows.
+type ShortVectorHolder struct {
+	Rows ShortVectorRows
+	Tail []byte `ssz-max:"8"`
+}
+
+// SizerWidthCustom is a custom type whose fixed width only its sizer states.
+type SizerWidthCustom struct{ B [6]byte }
+
+var _ = sszutils.Annotate[SizerWidthCustom](`ssz-type:"custom" ssz-static:"true"`)
+
+func (c *SizerWidthCustom) SizeSSZ() int { return len(c.B) }
+
+func (c *SizerWidthCustom) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return append(buf, c.B[:]...), nil
+}
+
+func (c *SizerWidthCustom) UnmarshalSSZ(buf []byte) error {
+	if len(buf) != len(c.B) {
+		return sszutils.ErrUnexpectedEOF
+	}
+	copy(c.B[:], buf)
+	return nil
+}
+
+func (c *SizerWidthCustom) HashTreeRoot() (root [32]byte, err error) {
+	copy(root[:], c.B[:])
+	return root, nil
+}
+
+// SizerWidthItem adds a field to the width of a SizerWidthCustom, and
+// SizerWidthList writes an offset behind every item.
+type SizerWidthItem struct {
+	N uint16
+	C SizerWidthCustom
+}
+
+type SizerWidthList struct {
+	Items []SizerWidthItem `ssz-max:"8"`
+	Tail  []byte           `ssz-max:"8"`
+}
+
+// StaticSizedChild has the static methods of another generator, whose sizer
+// reads its fields.
+type StaticSizedChild struct {
+	D []byte `ssz-max:"64"`
+}
+
+func (c *StaticSizedChild) SizeSSZ() int { return 4 + len(c.D) }
+
+func (c *StaticSizedChild) MarshalSSZTo(buf []byte) ([]byte, error) {
+	return append(append(buf, 4, 0, 0, 0), c.D...), nil
+}
+
+func (c *StaticSizedChild) UnmarshalSSZ(buf []byte) error {
+	if len(buf) < 4 {
+		return sszutils.ErrUnexpectedEOF
+	}
+	c.D = append([]byte{}, buf[4:]...)
+	return nil
+}
+
+// NilStaticChildHolder may leave its child out.
+type NilStaticChildHolder struct {
+	N uint16
+	C *StaticSizedChild
+	D []byte `ssz-max:"8"`
+}
+
+// ViewLimit_List and ViewLimit_Vec are viewed through types that declare
+// another limit or length.
+type (
+	ViewLimit_List     []uint64
+	ViewLimit_ListView []uint64
+	ViewLimit_Vec      []uint64
+	ViewLimit_VecView  []uint64
+)
+
+var (
+	_ = sszutils.Annotate[ViewLimit_List](`ssz-max:"8"`)
+	_ = sszutils.Annotate[ViewLimit_ListView](`ssz-max:"4"`)
+	_ = sszutils.Annotate[ViewLimit_Vec](`ssz-size:"2"`)
+	_ = sszutils.Annotate[ViewLimit_VecView](`ssz-size:"1"`)
+)
+
+// SpecSizedChild is generated ahead of SpecSizedHolder and has no methods for
+// SpecSizedChild_View, so the generated view of the holder walks it.
+type SpecSizedChild struct {
+	A uint16
+	B []uint16 `ssz-size:"2" dynssz-size:"SPEC_SIZED_CHILD"`
+}
+
+type SpecSizedChild_View struct {
+	B []uint16 `ssz-size:"2" dynssz-size:"SPEC_SIZED_CHILD"`
+	A uint16
+}
+
+type SpecSizedHolder struct {
+	C SpecSizedChild
+	P *SpecSizedChild
+}
+
+type SpecSizedHolder_View struct {
+	P *SpecSizedChild_View
+	C SpecSizedChild_View
+}

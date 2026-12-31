@@ -200,6 +200,11 @@ func (ctx *decoderContext) isInlinable(desc *ssztypes.TypeDescriptor) bool {
 		return true
 	}
 
+	// A view without view methods is walked, whatever methods its type has.
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0 && desc.SszCompatFlags&(ssztypes.SszCompatFlagDynamicViewDecoder|ssztypes.SszCompatFlagDynamicViewUnmarshaler) == 0 {
+		return false
+	}
+
 	// Inline types with fastssz unmarshaler
 	hasSpecExpr := desc.SszTypeFlags&(ssztypes.SszTypeFlagHasSizeExpr|ssztypes.SszTypeFlagHasMaxExpr) != 0
 	isFastsszUnmarshaler := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszUnmarshaler != 0

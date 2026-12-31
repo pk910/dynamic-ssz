@@ -148,6 +148,14 @@ types:
       - ViewTypes1_View1
       - ViewTypes1_View2
       - github.com/pk910/dynamic-ssz/codegen/tests/views.ViewTypes1_View3
+  - name: ViewLimit_List
+    output: gen_views.go
+    views:
+      - ViewLimit_ListView
+  - name: ViewLimit_Vec
+    output: gen_views.go
+    views:
+      - ViewLimit_VecView
   - name: ViewTypes2_Base
     output: gen_views.go
     views:
@@ -472,3 +480,17 @@ types:
     output: gen_edgecases.go
   - name: ZeroWidthOptionalList
     output: gen_edgecases.go
+  - name: ShortVectorRows
+    output: gen_edgecases.go
+  - name: ShortVectorHolder
+    output: gen_edgecases.go
+  - name: SizerWidthItem
+    output: gen_edgecases.go
+  - name: SizerWidthList
+    output: gen_edgecases.go
+  - name: NilStaticChildHolder
+    output: gen_edgecases.go
+  - name: SpecSizedHolder
+    output: gen_edgecases.go
+    views:
+      - SpecSizedHolder_View

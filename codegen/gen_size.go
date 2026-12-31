@@ -145,7 +145,8 @@ func generateSize(rootTypeDesc *ssztypes.TypeDescriptor, codeBuilder *strings.Bu
 		if !ctx.usedDynSpecs {
 			appendCode(codeBuilder, 0, "// SizeSSZ returns the SSZ encoded size of the %s.\n", typeName)
 			emitMethodHeader(codeBuilder, ctx.recursion, rootTypeDesc, typeName, "SizeSSZ", "", "", "int", "0", false)
-			if rootTypeDesc.Size > 0 {
+			// The described size leaves out a width that only a sizer states.
+			if rootTypeDesc.Size > 0 && rootTypeDesc.SszTypeFlags&ssztypes.SszTypeFlagSizerWidth == 0 {
 				// A size past the target's int range cannot be produced there;
 				// the size path has no error channel, so it refuses with -1.
 				platformGuard(func(indent int, code string, args ...any) {
@@ -314,6 +315,18 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 		return nil
 	}
 
+	// create temporary instance for nil pointers: a method called below may read its receiver
+	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 && desc.SszType != ssztypes.SszOptionalType && desc.SszType != ssztypes.SszOptionalListType {
+		if len(varName) > 1 {
+			// Localize into a fresh name; a literal "t" would collide with a size
+			// closure's own "t" parameter (e.g. a wrapper of a pointer type).
+			local := localizedVarName(varName, indent)
+			ctx.appendCode(indent, "%s := %s\n", local, varName)
+			varName = local
+		}
+		ctx.appendCode(indent, "if %s == nil {\n\t%s = new(%s)\n}\n", varName, varName, ctx.typePrinter.InnerTypeString(desc))
+	}
+
 	isView := desc.GoTypeFlags&ssztypes.GoTypeFlagIsView != 0
 	if !isRoot && isView {
 		if desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0 {
@@ -393,18 +406,6 @@ func (ctx *sizeContext) sizeType(desc *ssztypes.TypeDescriptor, varName, sizeVar
 				return nil
 			}
 		}
-	}
-
-	// create temporary instance for nil pointers
-	if desc.GoTypeFlags&ssztypes.GoTypeFlagIsPointer != 0 && desc.SszType != ssztypes.SszOptionalType && desc.SszType != ssztypes.SszOptionalListType {
-		if len(varName) > 1 {
-			// Localize into a fresh name; a literal "t" would collide with a size
-			// closure's own "t" parameter (e.g. a wrapper of a pointer type).
-			local := localizedVarName(varName, indent)
-			ctx.appendCode(indent, "%s := %s\n", local, varName)
-			varName = local
-		}
-		ctx.appendCode(indent, "if %s == nil {\n\t%s = new(%s)\n}\n", varName, varName, ctx.typePrinter.InnerTypeString(desc))
 	}
 
 	// A cycle member reached without delegation is inlined here, so the level
@@ -678,14 +679,17 @@ func (ctx *sizeContext) sizeVector(desc *ssztypes.TypeDescriptor, varName, sizeV
 			// Add size for zero-padding. The padding item is a zero value of the
 			// element's own Go type (a nil pointer for pointer elements, which
 			// the element sizer handles); a composite literal would be invalid
-			// for non-composite pointees such as *string.
+			// for non-composite pointees such as *string. It is sized in a block of
+			// its own: an item that is a vector declares a vlen there.
 			ctx.appendCode(indent, "if vlen < %s {\n", limitVar)
 			ctx.appendCode(indent, "\tvar zeroItem %s\n", ctx.typePrinter.TypeString(desc.ElemDesc))
 			innerSizeVar := ctx.getSizeVar()
 			ctx.appendCode(indent, "\tvar %s int64\n", innerSizeVar)
-			if err := ctx.sizeType(desc.ElemDesc, "zeroItem", innerSizeVar, indent+1, false); err != nil {
+			ctx.appendCode(indent, "\t{\n")
+			if err := ctx.sizeType(desc.ElemDesc, "zeroItem", innerSizeVar, indent+2, false); err != nil {
 				return err
 			}
+			ctx.appendCode(indent, "\t}\n")
 			ctx.appendCode(indent, "\t%s += %s * int64(%s - vlen)\n", sizeVar, innerSizeVar, limitVar)
 			ctx.appendCode(indent, "}\n")
 		}
