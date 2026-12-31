@@ -363,12 +363,13 @@ func (d *DynSsz) MarshalSSZ(source any, opts ...CallOption) ([]byte, error) {
 	ctx := reflection.NewReflectionCtx(d, d.options.LogCb, d.options.Verbose, d.options.NoFastSsz, d.options.NoDelegation, d.options.MaxNestingDepth)
 
 	size, err := ctx.SizeSSZ(sourceTypeDesc, sourceValue)
-	if err != nil {
-		return nil, err
+	// Every size is bounded to the SSZ size limit, which is the platform int
+	// where the int is narrower, so the value fits; the bound is stated where
+	// the conversion is made.
+	if err != nil || size > math.MaxInt {
+		return nil, cmp.Or(err, sszutils.ErrPlatformOverflowWidthFn("SSZ size", uint64(size)))
 	}
 
-	// The type cache bounds every static size to the platform int at analysis
-	// and a delegated sizer speaks int, so the size fits here.
 	buf := malloc.UnzeroedBytes(int(size))
 	encoder := d.acquireBufferEncoder(buf)
 	err = ctx.MarshalSSZ(sourceTypeDesc, sourceValue, encoder)
