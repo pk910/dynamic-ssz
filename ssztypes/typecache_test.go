@@ -8920,7 +8920,26 @@ func (*annotatedPartialShape) HashTreeRoot() ([32]byte, error)            { retu
 func (*annotatedPartialShape) HashTreeRootWith(sszutils.HashWalker) error { return nil }
 func (*annotatedPartialShape) SizeSSZDyn(sszutils.DynamicSpecs) int       { return 4 }
 
+// annotatedLegacyWrapper is a fixed-size wrapper with both surfaces.
+type annotatedLegacyWrapper struct{ Data uint64 }
+
+func (*annotatedLegacyWrapper) MarshalSSZ() ([]byte, error)                { return nil, nil }
+func (*annotatedLegacyWrapper) MarshalSSZTo(buf []byte) ([]byte, error)    { return buf, nil }
+func (*annotatedLegacyWrapper) UnmarshalSSZ([]byte) error                  { return nil }
+func (*annotatedLegacyWrapper) SizeSSZ() int                               { return 8 }
+func (*annotatedLegacyWrapper) HashTreeRoot() ([32]byte, error)            { return [32]byte{}, nil }
+func (*annotatedLegacyWrapper) HashTreeRootWith(sszutils.HashWalker) error { return nil }
+func (*annotatedLegacyWrapper) MarshalSSZDyn(_ sszutils.DynamicSpecs, buf []byte) ([]byte, error) {
+	return buf, nil
+}
+func (*annotatedLegacyWrapper) UnmarshalSSZDyn(sszutils.DynamicSpecs, []byte) error { return nil }
+func (*annotatedLegacyWrapper) SizeSSZDyn(sszutils.DynamicSpecs) int                { return 8 }
+func (*annotatedLegacyWrapper) HashTreeRootWithDyn(sszutils.DynamicSpecs, sszutils.HashWalker) error {
+	return nil
+}
+
 var (
+	_ = sszutils.Annotate[annotatedLegacyWrapper](`ssz-type:"wrapper" ssz-static:"true"`)
 	_ = sszutils.Annotate[annotatedLegacyShape](`ssz-static:"false" ssz-minsize:"4"`)
 	_ = sszutils.Annotate[annotatedPartialShape](`ssz-static:"false" ssz-minsize:"4"`)
 )
@@ -8944,6 +8963,8 @@ func TestTypeCache_NoDelegationDropsStaticSurfaceBesideDynamic(t *testing.T) {
 		{"annotated, complete dynamic surface, no delegation", annotatedLegacyShape{}, true, false},
 		{"no annotation, complete dynamic surface, no delegation", legacyShape{}, true, false},
 		{"annotated, partial dynamic surface, no delegation", annotatedPartialShape{}, true, true},
+		{"annotated static wrapper, delegating", annotatedLegacyWrapper{}, false, false},
+		{"annotated static wrapper, no delegation", annotatedLegacyWrapper{}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := NewTypeCache(&dummyDynamicSpecs{})
@@ -8961,6 +8982,10 @@ func TestTypeCache_NoDelegationDropsStaticSurfaceBesideDynamic(t *testing.T) {
 			}
 			if desc.SszCompatFlags&SszCompatFlagDynamicSizer == 0 {
 				t.Fatal("the dynamic surface must stay flagged; the walker decides on NoDelegation")
+			}
+			// A wrapper is described with what it wraps, delegated or not.
+			if desc.SszType == SszTypeWrapperType && (desc.ElemDesc == nil || desc.ElemDesc.SszType != SszUint64Type) {
+				t.Fatalf("wrapper content not described: %+v", desc.ElemDesc)
 			}
 		})
 	}

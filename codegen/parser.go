@@ -422,12 +422,41 @@ func (p *Parser) delegateShape(annotation string, t types.Type) (shallowShape, e
 	// basic type its width matches, which the emitters decide from that width.
 	// The reflection type cache reads the width from an ssz-size annotation
 	// when there is one and from the type's own sizer otherwise; only the
-	// annotation is available here.
+	// annotation is available here. The ssz-size of a custom type, of a
+	// bitvector and of a vector of bytes counts bytes; that of any other vector
+	// counts its items and a bit size counts bits, so those widths are left to
+	// the sizer.
 	shape.size = 0
-	if len(sizeHints) > 0 && sizeHints[0].Size > 0 {
+	byteWidth := shape.sszType == ssztypes.SszCustomType || shape.sszType == ssztypes.SszBitvectorType ||
+		(shape.sszType == ssztypes.SszVectorType && isByteSequence(t))
+	if byteWidth && len(sizeHints) > 0 && sizeHints[0].Size > 0 && !sizeHints[0].Bits {
 		shape.size = sizeHints[0].Size
 	}
 	return shape, nil
+}
+
+// isByteSequence reports whether a Go type is a slice or array of bytes.
+func isByteSequence(t types.Type) bool {
+	var elem types.Type
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Slice:
+		elem = u.Elem()
+	case *types.Array:
+		elem = u.Elem()
+	default:
+		return false
+	}
+	basic, ok := types.Unalias(elem).Underlying().(*types.Basic)
+
+	return ok && basic.Kind() == types.Uint8
+}
+
+// isStaticWrapper reports whether an annotation declares a fixed-size wrapper. It
+// packs as its content does, so it is described with it.
+func isStaticWrapper(annotation string) bool {
+	typeHints, _, _, err := ssztypes.ParseTags(annotation)
+	return err == nil && len(typeHints) > 0 && typeHints[0].Type == ssztypes.SszTypeWrapperType &&
+		strings.Contains(annotation, staticTrueDeclaration)
 }
 
 // shallowShape is what a delegated type's annotation says about the value:
@@ -1132,9 +1161,14 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	// A delegated type is not traversed, so a cycle through it and a type
 	// described here would go unmarked and uncounted: the members of a cycle
 	// are described together, by one generator run.
+	delegatedWrapper := false
 	if shallowDelegate {
 		annotation := p.AnnotationResolver(types.Unalias(originalSchemaType))
-		if staticStr, ok := reflect.StructTag(annotation).Lookup("ssz-static"); ok {
+		staticStr, ok := reflect.StructTag(annotation).Lookup("ssz-static")
+		// A static wrapper is described with its content and keeps only the
+		// delegation.
+		delegatedWrapper = ok && isStaticWrapper(annotation)
+		if ok && !delegatedWrapper {
 			// A delegated type is not traversed, so a cycle through it and a
 			// type described here would go unmarked and uncounted: the members
 			// of a cycle are described together, by one generator run. A type
@@ -1630,6 +1664,12 @@ func (p *Parser) buildTypeDescriptor(dataType, schemaType types.Type, typeHints 
 	}
 
 	p.detectCompatFlags(desc, originalType, innerDataType, innerSchemaType)
+
+	// A delegated static wrapper is reached through its spec-aware methods,
+	// like any delegated type.
+	if delegatedWrapper {
+		desc.SszCompatFlags &^= ssztypes.SszCompatFlagFastsszSurface | ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith | ssztypes.SszCompatFlagFixedChunkHashRootWith
+	}
 
 	// When caller-level hints override the type's own annotation, don't delegate
 	// to the type's generated methods — they have the annotation's limits and

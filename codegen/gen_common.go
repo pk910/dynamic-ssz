@@ -394,7 +394,7 @@ func (g *staticSizeVarGenerator) getStaticSizeVar(desc *ssztypes.TypeDescriptor)
 	dynamicSizer := desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicSizer != 0
 	staticSizer := desc.SszCompatFlags&ssztypes.SszCompatFlagFastsszSizer != 0
 	viewSizer := isView && desc.SszCompatFlags&ssztypes.SszCompatFlagDynamicViewSizer != 0
-	widthFromSizer := ((dynamicSizer || viewSizer) && desc.SszType == ssztypes.SszUnspecifiedType) ||
+	widthFromSizer := ((dynamicSizer || viewSizer) && (desc.SszType == ssztypes.SszUnspecifiedType || isShallowDelegatedDescriptor(desc))) ||
 		(desc.SszType == ssztypes.SszCustomType && desc.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0 &&
 			desc.SszTypeFlags&ssztypes.SszTypeFlagIsDynamic == 0 && (viewSizer || (!isView && (dynamicSizer || staticSizer))))
 	if widthFromSizer {

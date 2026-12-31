@@ -56,6 +56,12 @@ func TestShallowDescriptorParity(t *testing.T) {
 					return `ssz-type:"custom" ssz-size:"2" ssz-static:"true"`
 				case "dynWidthCustom":
 					return `ssz-type:"custom" ssz-static:"true" ssz-size:"2" dynssz-size:"WIDTH"`
+				case "staticWrap":
+					return `ssz-type:"wrapper" ssz-static:"true"`
+				case "byteBits":
+					return `ssz-type:"bitvector" ssz-size:"2" ssz-static:"true"`
+				case "byteVec":
+					return `ssz-type:"vector" ssz-size:"3" ssz-static:"true"`
 				}
 			}
 			return ""
@@ -101,6 +107,11 @@ func TestShallowDescriptorParity(t *testing.T) {
 		{name: "dynWidthCustom", elem: tests.DynWidthList{}.L, want: "basic=false width=0 packed=0 dynamic=false shallow=true"},
 		// A signed basic, which is basic only where extended types are on.
 		{name: "plainExtScalar", elem: tests.PlainExtHolder{}.L, want: "basic=true width=4 packed=4 dynamic=false shallow=true"},
+		// A fixed-size wrapper is described with what it wraps, which is how
+		// it packs.
+		{name: "staticWrap", elem: tests.StaticWrapListRefl{}.L, want: "basic=false width=0 packed=8 dynamic=false shallow=false"},
+		{name: "byteBits", elem: tests.ByteBitsHolder{}.L, want: "basic=false width=0 packed=0 dynamic=false shallow=true"},
+		{name: "byteVec", elem: tests.ByteBitsHolder{}.VL, want: "basic=false width=0 packed=0 dynamic=false shallow=true"},
 	} {
 		parsedRoot, err := parse(tc.name)
 		if err != nil {
@@ -123,6 +134,18 @@ func TestShallowDescriptorParity(t *testing.T) {
 		// them the emitters call, so the two must name the same set.
 		if parsedRoot.SszCompatFlags != reflectedRoot.SszCompatFlags {
 			t.Errorf("%s: parser compat %b, type cache compat %b", tc.name, parsedRoot.SszCompatFlags, reflectedRoot.SszCompatFlags)
+		}
+		// A delegated type is reached through its spec-aware methods only,
+		// described with its content or not.
+		const static = ssztypes.SszCompatFlagFastsszSurface | ssztypes.SszCompatFlagFastsszHashRoot | ssztypes.SszCompatFlagFastsszHashRootWith
+		if parsedRoot.SszCompatFlags&static != 0 || reflectedRoot.HashTreeRootWithMethod != nil {
+			t.Errorf("%s: static methods kept, compat %b", tc.name, parsedRoot.SszCompatFlags)
+		}
+		// A bitvector or vector of bytes that declares its bytes has that
+		// width in both.
+		if width := map[string]int64{"byteBits": 2, "byteVec": 3}[tc.name]; width != 0 &&
+			(parsedRoot.Size != width || reflectedRoot.Size != width || parsedRoot.SszTypeFlags&ssztypes.SszTypeFlagHasSizeExpr != 0) {
+			t.Errorf("%s: parser size %d, type cache size %d, parser flags %b", tc.name, parsedRoot.Size, reflectedRoot.Size, parsedRoot.SszTypeFlags)
 		}
 	}
 

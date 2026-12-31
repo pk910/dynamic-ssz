@@ -762,6 +762,10 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// A type generated in the same run is reached through its generated methods
 	// and, when a reference declares it custom, frames as its own descriptor does.
 	sameRun := tc.noSpecResolution && callerTypeHinted && b.getCompatFlag(runtimeType, schemaType) != 0
+	// A static wrapper packs as its content does, so it is described with it
+	// and keeps only the delegation: delegatedWrapper is set for one.
+	staticWrapper := sszType == SszTypeWrapperType && staticAnnotation != nil && *staticAnnotation
+	delegatedWrapper := false
 	if staticAnnotation != nil && !hasExternalHints && !tc.NoDelegation && (!sameRun || sszType != SszCustomType) {
 		var fullyDelegated bool
 		promoted := tc.PromotedDelegationMethods(runtimeType)
@@ -776,10 +780,11 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 		} else {
 			fullyDelegated = fullyDelegatesSSZ(runtimeType, promoted)
 		}
+		delegatedWrapper = fullyDelegated && staticWrapper
 		// A delegated type is not traversed, so a cycle through it and a type
 		// described here would go unmarked and uncounted: the members of a
 		// cycle are described together, by one generator run.
-		if fullyDelegated {
+		if fullyDelegated && !staticWrapper {
 			if partner := b.cycleWith(runtimeType); partner != nil {
 				return sszutils.NewSszErrorf(sszutils.ErrUnsupportedType, "%v delegates to its own SSZ methods but forms a recursive cycle with %v, which is described here: the members of a cycle must be generated in one run", runtimeType, partner)
 			}
@@ -1120,7 +1125,11 @@ func (b *builder) buildTypeDescriptor(desc *TypeDescriptor, runtimeType, schemaT
 	// cache that describes code for the generator (noSpecResolution) keeps the
 	// surface: a static generation reaches such a child only through its static
 	// methods, and they are what break its recursion there.
-	if tc.NoDelegation && !tc.noSpecResolution && desc.SszType != SszCustomType && fullyDelegatesSSZ(runtimeType, tc.PromotedDelegationMethods(runtimeType)) {
+	//
+	// A delegated static wrapper is described with its content and reached
+	// through its spec-aware methods like any delegated type, so its static
+	// surface is dropped as well.
+	if delegatedWrapper || (tc.NoDelegation && !tc.noSpecResolution && desc.SszType != SszCustomType && fullyDelegatesSSZ(runtimeType, tc.PromotedDelegationMethods(runtimeType))) {
 		desc.SszCompatFlags &^= SszCompatFlagFastsszSurface | SszCompatFlagFastsszHashRoot | SszCompatFlagFastsszHashRootWith | SszCompatFlagFixedChunkHashRootWith
 		desc.HashTreeRootWithMethod = nil
 	}

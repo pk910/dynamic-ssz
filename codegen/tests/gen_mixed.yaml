@@ -29,3 +29,12 @@ types:
   - name: BigIntSpecLimit
     with-extended-types: true
   - name: SpecSizedChild
+  - name: SeparateContainer
+  - name: SeparateProgressive
+  - name: SeparateVector
+  - name: SeparateBitvector
+  - name: SeparateWrapper
+  - name: SeparateSlot
+  - name: SeparateSlotWrapper
+  - name: SeparateSpecVector
+  - name: SeparateRootWrapper
