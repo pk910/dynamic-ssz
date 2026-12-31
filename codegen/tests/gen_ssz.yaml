@@ -480,6 +480,16 @@ types:
     output: gen_edgecases.go
   - name: ZeroWidthOptionalList
     output: gen_edgecases.go
+  - name: ShortVectorRows
+    output: gen_edgecases.go
+  - name: ShortVectorHolder
+    output: gen_edgecases.go
+  - name: SizerWidthItem
+    output: gen_edgecases.go
+  - name: SizerWidthList
+    output: gen_edgecases.go
+  - name: NilStaticChildHolder
+    output: gen_edgecases.go
   - name: SpecSizedHolder
     output: gen_edgecases.go
     views:

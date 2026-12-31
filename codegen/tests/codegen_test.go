@@ -8137,6 +8137,104 @@ func TestEmptyMaxNestedLists(t *testing.T) {
 	}
 }
 
+// A vector of vectors of dynamic items is padded with empty rows, which its
+// size counts as the encoding writes them.
+func TestShortVectorOfVectors(t *testing.T) {
+	value := &ShortVectorHolder{Rows: ShortVectorRows{Rows: [][][]byte{{{1}, {2}}}}, Tail: []byte{0xaa}}
+	if _, generated := any(value).(sszutils.DynamicSizer); !generated {
+		t.Skip("no generated code present")
+	}
+	wire := []byte{
+		8, 0, 0, 0, 38, 0, 0, 0, // Rows and Tail
+		4, 0, 0, 0, // Rows.Rows
+		8, 0, 0, 0, 18, 0, 0, 0, // the two rows
+		8, 0, 0, 0, 9, 0, 0, 0, 1, 2, // the given row
+		8, 0, 0, 0, 8, 0, 0, 0, // the padded row
+		0xaa,
+	}
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+}
+
+// A list whose items are a byte list with generated methods is sized through
+// them: its description stops at the item.
+func TestListOfGeneratedByteLists(t *testing.T) {
+	value := &struct {
+		Items []AnnotatedByteList `ssz-max:"4"`
+	}{Items: []AnnotatedByteList{{1, 2}, {3}}}
+	wire := []byte{4, 0, 0, 0, 8, 0, 0, 0, 10, 0, 0, 0, 1, 2, 3}
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+}
+
+// checkSizing compares the size, the encoding and the stream of a value with
+// its expected encoding, and decodes it again.
+func checkSizing(t *testing.T, value, target any, wire []byte) {
+	t.Helper()
+	ds := dynssz.NewDynSsz(nil)
+	if size, err := ds.SizeSSZ(value); err != nil || size != len(wire) {
+		t.Errorf("size = %d, %v; want %d", size, err, len(wire))
+	}
+	if got, err := ds.MarshalSSZ(value); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding = %x, %v; want %x", got, err, wire)
+	}
+	var stream bytes.Buffer
+	if err := ds.MarshalSSZWriter(value, &stream); err != nil || !bytes.Equal(stream.Bytes(), wire) {
+		t.Errorf("stream = %x, %v; want %x", stream.Bytes(), err, wire)
+	}
+	if err := ds.UnmarshalSSZ(target, wire); err != nil {
+		t.Errorf("decode: %v", err)
+	} else if got, err := ds.MarshalSSZ(target); err != nil || !bytes.Equal(got, wire) {
+		t.Errorf("encoding of the decoded value = %x, %v; want %x", got, err, wire)
+	}
+}
+
+// The width of a custom type that only its sizer states is part of the size of
+// every type that holds it.
+func TestSizerWidthInHolder(t *testing.T) {
+	item := SizerWidthItem{N: 1, C: SizerWidthCustom{B: [6]byte{1, 2, 3, 4, 5, 6}}}
+	itemWire := []byte{1, 0, 1, 2, 3, 4, 5, 6}
+	t.Run("Item", func(t *testing.T) { checkSizing(t, &item, &SizerWidthItem{}, itemWire) })
+
+	listWire := append([]byte{8, 0, 0, 0, 24, 0, 0, 0}, append(append(append([]byte{}, itemWire...), itemWire...), 0xaa)...)
+	items := []SizerWidthItem{item, item}
+	t.Run("Generated", func(t *testing.T) {
+		checkSizing(t, &SizerWidthList{Items: items, Tail: []byte{0xaa}}, &SizerWidthList{}, listWire)
+	})
+	type plainList struct {
+		Items []SizerWidthItem `ssz-max:"8"`
+		Tail  []byte           `ssz-max:"8"`
+	}
+	t.Run("Reflection", func(t *testing.T) {
+		checkSizing(t, &plainList{Items: items, Tail: []byte{0xaa}}, &plainList{}, listWire)
+	})
+}
+
+// A nil child is encoded as its zero value, which the size has to count without
+// asking a nil pointer.
+func TestNilStaticChildSize(t *testing.T) {
+	wire := []byte{1, 0, 10, 0, 0, 0, 14, 0, 0, 0, 4, 0, 0, 0, 0xaa}
+	checkSizing(t, &NilStaticChildHolder{N: 1, D: []byte{0xaa}}, &NilStaticChildHolder{}, wire)
+}
+
 // A view of a named list or vector takes its limit or length from the
 // annotation of the view type, not from the one of the data type.
 func TestViewDeclaresLimit(t *testing.T) {
