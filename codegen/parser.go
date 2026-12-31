@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	typeNameByte      = "byte"
 	typeNameError     = "error"
 	typeNameInt       = "int"
 	typeNameByteSlice = "[]byte"
